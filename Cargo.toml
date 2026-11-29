@@ -28,6 +28,7 @@ ffx-hook = { path = "crates/ffx-hook", default-features = false }
 ffx-host-ports = { path = "crates/ffx-host-ports" }
 ffx-kernel = { path = "crates/ffx-kernel" }
 ffx-menu = { path = "crates/ffx-menu" }
+ffx-mod-settings = { path = "crates/ffx-mod-settings" }
 ffx-monster = { path = "crates/ffx-monster" }
 ffx-motion = { path = "crates/ffx-motion" }
 ffx-overlay = { path = "crates/ffx-overlay" }

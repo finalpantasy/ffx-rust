@@ -1603,6 +1603,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ffx-mod-settings"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "ffx-monster"
 version = "0.1.0"
 dependencies = [
