@@ -21,10 +21,13 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-  # a change to the packaging builds every package (nothing is published)
+  # a change to the packaging builds every package (nothing is published);
+  # so does a change to the launcher, which no other workflow builds for
+  # every platform
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - crates/ffx-launcher/**
       - tools/package-release.sh
       - tools/release-files.py
       - tools/check-licences.py

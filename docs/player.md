@@ -30,9 +30,32 @@ below before you start, and keep a copy of your saves.
    with `FFX.exe` in it, usually
    `C:\Program Files (x86)\Steam\steamapps\common\FINAL FANTASY FFX&FFX-2 HD Remaster`.
 
+## Choosing the language and the settings: the launcher
+
+Start **`ffx-rust-launcher`** (`ffx-rust-launcher.exe` on Windows) from the
+package. It is the game's own menu, the one Steam shows when you press
+Play, rebuilt for ffx-rust. It finds the game as ffx-rust does (below) and
+shows the menu's pictures and music from your copy of the game.
+
+1. Click **SETTING**. Choose the language under Text (it sets the
+   subtitles and the menus), and the volume, resolution, screen mode and
+   picture quality, then **OK**. The launcher writes them where ffx-rust
+   and the normal game read them, in the same format as the normal
+   launcher.
+2. Click **FINAL FANTASY X**. ffx-rust starts and the launcher closes.
+
+Without a saved setting the game starts in Japanese, as the normal game
+does, so open SETTING once before you play.
+
+ADDITIONAL CREDITS shows the remaster's staff list. On Windows, the other
+entries (Eternal Calm, FINAL FANTASY X-2, Last Mission, Credits & Bonus
+Audio) start the normal game's programs, as the normal launcher does:
+ffx-rust plays only FINAL FANTASY X. On Linux and macOS they explain that
+they need the normal game on Windows.
+
 ## Starting the game
 
-Pick one of these:
+Pick one of these (or the launcher, above):
 
 - **Double-click `ffx-rust.exe`.** Started on its own, ffx-rust looks
   for the game next to itself, then in the folder it was started from,
@@ -78,20 +101,22 @@ game files.
 
 ## On Linux and macOS
 
-The Linux and macOS packages hold one program, `ffx-rust`, Steam's
-library for that system and the same papers. You still need the game
+The Linux and macOS packages hold two programs, `ffx-rust` and its
+launcher `ffx-rust-launcher` (above), Steam's library for that system and
+the same papers. You still need the game
 installed through Steam (on Linux through Steam's Proton, on a Mac
 copied over from a Windows or Linux installation, since the game has no
 Mac version):
 
-- **Starting.** Unpack the archive and start `ffx-rust` (double-click it,
-  or `./ffx-rust` in a terminal). It looks for the game as on Windows:
+- **Starting.** Unpack the archive and start `ffx-rust-launcher` to
+  choose the language and settings and press FINAL FANTASY X, or start
+  `ffx-rust` itself (double-click it, or `./ffx-rust` in a terminal). It looks for the game as on Windows:
   next to itself, in the folder it was started from, then in Steam's
   libraries (`~/.steam/steam`, `~/.local/share/Steam`, the Flatpak and
   Snap Steam folders on Linux; `~/Library/Application Support/Steam` on
   a Mac). Elsewhere, set `FFX_GAME_DIR` to the folder with `FFX.exe`.
   On a Mac, the first start may need a right-click, Open, because the
-  program isn't signed.
+  programs aren't signed.
 - **Saves and settings.** On Linux, if you played the game through Proton,
   ffx-rust uses Proton's saves and settings of the game
   (`steamapps/compatdata/359870/pfx/drive_c/users/steamuser/Documents`

@@ -2356,7 +2356,9 @@ to the C and C++ flags (the package's path remapping, below), and
 ## The release package
 
 What a player gets (M5 stage 5, WP13, 2026-11-12): a zip with
-`ffx-rust.exe` and `ffx-launch.exe` (both x86_64), Steam's
+`ffx-rust.exe`, `ffx-rust-launcher.exe` (the game's launcher recreated:
+language and settings, then Play; docs/formats/launcher.md, since
+2026-11-29) and `ffx-launch.exe` (all x86_64), Steam's
 `steam_api64.dll`, `ffx.sym` (the report's names: `Symbols::locate`
 finds it beside the program), `README.txt` (`docs/player.md`, CRLF),
 `play-ffx-rust.cmd` (`ffx-launch.exe --rust %*`), `SHA256SUMS.txt`, and
@@ -2371,9 +2373,9 @@ checkout at the pinned rev) and `steam_api64-NOTICE.txt`
 `x86_64-unknown-linux-gnu` (`-linux-x64.tar.gz`),
 `aarch64-unknown-linux-gnu` (`-linux-arm64.tar.gz`) and
 `aarch64-apple-darwin` (`-macos-arm64.tar.gz`). The Linux and macOS
-packages hold `ffx-rust`, `ffx.sym`, `README.txt` (LF), `SHA256SUMS.txt`
-and `licences/` without Steam's notice: no launcher, no Steam library
-yet. Windows builds from Linux through cargo-xwin or natively on Windows
+packages hold `ffx-rust`, `ffx-rust-launcher`, `ffx.sym`, `README.txt`
+(LF), `SHA256SUMS.txt`, `licences/` and Steam's library with its notice;
+`ffx-launch` and `play-ffx-rust.cmd` are Windows' only. Windows builds from Linux through cargo-xwin or natively on Windows
 (Git Bash); the others build natively only. Off Windows `ffx-rust` runs
 on the headless platform today (no window, sound or input), so those
 packages are built but not published.
