@@ -895,6 +895,14 @@ impl Backend for D3d11 {
         Some(out)
     }
 
+    fn back_buffer_size(&self) -> Option<(u32, u32)> {
+        let bb = self.get::<ID3D11Texture2D>(self.back_buffer)?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a plain query into a local.
+        unsafe { bb.GetDesc(&raw mut desc) };
+        Some((desc.Width, desc.Height))
+    }
+
     fn back_buffer_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         let (d, c) = (self.device.clone()?, self.context.clone()?);
         let bb = self.get::<ID3D11Texture2D>(self.back_buffer)?;

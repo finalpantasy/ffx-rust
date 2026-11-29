@@ -94,6 +94,14 @@ pollster = { version = "0.4", optional = true }
 wgpu = { version = "30.0.1", optional = true }
 # the window a platform hands the wgpu back end (crate::platform::GfxWindow)
 raw-window-handle = "0.6.2"
+# mod.toml and mods.toml (src/mods.rs)
+serde.workspace = true
+# the in-game overlay for mods (src/overlay.rs): the F8 window's widgets,
+# drawn on the CPU and composited over the frame; the launcher's version
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
+# the mods' settings as the F8 window shows and writes them (the launcher's too)
+ffx-mod-settings.workspace = true
+toml.workspace = true
 ffx-dxbc = { workspace = true, optional = true }
 miniz_oxide.workspace = true
 thiserror.workspace = true

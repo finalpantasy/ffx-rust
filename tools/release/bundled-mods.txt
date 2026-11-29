@@ -1,0 +1,3 @@
+# The mods every package ships, enabled (docs/mods.md): folders under mods/.
+# tools/build-mods.py builds each into the package's mods/<id>.
+fps-unlock

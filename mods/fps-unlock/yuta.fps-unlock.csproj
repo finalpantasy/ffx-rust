@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- FPS unlock (docs/mods.md, docs/fps-unlock.md): the first mod on ffx-rust's API, shipped enabled. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <AssemblyName>yuta.fps-unlock</AssemblyName>
+    <RootNamespace>Yuta.FfxMods.FpsUnlock</RootNamespace>
+    <Version>1.0.0</Version>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)=/ffx-rust/mods/fps-unlock</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Include="System.Numerics" />
+    <!-- ffx-rust brings the SDK: referenced, not copied -->
+    <ProjectReference Include="../sdk/FfxRust.Modding.csproj" Private="false" ExcludeAssets="runtime" />
+    <None Include="mod.toml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="settings.default.toml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

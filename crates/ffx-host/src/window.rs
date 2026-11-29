@@ -276,7 +276,30 @@ fn peek_message(e: &mut Exec, args: &Args) -> Ret {
     if e.stopped().is_some() {
         return Ret::eax(0);
     }
-    let got = platform::get().peek_message(a(args, 1), a(args, 2), a(args, 3), a(args, 4));
+    let (window, min, max, remove) = (a(args, 1), a(args, 2), a(args, 3), a(args, 4));
+    let p = platform::get();
+    let mut got = p.peek_message(window, min, max, remove);
+    // the mods' overlay (crate::overlay): F8, and the window's input while
+    // it is open, never reach the game; every key the mods see
+    while crate::overlay::on()
+        && let Some(m) = got
+    {
+        if remove & 1 == 0 {
+            if !crate::overlay::would_take(m.message, m.wparam) {
+                break;
+            }
+            // taken: off the queue for the overlay
+            let _ = p.peek_message(window, min, max, remove | 1);
+        }
+        match crate::overlay::message(m.window, m.message, m.wparam, m.lparam) {
+            crate::overlay::Taken::No => break,
+            crate::overlay::Taken::Yes => {}
+            crate::overlay::Taken::Translate => {
+                p.translate_message(&m);
+            }
+        }
+        got = p.peek_message(window, min, max, remove);
+    }
     // a message sent while peeking
     deliver_sent(e);
     if let Some(m) = got

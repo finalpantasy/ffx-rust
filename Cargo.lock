@@ -1479,6 +1479,7 @@ name = "ffx-host"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "egui 0.37.0",
  "ffx-bridge",
  "ffx-core",
  "ffx-dxbc",
@@ -1487,6 +1488,7 @@ dependencies = [
  "ffx-host-ports",
  "ffx-kernel",
  "ffx-magic",
+ "ffx-mod-settings",
  "ffx-pcore",
  "ffx-phyre",
  "ffx-sound",
@@ -1503,7 +1505,9 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "pollster 0.4.0",
  "raw-window-handle",
+ "serde",
  "thiserror 2.0.18",
+ "toml",
  "unicorn-engine",
  "wasapi",
  "wgpu",
@@ -1567,10 +1571,13 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "eframe",
+ "ffx-mod-settings",
  "ffx-vbf",
  "lewton",
  "png",
  "quick-xml 0.37.5",
+ "serde",
+ "toml",
  "wgpu",
  "windows-sys 0.61.2",
 ]
@@ -1598,6 +1605,14 @@ dependencies = [
  "ffx-sg",
  "ffx-system",
  "ffx-text",
+]
+
+[[package]]
+name = "ffx-mod-settings"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
 ]
 
 [[package]]

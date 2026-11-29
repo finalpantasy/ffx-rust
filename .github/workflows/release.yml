@@ -81,6 +81,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      # the mods' C# parts (tools/build-mods.py: the SDK, the bundled mods)
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
       - name: Rust toolchain (rust-toolchain.toml)
         run: |
           rustup toolchain install || rustup show

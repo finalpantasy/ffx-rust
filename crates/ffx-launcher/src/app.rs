@@ -137,6 +137,8 @@ pub struct Launcher {
     music_volume: f32,
     effect_volume: f32,
     dialog: Option<DialogWindow>,
+    /// the mod settings window (ffx-rust's), opened from SETTING
+    mods_window: Option<crate::mods_window::ModsWindow>,
     /// the SETTING window's icon (`ConfigWindow`'s, icon.rs)
     setting_icon: Arc<egui::IconData>,
     /// the settings' language when the dialog opened (`OnConfigClicked`)
@@ -191,6 +193,7 @@ impl Launcher {
             music_volume: 1.0,
             effect_volume: 1.0,
             dialog: None,
+            mods_window: None,
             setting_icon: icon_data(&icons.setting),
             language_before: String::new(),
             credits: None,
@@ -375,7 +378,11 @@ impl Launcher {
     }
 
     fn modal(&self) -> bool {
-        self.dialog.is_some() || self.credits.is_some() || self.message.is_some() || self.closing
+        self.dialog.is_some()
+            || self.mods_window.is_some()
+            || self.credits.is_some()
+            || self.message.is_some()
+            || self.closing
     }
 
     /// Whether this system can start what the entry starts.
@@ -464,18 +471,27 @@ impl Launcher {
                     // a monitor's size
                     system::modes_up_to(size.x as u32, size.y as u32)
                 });
-                self.dialog = Some(DialogWindow::new(
+                let mut d = DialogWindow::new(
                     self.ini.as_ref(),
                     &self.texts,
                     &display,
                     self.setting_icon.clone(),
-                ));
+                );
+                d.mods_summary = self.mods_state().summary();
+                self.dialog = Some(d);
             }
         }
     }
 
+    /// The installed mods and the player's choices for them.
+    fn mods_state(&self) -> crate::mods::State {
+        let settings_dir = self.settings_path.as_deref().and_then(Path::parent);
+        crate::mods::State::load(&crate::mods::roots(self.game.as_deref()), settings_dir)
+    }
+
     fn after_dialog(&mut self, ctx: &egui::Context, language_before: &str) {
         self.dialog = None;
+        self.mods_window = None;
         if crate::ini::get_or(self.ini.as_ref(), "Language", "en") != language_before {
             self.load_language(ctx);
         }
@@ -640,6 +656,33 @@ impl eframe::App for Launcher {
                     }
                 }
                 Outcome::Cancel => self.after_dialog(&ctx, &before),
+                Outcome::Mods => {
+                    if self.mods_window.is_none() {
+                        self.mods_window = Some(crate::mods_window::ModsWindow::new(
+                            self.mods_state(),
+                            self.setting_icon.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(w) = &mut self.mods_window {
+            use crate::mods_window::Outcome as M;
+            let over = ctx.input(|i| i.viewport().outer_rect);
+            let outcome = w.show(&ctx, over);
+            if matches!(outcome, M::Ok | M::Apply)
+                && let Err(e) = w.state.save()
+            {
+                self.message = Some(e);
+            }
+            if matches!(outcome, M::Ok | M::Apply)
+                && let Some(d) = &mut self.dialog
+            {
+                d.mods_summary = w.state.summary();
+            }
+            if matches!(outcome, M::Ok | M::Cancel) {
+                self.mods_window = None;
             }
         }
 

@@ -1,0 +1,8 @@
+id = "yuta.hello-hooks"
+name = "Hello hooks"
+version = "1.0.0"
+authors = ["Yutamago"]
+description = "An example: counts the calls of the game's main loop and its clock, in the log."
+api = 1
+assembly = "yuta.hello-hooks.dll"
+enabled = false

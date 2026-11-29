@@ -1,0 +1,8 @@
+id = "yuta.fps-unlock"
+name = "FPS unlock"
+version = "1.0.0"
+authors = ["Yutamago"]
+description = "Draws at your monitor's rate while the world keeps its 30 ticks a second: the camera, the characters and the map's moving objects between ticks; slow motion and fast-forward."
+api = 1
+assembly = "yuta.fps-unlock.dll"
+enabled = true

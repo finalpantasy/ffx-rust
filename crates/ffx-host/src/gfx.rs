@@ -41,6 +41,7 @@ use crate::table::{Args, Ret};
 
 mod composite;
 pub mod gate;
+pub mod overlay;
 pub mod trace;
 #[cfg(feature = "gfx-wgpu")]
 pub mod wgpu;
@@ -347,6 +348,11 @@ pub trait Backend: Send {
     fn query_data(&mut self, id: u32, out: &mut [u8]) -> u32;
     /// `Present(sync, flags)`.
     fn present(&mut self, sync: u32, flags: u32) -> u32;
+    /// The back buffer's size, when the back end has a real one (the mods'
+    /// overlay lays itself out on it).
+    fn back_buffer_size(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// The back buffer as it is now, BGRA rows (the harness's `shot`);
     /// `None` without a real one.
     fn back_buffer_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
@@ -460,6 +466,8 @@ impl Resource {
 struct View {
     resource: u32,
     desc: Vec<u8>,
+    /// A render target view (the mods' overlay draws on the back buffer's).
+    rtv: bool,
 }
 
 /// What is bound on the immediate context (as the hook's layer keeps
@@ -577,6 +585,8 @@ pub struct Gfx {
     pub frame_sizes: Vec<(u32, u32, u32)>,
     /// The objects of Iggy's composite ([`Gfx::composite`]).
     composite: composite::Objects,
+    /// The objects of the mods' overlay ([`overlay`]).
+    overlay: overlay::Objects,
     /// What gate captures need ([`Config::gate`]).
     gate: Option<gate::Store>,
     /// This frame's `CopyTexture`s that came from region copies and
@@ -804,6 +814,7 @@ impl Gfx {
             unhandled: BTreeSet::new(),
             frame_sizes: vec![(0, 0, 0)],
             composite: composite::Objects::default(),
+            overlay: overlay::Objects::default(),
             gate,
             region_copies: Vec::new(),
             shots: trace::shots_from_env(),
@@ -1152,6 +1163,7 @@ impl Gfx {
                 View {
                     resource: a[1],
                     desc: desc.unwrap_or_default(),
+                    rtv: class == class::RTV,
                 },
             );
         }
@@ -1568,6 +1580,8 @@ impl Gfx {
     }
 
     fn present(&mut self, e: &mut Exec, a: &[u32]) -> u32 {
+        // the mods' overlay is part of the frame shown (off under the harness)
+        self.draw_overlay();
         let backend = &mut self.backend;
         crate::harness::on_present(|| backend.back_buffer_image());
         if let Some((dir, every)) = &self.shots
@@ -1595,6 +1609,36 @@ impl Gfx {
             e.end(Stop::Milestone(format!("Present {}", self.presents)));
         }
         hr
+    }
+
+    /// The mods' overlay (`crate::overlay`) over the finished frame, on the
+    /// back buffer's render target view, before the back end presents.
+    fn draw_overlay(&mut self) {
+        if !crate::overlay::on() {
+            return;
+        }
+        let bb = self.back_buffer;
+        let on_bb = |id: &u32| {
+            self.views
+                .get(id)
+                .is_some_and(|v| v.rtv && v.resource == bb)
+        };
+        // the one the game drew with last, else the newest
+        let bound = self.bound.rtv[0];
+        let Some(target) = Some(bound).filter(on_bb).or_else(|| {
+            self.views
+                .iter()
+                .filter(|(_, v)| v.rtv && v.resource == bb)
+                .map(|(&id, _)| id)
+                .max()
+        }) else {
+            return;
+        };
+        let size = self
+            .backend
+            .back_buffer_size()
+            .unwrap_or((self.desc.0[0], self.desc.0[1]));
+        crate::overlay::draw(size, |paint| self.paint_overlay(target, size, paint));
     }
 
     /// A gate capture's `Present` ([`gate::Store::present`]): this frame

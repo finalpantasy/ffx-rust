@@ -298,6 +298,15 @@ desktop entry or bundle, not from the window.
   wgpu's first choice there, the SETTING window showed whole black frames
   now and then: 12 to 20 in 600 captured frames, none in 1800 on
   Direct3D 12; `WGPU_BACKEND` overrides it);
+- SETTING has a "Mods" section below Video (the window is 60 px taller:
+  425 × 540): the mods that run and a "Mod settings…" button, which opens
+  a window of its own listing every mod (`mods/` beside the launcher
+  first, then the game folder's) with its on/off switch (`mods.toml`) and
+  its settings as its `settings.default.toml` describes them
+  (`src/mods.rs`, `src/mods_window.rs`, the `ffx-mod-settings` crate;
+  docs/mods.md). OK and Apply write `mods.toml` and the mod's
+  `settings.toml` beside `GameSetting.ini`; the game reads them at its
+  next start;
 - the version shown is ffx-rust's (`Version 0.1.0`);
 - fonts are the system's look-alikes (Microsoft Sans Serif, Arial and
   Arial Bold on Windows; Liberation Sans or DejaVu on Linux; Arial on a

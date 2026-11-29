@@ -24,6 +24,10 @@ quick-xml = "0.37.5"
 lewton = "0.10.2"
 cpal = "0.18"
 ffx-vbf.workspace = true
+# the mods' settings (src/mods.rs; docs/mods.md)
+ffx-mod-settings.workspace = true
+serde.workspace = true
+toml.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

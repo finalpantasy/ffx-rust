@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The mod SDK (docs/mods.md): the assembly ffx-rust loads through
+       hostfxr, and the one mods reference. EnableDynamicLoading gives it the
+       runtimeconfig.json hostfxr starts from. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <RollForward>LatestMinor</RollForward>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <RootNamespace>FfxRust.Modding</RootNamespace>
+    <AssemblyName>FfxRust.Modding</AssemblyName>
+    <Version>1.0.0</Version>
+    <Authors>Yutamago</Authors>
+    <Description>Write mods for ffx-rust: hook the game's functions, read and write its memory.</Description>
+    <PackageLicenseExpression>MIT OR Apache-2.0</PackageLicenseExpression>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)=/ffx-rust/mods/sdk</PathMap>
+  </PropertyGroup>
+</Project>

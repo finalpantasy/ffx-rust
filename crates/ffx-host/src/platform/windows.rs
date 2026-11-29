@@ -475,6 +475,44 @@ impl Platform for WindowsPlatform {
         unsafe { wm::ShowCursor(show) }
     }
 
+    fn refresh_hz(&self, window: u32) -> u32 {
+        use windows_sys::Win32::Graphics::Gdi as gdi;
+        // SAFETY: plain calls on local out-structures, sized as asked.
+        unsafe {
+            let monitor = gdi::MonitorFromWindow(hwnd(window), gdi::MONITOR_DEFAULTTONEAREST);
+            if monitor.is_null() {
+                return 0;
+            }
+            let mut info: gdi::MONITORINFOEXW = std::mem::zeroed();
+            #[allow(clippy::cast_possible_truncation)] // a small structure
+            {
+                info.monitorInfo.cbSize = std::mem::size_of::<gdi::MONITORINFOEXW>() as u32;
+            }
+            if gdi::GetMonitorInfoW(monitor, (&raw mut info).cast()) == 0 {
+                return 0;
+            }
+            let mut mode: gdi::DEVMODEW = std::mem::zeroed();
+            #[allow(clippy::cast_possible_truncation)] // a small structure
+            {
+                mode.dmSize = std::mem::size_of::<gdi::DEVMODEW>() as u16;
+            }
+            if gdi::EnumDisplaySettingsW(
+                info.szDevice.as_ptr(),
+                gdi::ENUM_CURRENT_SETTINGS,
+                &raw mut mode,
+            ) == 0
+            {
+                return 0;
+            }
+            // 0 and 1: the hardware's default
+            if mode.dmDisplayFrequency > 1 {
+                mode.dmDisplayFrequency
+            } else {
+                0
+            }
+        }
+    }
+
     fn timer_period(&self, begin: bool, ms: u32) -> u32 {
         // SAFETY: plain calls.
         unsafe {
