@@ -6,7 +6,9 @@ is FPS unlock, shipped in every package and on by default.
 
 Decisions (2026-11-29):
 - **Code mods are C# on .NET 10.** ffx-rust hosts the runtime itself
-  (`hostfxr`); every package bundles it, so players install nothing.
+  (`hostfxr`). The runtime is the player's: the installer makes sure
+  .NET 10 is there and installs it when it isn't (the packages don't
+  carry it; user, 2026-11-29).
   Modders deliver ordinary .NET assemblies. Mods are not sandboxed (as
   with Fahrenheit on `FFX.exe`).
 - **FPS unlock is the first mod** on this API, not a core feature: it
@@ -25,7 +27,7 @@ Decisions (2026-11-29):
 ```text
 ffx-rust/
   ffx-rust(.exe)
-  dotnet/                     the bundled .NET runtime
+  modding/                    the mod SDK ffx-rust loads
   mods/
     yuta.fps-unlock/
       mod.toml                what the mod is
@@ -140,7 +142,7 @@ public sealed class FpsUnlock : Mod {
 - **Loading** (`crates/ffx-host/src/mods.rs`): before the game boots,
   ffx-rust reads `mods/*/mod.toml` and `mods.toml`, puts each enabled
   mod's `files/` in front of the game folder, and when a mod has an
-  assembly starts .NET from `dotnet/` beside it (`hostfxr`,
+  assembly starts the player's .NET 10 (`hostfxr`,
   `hostfxr_initialize_for_runtime_config`, then
   `load_assembly_and_get_function_pointer`), loads the SDK and hands it
   a table of ffx-rust's functions (hook, call, log, the arena's base).
@@ -165,6 +167,31 @@ public sealed class FpsUnlock : Mod {
   (docs/host.md, "The arena"), which the SDK adds.
 - **Files:** a game file a mod's `files/` holds (the same path as in the
   game folder or in an archive, without case) is read from there.
+- **Where .NET is:** `dotnet/` beside ffx-rust (when an installer puts a
+  private copy there), `DOTNET_ROOT`, then the usual installs: Windows
+  `%ProgramFiles%\dotnet` and the per-user `%LOCALAPPDATA%\Microsoft\dotnet`,
+  macOS `/usr/local/share/dotnet` and `/opt/homebrew/share/dotnet`, Linux
+  `/usr/lib/dotnet`, `/usr/share/dotnet`, `/usr/lib64/dotnet`, and
+  `~/.dotnet` everywhere (`dotnet-install`'s default). The newest
+  `host/fxr/<version>/` there is used. Without .NET the code mods don't
+  run (a line in the log says why) and file mods still do.
+
+## Packages
+
+`tools/package-release.sh` puts two things beside the programs:
+
+- `modding/`: the SDK, built by `tools/build-mods.py` (`dotnet build -c
+  Release`, deterministic, no PDBs, build paths mapped to `/ffx-rust`).
+- `mods/<id>/`: the bundled mods (`tools/release/bundled-mods.txt`, folders
+  under `mods/`), built the same way, without a copy of the SDK.
+
+The .NET runtime is not in the package: the installer provides it.
+
+The package check (`tools/release-files.py check`) allows the bundled
+mods' files (`mod.toml`, `settings.default.toml`, `README.txt`,
+assemblies and their `.deps.json`/`.runtimeconfig.json`) by place and
+kind, and searches their strings like every other file's. The release
+workflow installs the .NET 10 SDK (`actions/setup-dotnet`) to build them.
 
 ## Plan
 
@@ -172,8 +199,8 @@ public sealed class FpsUnlock : Mod {
    the order, `FFX_NO_MODS`/`FFX_MODS`; file overrides for the game
    folder, then for the archives' files. Tests with a mod folder in a
    temporary directory.
-2. **.NET host and the SDK.** `hostfxr` from `dotnet/` beside ffx-rust
-   (development: `DOTNET_ROOT` or the system's), the SDK (`mods/sdk`),
+2. **.NET host and the SDK.** `hostfxr` from the player's .NET 10
+   ("Where .NET is" above), the SDK (`mods/sdk`),
    hooks through the function table (`Port::Chain`), `Game.Call`,
    memory, logging, settings. A test mod that hooks a function and
    counts its calls, on Windows and Linux.
@@ -186,9 +213,8 @@ public sealed class FpsUnlock : Mod {
    machine code to patch. On by default, vsync on. Its F8 window, corner
    counter and hotkeys wait for an overlay (6.). In-game tests: camera,
    characters, cloth, effects, the time scale.
-4. **Packages.** CI builds the SDK and the bundled mods (`dotnet
-   publish`) and puts the .NET runtime (Microsoft's official build for
-   the package's platform, checked by hash) into `dotnet/`. The launcher
+4. **Packages.** CI builds the SDK and the bundled mods into the
+   package; the installer sees to .NET 10 on the player's computer. The launcher
    lists the mods and turns them on and off.
 5. **Fahrenheit proposal.** A write-up for the Fahrenheit crew: what a
    64-bit ffx-rust backend in Fahrenheit needs (address translation,

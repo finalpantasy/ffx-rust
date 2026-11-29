@@ -70,7 +70,22 @@ COMMON = {
     "licences/zvidlib-vp8-THIRD_PARTY_NOTICES.md",
     "licences/ffx-movie-NOTICE",
     "licences/ruffle-LICENSE.md",
+    # the mods' SDK (docs/mods.md, "Packages")
+    "modding/FfxRust.Modding.dll",
+    "modding/FfxRust.Modding.deps.json",
+    "modding/FfxRust.Modding.runtimeconfig.json",
 }
+
+# The bundled mods' files (mods/<id>/): allowed by place and kind, their
+# assemblies included (managed assemblies are PE files too). Their strings
+# are checked like every other file's.
+MOD_FILE = re.compile(r"^mods/[a-z0-9][a-z0-9._-]*/(mod\.toml|settings\.default\.toml|README\.txt|"
+                      r"[A-Za-z0-9._-]+\.(dll|deps\.json|runtimeconfig\.json))$")
+
+
+def bundled(rel):
+    """Whether `rel` is a file of a bundled mod."""
+    return MOD_FILE.match(rel) is not None
 # Steam's library by target (the Steamworks SDK's redistributable) and its notice
 STEAM_LIBRARY = {
     WINDOWS: "steam_api64.dll",
@@ -255,12 +270,13 @@ def check(root, dev, names, target=WINDOWS, steam=True):
         if f.is_dir():
             continue
         present.add(rel)
-        if rel not in allowed:
+        if rel not in allowed and not bundled(rel):
             problems.append(f"{rel}: not a file the {target} package holds (release-files.py package())")
         if GAME.search(f.name):
             problems.append(f"{rel}: a game file by its name")
         data = f.read_bytes()
-        if is_program(data) and rel not in progs:
+        if is_program(data) and rel not in progs and not bundled(rel) \
+                and not rel.startswith("modding/"):
             problems.append(f"{rel}: a program other than {sorted(progs)}")
         found = set()
         if not dev and rel == main and any(m in data for m in UNICORN_MARKS):

@@ -2,9 +2,10 @@
 //! runtime through `hostfxr` and hands the mod SDK (`FfxRust.Modding`,
 //! `mods/sdk`) a table of its functions ([`Api`]).
 //!
-//! - **Where .NET is:** `dotnet/` beside `ffx-rust` (the packages bundle
-//!   it), else `DOTNET_ROOT`, else the system's install. `hostfxr` is the
-//!   newest `host/fxr/<version>/` there.
+//! - **Where .NET is:** the player's .NET 10, which the installer sees to
+//!   (docs/mods.md, "Where .NET is"): `dotnet/` beside `ffx-rust`, else
+//!   `DOTNET_ROOT`, else the usual installs. `hostfxr` is the newest
+//!   `host/fxr/<version>/` there.
 //! - **Where the SDK is:** `modding/` beside `ffx-rust`, else
 //!   `FFX_MODDING_DIR`: `FfxRust.Modding.dll` and its
 //!   `.runtimeconfig.json`.
@@ -463,7 +464,7 @@ pub fn booted(e: &mut Exec) {
 }
 
 /// The .NET install: `dotnet/` beside `ffx-rust`, `DOTNET_ROOT`, the
-/// system's.
+/// usual system and per-user installs.
 fn dotnet_root(exe_dir: Option<&Path>) -> Option<PathBuf> {
     let mut tries: Vec<PathBuf> = Vec::new();
     if let Some(d) = exe_dir {
@@ -475,6 +476,10 @@ fn dotnet_root(exe_dir: Option<&Path>) -> Option<PathBuf> {
     if cfg!(windows) {
         if let Some(p) = std::env::var_os("ProgramFiles") {
             tries.push(PathBuf::from(p).join("dotnet"));
+        }
+        // a per-user install (dotnet-install.ps1's default)
+        if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+            tries.push(PathBuf::from(p).join("Microsoft").join("dotnet"));
         }
     } else if cfg!(target_os = "macos") {
         tries.push("/usr/local/share/dotnet".into());
@@ -653,7 +658,7 @@ pub fn start(table: &mut Table, mods: &[Mod], settings: Option<&Path>) {
 fn try_start(table: &mut Table, mods: &[Mod], settings: Option<&Path>) -> Result<(), String> {
     let exe = std::env::current_exe().ok();
     let exe_dir = exe.as_deref().and_then(Path::parent);
-    let root = dotnet_root(exe_dir).ok_or("no .NET runtime (dotnet/ beside ffx-rust)")?;
+    let root = dotnet_root(exe_dir).ok_or("no .NET 10 runtime installed")?;
     let fxr = hostfxr(&root).ok_or_else(|| format!("no hostfxr in {}", root.display()))?;
     let sdk = sdk_dir(exe_dir).ok_or("no FfxRust.Modding.dll (modding/ beside ffx-rust)")?;
     let assembly = sdk.join("FfxRust.Modding.dll");

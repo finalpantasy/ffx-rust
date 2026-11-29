@@ -3,6 +3,7 @@
 # launcher ffx-rust-launcher (crates/ffx-launcher: language and settings,
 # then Play; docs/formats/launcher.md), on Windows also ffx-launch.exe,
 # Steam's library, the licences and
+# the mods (the SDK and the bundled mods: docs/mods.md),
 # the player's README (docs/player.md), staged, checked and archived (M5
 # stage 5; docs/host.md, "The release package"). The release workflow
 # (.github/workflows/release.yml) runs it once per platform.
@@ -203,6 +204,11 @@ if [[ $steam == 1 ]]; then
     fi
     cp "tools/release/$steam_notice" "$stage/licences/"
 fi
+# the mods (docs/mods.md, "Packages"): the SDK in modding/ and the bundled
+# mods (tools/release/bundled-mods.txt) in mods/. The .NET 10 runtime they
+# run on is the player's (the installer sees to it), not in the package. A
+# dry run builds these too (dotnet, no cargo build).
+"$py" -I tools/build-mods.py "$stage"
 # the report names functions with it (ffx-rust looks beside itself)
 cp symbols/ffx.sym "$stage/ffx.sym"
 if [[ $windows == 1 ]]; then
