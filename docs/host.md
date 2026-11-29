@@ -1028,10 +1028,20 @@ What wgpu can't state is emulated:
 
 Not done: `GenerateMips` (the game's scenes so far don't call it),
 sampler `MipLODBias` (none of the game's samplers seen set it; reported),
-geometry shaders (the game has none), `ResizeBuffers` (the D3D11 back end
-doesn't resize either; the surface stretches). Problems are counted and
+geometry shaders (the game has none). Problems are counted and
 noted once each (`gfx wgpu: ...` in the notes, `Wgpu::problems`), GPU
 validation errors too.
+
+**Resizing** (2026-11-29): the native window can be resized and
+maximised; the game answers `WM_SIZE` with `ResizeBuffers`.
+`Backend::resize_buffers` gives the back end the new size (0 is the
+window's client size, as DXGI); wgpu drops its back buffer and the game's
+next `GetBuffer` makes one at the new size, and the layer's description
+follows. Before, the back buffer stayed 1280 x 720 while the game's own
+targets took the new size, every draw was skipped for its mismatched
+targets and the window went black. D3D11 and the null device keep their
+buffer (`None`: the old behaviour, Windows unchanged); offscreen wgpu does
+too.
 
 **The Iggy composite** draws through the `Backend` trait
 (`src/gfx/composite.rs`), so it lands on the wgpu device unchanged: its

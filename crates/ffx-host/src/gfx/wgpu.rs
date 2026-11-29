@@ -3541,6 +3541,35 @@ impl Backend for Wgpu {
         r
     }
 
+    fn resize_buffers(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> Option<(u32, u32)> {
+        // offscreen (traces, headless): the buffer stays as it is
+        let (ww, wh) = self.window.as_ref()?.size();
+        let w = if width == 0 { ww } else { width };
+        let h = if height == 0 { wh } else { height };
+        if w == 0 || h == 0 {
+            // minimised: keep the buffer (DXGI keeps a size of at least 1)
+            return Some((self.swap_desc[0], self.swap_desc[1]));
+        }
+        self.swap_desc[0] = w;
+        self.swap_desc[1] = h;
+        if format != 0 {
+            self.swap_desc[4] = format;
+        }
+        // the old buffer goes; the game's next GetBuffer makes the new one
+        // (DXGI requires every reference to it released before the call)
+        if id == self.back_buffer {
+            self.objects.remove(&id);
+            self.back = None;
+        }
+        Some((w, h))
+    }
+
     fn create(&mut self, id: u32, what: &Create<'_>) -> u32 {
         if self.dev.is_none() {
             return E_FAIL;

@@ -317,6 +317,22 @@ pub trait Backend: Send {
     fn create_device(&mut self, desc: &SwapChainDesc, flags: u32) -> u32;
     /// The swap chain's back buffer, as object `id`.
     fn back_buffer(&mut self, id: u32) -> u32;
+    /// `IDXGISwapChain::ResizeBuffers` with the game's `width`, `height`
+    /// and `format` (0: as DXGI, the window's client size, the format kept):
+    /// the back buffer `id` takes the new size, and the next `GetBuffer`
+    /// hands out the new one. Returns the size it took, `None` for a back
+    /// end that keeps its buffer (D3D11 on its fixed window, the null
+    /// device: the layer then keeps the old behaviour, only its own copy
+    /// of the description changes).
+    fn resize_buffers(
+        &mut self,
+        _id: u32,
+        _width: u32,
+        _height: u32,
+        _format: u32,
+    ) -> Option<(u32, u32)> {
+        None
+    }
     /// Makes object `id`: an `HRESULT`.
     fn create(&mut self, id: u32, what: &Create<'_>) -> u32;
     /// The game's last reference to `id` went.
@@ -1834,12 +1850,23 @@ impl Gfx {
                 S_OK
             }
             ("IDXGISwapChain", "ResizeBuffers") => {
-                // (count, width, height, format, flags); 0 keeps the size
-                if a[2] != 0 {
-                    self.desc.0[0] = a[2];
-                }
-                if a[3] != 0 {
-                    self.desc.0[1] = a[3];
+                // (count, width, height, format, flags). A back end that
+                // resizes its buffer (wgpu on a resizable window) says which
+                // size it took (0 is the window's client size, as DXGI);
+                // otherwise 0 keeps the size, as before.
+                if let Some((w, h)) =
+                    self.backend
+                        .resize_buffers(self.back_buffer, a[2], a[3], a[4])
+                {
+                    self.desc.0[0] = w;
+                    self.desc.0[1] = h;
+                } else {
+                    if a[2] != 0 {
+                        self.desc.0[0] = a[2];
+                    }
+                    if a[3] != 0 {
+                        self.desc.0[1] = a[3];
+                    }
                 }
                 if a[4] != 0 {
                     self.desc.0[4] = a[4];
