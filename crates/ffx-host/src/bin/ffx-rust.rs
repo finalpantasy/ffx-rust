@@ -235,7 +235,25 @@ fn run() -> ExitCode {
         60
     }));
     let t = Instant::now();
-    let table = ffx_host::ports::table();
+    let mut table = ffx_host::ports::table();
+    // the mods (docs/mods.md): beside this program and in the game
+    // folder; a player's run takes the enabled ones, other runs only
+    // those FFX_MODS names
+    let mut mod_roots: Vec<PathBuf> = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("mods")))
+        .into_iter()
+        .collect();
+    if !mod_roots.contains(&game.join("mods")) {
+        mod_roots.push(game.join("mods"));
+    }
+    let selection = ffx_host::mods::Selection::from_env(player && replay.is_none());
+    // mods.toml and the mods' settings beside GameSetting.ini
+    let settings = opts.documents.as_deref().map(|d| {
+        let sq = ffx_host::files::child(d, "SQUARE ENIX");
+        ffx_host::files::child(&sq, "FINAL FANTASY X&X-2 HD Remaster")
+    });
+    let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
     let mut exec = match ffx_host::boot_opts(&game.join("FFX.exe"), table, &opts) {
         Ok(e) => e,
         Err(e) => {
@@ -250,6 +268,9 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if !mods.mods.is_empty() {
+        ffx_host::mods::dotnet::booted(&exec);
+    }
     if let Err(e) = ffx_host::harness::start(exec.shared()) {
         eprintln!("harness: {e}");
         return ExitCode::FAILURE;

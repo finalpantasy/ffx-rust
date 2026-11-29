@@ -72,14 +72,15 @@ pub struct Mod {
 
 impl Mod {
     /// The folder its game files are in: `files/` when it has one, else
-    /// its own folder.
+    /// its own folder for a mod without code (the hook's file mods); a code
+    /// mod without `files/` has none.
     #[must_use]
-    pub fn content(&self) -> PathBuf {
+    pub fn content(&self) -> Option<PathBuf> {
         let files = self.dir.join("files");
         if files.is_dir() {
-            files
+            Some(files)
         } else {
-            self.dir.clone()
+            self.manifest.assembly.is_none().then(|| self.dir.clone())
         }
     }
 
@@ -266,7 +267,9 @@ impl FileIndex {
     pub fn build(mods: &[Mod]) -> Self {
         let mut files = HashMap::new();
         for m in mods {
-            let root = m.content();
+            let Some(root) = m.content() else {
+                continue;
+            };
             let own = root == m.dir;
             let mut paths = Vec::new();
             walk(&root, &mut paths);
@@ -395,7 +398,8 @@ pub fn setup(
             (CD_FILE_SIZE_PC, Link::Rust(cd_file_size)),
         ];
         for (addr, link) in hooked {
-            if !table.chain(addr, link) {
+            // CDfileSize_CD has no entry: the PC game never reaches it
+            if !table.chain(addr, link) && addr != CD_FILE_SIZE_CD {
                 crate::log::note(&format!(
                     "mods: nothing at {addr:#010x} to hook for the files"
                 ));
@@ -467,6 +471,7 @@ fn open_file(e: &mut Exec, args: &Args, next: Next) -> Ret {
                 .ok()
                 .and_then(|mut f| f.open_host(&m.path));
             if let Some(h) = handle {
+                crate::log::note(&format!("mods: {key} from {}", m.owner));
                 let mut mem = e.mem();
                 ffx_bridge::Mem::write(&mut mem, file, h);
                 ffx_bridge::Mem::write(&mut mem, file + 4, 0u32);

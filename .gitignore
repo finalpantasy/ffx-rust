@@ -15,3 +15,6 @@
 /app/src-tauri/gen/
 __pycache__/
 /.claude/worktrees/
+# the mods' .NET builds (mods/*/bin, obj)
+mods/**/bin/
+mods/**/obj/

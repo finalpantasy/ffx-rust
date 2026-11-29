@@ -166,7 +166,11 @@ extern "C" fn api_log(level: i32, text: *const u8, len: usize) {
         2 => "error: ",
         _ => "",
     };
-    crate::log::note(&format!("mod: {kind}{}", String::from_utf8_lossy(bytes)));
+    // stderr too: the notes the report keeps are capped, and a mod's log
+    // is for players and modders (ffx-launch keeps stderr in ffx-rust.log)
+    let line = format!("mod: {kind}{}", String::from_utf8_lossy(bytes));
+    eprintln!("{line}");
+    crate::log::note(&line);
 }
 
 extern "C" fn api_hook(addr: u32, id: u32) -> i32 {

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- An example mod (docs/mods.md): counts two functions' calls. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <AssemblyName>yuta.hello-hooks</AssemblyName>
+    <RootNamespace>Yuta.HelloHooks</RootNamespace>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- ffx-rust brings the SDK: referenced, not copied -->
+    <ProjectReference Include="../../sdk/FfxRust.Modding.csproj" Private="false" ExcludeAssets="runtime" />
+    <None Include="mod.toml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

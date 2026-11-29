@@ -1,0 +1,192 @@
+// What a mod sees: its base class, its context, hooked calls and the game.
+using System.Runtime.CompilerServices;
+
+namespace FfxRust.Modding;
+
+/// <summary>A mod: one class per mod assembly derives from this.</summary>
+public abstract class Mod {
+    /// <summary>The mod's context, set before <see cref="Load" />.</summary>
+    public ModContext Context { get; internal set; } = null!;
+
+    /// <summary>Runs once, before the game boots: add hooks here.</summary>
+    public abstract void Load(ModContext ctx);
+}
+
+/// <summary>A hook: the call, which it passes on with <see cref="Call.Next" /> (or doesn't, to replace the function).</summary>
+public delegate void HookFn(ref Call call);
+
+/// <summary>A function's calling convention in FFX.exe (<c>symbols/ffx.sym</c> names them).</summary>
+public enum Conv : uint {
+    /// <summary>Arguments on the stack, the caller pops them.</summary>
+    Cdecl = 0,
+    /// <summary>Arguments on the stack, the callee pops them.</summary>
+    Stdcall = 1,
+    /// <summary><c>this</c> in <c>ecx</c>, the rest on the stack.</summary>
+    Thiscall = 2,
+    /// <summary>The first two in <c>ecx</c> and <c>edx</c>, the rest on the stack.</summary>
+    Fastcall = 3,
+    /// <summary>As <see cref="Fastcall" />, the caller pops.</summary>
+    FastcallCallerPops = 4,
+}
+
+/// <summary>What a mod has: its id and folders, its hooks, its log.</summary>
+public sealed class ModContext {
+    internal ModContext(Mod mod, string id, string name, string folder, string data) {
+        Mod = mod;
+        Id = id;
+        Name = name;
+        ModFolder = folder;
+        DataFolder = data;
+    }
+
+    internal Mod Mod { get; }
+    internal int HookCount { get; private set; }
+
+    /// <summary>The mod's id (<c>mod.toml</c>).</summary>
+    public string Id { get; }
+
+    /// <summary>The mod's name.</summary>
+    public string Name { get; }
+
+    /// <summary>The mod's folder (its assembly, its <c>settings.default.toml</c>).</summary>
+    public string ModFolder { get; }
+
+    /// <summary>The player's folder for this mod (its <c>settings.toml</c>); created on first use.</summary>
+    public string DataFolder { get; }
+
+    /// <summary>
+    ///     Hooks the function at <paramref name="addr" /> (its address in FFX.exe). Several mods may hook one
+    ///     function: the hook added last runs first. Only in <see cref="Mod.Load" />. False when nothing is there to
+    ///     hook (logged).
+    /// </summary>
+    public bool Hook(uint addr, HookFn hook) {
+        bool ok = Host.Hook(this, addr, hook);
+        if (ok) HookCount++;
+        return ok;
+    }
+
+    /// <summary>An information line in ffx-rust's log, with the mod's id.</summary>
+    public void Log(string text) => Modding.Log.Info($"{Id}: {text}");
+
+    /// <summary>A warning in ffx-rust's log, with the mod's id.</summary>
+    public void Warn(string text) => Modding.Log.Warn($"{Id}: {text}");
+}
+
+/// <summary>One call of a hooked function: its arguments, the rest of the chain, its result.</summary>
+public unsafe ref struct Call {
+    private readonly CallFrame* _f;
+    internal bool WentOn;
+
+    internal Call(CallFrame* f) {
+        _f = f;
+        WentOn = false;
+    }
+
+    /// <summary>The function's address.</summary>
+    public readonly uint Address => _f->Addr;
+
+    /// <summary>Its convention.</summary>
+    public readonly Conv Conv => (Conv)_f->Conv;
+
+    /// <summary><c>ecx</c> (<c>this</c> of a <see cref="Conv.Thiscall" />).</summary>
+    public readonly ref uint Ecx => ref _f->Ecx;
+
+    /// <summary><c>edx</c>.</summary>
+    public readonly ref uint Edx => ref _f->Edx;
+
+    /// <summary>How many stack words the caller passed.</summary>
+    public readonly int Words => (int)_f->Words;
+
+    /// <summary>
+    ///     Argument <paramref name="i" /> in the function's order: the register ones first (<c>this</c> for a
+    ///     <see cref="Conv.Thiscall" />), then the stack words. Writable: a change before <see cref="Next" /> is passed on.
+    /// </summary>
+    public readonly ref uint Arg(int i) {
+        int regs = Conv switch { Conv.Thiscall => 1, Conv.Fastcall or Conv.FastcallCallerPops => 2, _ => 0 };
+        if (i < regs) return ref i == 0 ? ref _f->Ecx : ref _f->Edx;
+        int s = i - regs;
+        if ((uint)s >= _f->Words) throw new ArgumentOutOfRangeException(nameof(i));
+        return ref _f->Stack[s];
+    }
+
+    /// <summary>Argument <paramref name="i" /> as a float (a 32-bit float argument).</summary>
+    public readonly float ArgF(int i) => BitConverter.UInt32BitsToSingle(Arg(i));
+
+    /// <summary>Sets argument <paramref name="i" /> to a float.</summary>
+    public readonly void SetArgF(int i, float v) => Arg(i) = BitConverter.SingleToUInt32Bits(v);
+
+    /// <summary>Runs the rest of the chain (the hooks added before this one, then the function) with the arguments as they are now.</summary>
+    public void Next() {
+        WentOn = true;
+        Host.Api->Next(_f);
+    }
+
+    /// <summary>The result in <c>eax</c> (after <see cref="Next" />, or set to replace it).</summary>
+    public readonly uint Eax {
+        get => _f->Eax;
+        set { _f->Eax = value; _f->Flags |= CallFrame.RetEax; }
+    }
+
+    /// <summary>The result in <c>edx</c> (the high half of a 64-bit one).</summary>
+    public readonly uint EdxResult {
+        get => _f->RetEdx;
+        set { _f->RetEdx = value; _f->Flags |= CallFrame.RetEdxFlag; }
+    }
+
+    /// <summary>A float result (<c>ST0</c>).</summary>
+    public readonly double St0 {
+        get => _f->St0;
+        set { _f->St0 = value; _f->Flags |= CallFrame.RetSt0; }
+    }
+
+    /// <summary>Whether the function returned a float (<c>ST0</c>).</summary>
+    public readonly bool HasSt0 => (_f->Flags & CallFrame.RetSt0) != 0;
+}
+
+/// <summary>The game: its functions and its memory.</summary>
+public static unsafe class Game {
+    private static byte* _base;
+
+    private static byte* Base {
+        get {
+            if (_base == null) _base = Host.Api->Arena();
+            if (_base == null) throw new InvalidOperationException("the game's memory exists once the game booted");
+            return _base;
+        }
+    }
+
+    /// <summary>A pointer to game address <paramref name="addr" />. Game addresses (and pointers stored in game memory) are 32-bit.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static T* Ptr<T>(uint addr) where T : unmanaged => (T*)(Base + addr);
+
+    /// <summary>The game address of a pointer <see cref="Ptr{T}" /> gave.</summary>
+    public static uint Address(void* p) => (uint)((byte*)p - Base);
+
+    /// <summary>Reads a <typeparamref name="T" /> at game address <paramref name="addr" />.</summary>
+    public static T Read<T>(uint addr) where T : unmanaged => Unsafe.ReadUnaligned<T>(Base + addr);
+
+    /// <summary>Writes a <typeparamref name="T" /> at game address <paramref name="addr" />.</summary>
+    public static void Write<T>(uint addr, T value) where T : unmanaged => Unsafe.WriteUnaligned(Base + addr, value);
+
+    /// <summary>
+    ///     Calls the game's function at <paramref name="addr" /> on the game thread (from a hook): its <c>eax</c>.
+    ///     <paramref name="args" /> are its arguments in order (<c>this</c> first for a <see cref="Conv.Thiscall" />).
+    /// </summary>
+    public static uint Call(uint addr, Conv conv, params ReadOnlySpan<uint> args) => Invoke(addr, conv, args, 0).Eax;
+
+    /// <summary>As <see cref="Call" /> for a function returning a float (<c>ST0</c>).</summary>
+    public static float CallF(uint addr, Conv conv, params ReadOnlySpan<uint> args) => (float)Invoke(addr, conv, args, 1).St0;
+
+    private static CallOut Invoke(uint addr, Conv conv, ReadOnlySpan<uint> args, uint flt) {
+        int regs = conv switch { Conv.Thiscall => 1, Conv.Fastcall or Conv.FastcallCallerPops => 2, _ => 0 };
+        uint ecx = args.Length > 0 && regs > 0 ? args[0] : 0;
+        uint edx = args.Length > 1 && regs > 1 ? args[1] : 0;
+        ReadOnlySpan<uint> stack = args.Length > regs ? args[regs..] : [];
+        CallOut o = default;
+        fixed (uint* s = stack) {
+            if (Host.Api->Call(addr, (uint)conv, ecx, edx, s, (uint)stack.Length, flt, &o) != 0)
+                throw new InvalidOperationException("Game.Call works on a game thread, from a hook");
+        }
+        return o;
+    }
+}

@@ -1382,6 +1382,7 @@ fn watchdog(shared: &std::sync::Weak<Shared>) {
 /// it to go on to the hooks added before it and, after them, the entry
 /// they replaced.
 #[derive(Debug, Clone, Copy)]
+#[repr(C)] // inside the mods' `CallFrame` (crate::mods::dotnet)
 pub struct Next {
     chain: u32,
     /// The hooks still to run: `links[left - 1]` next, the end at 0.
