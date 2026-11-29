@@ -3,75 +3,114 @@
 # (mods/yuta.fps-unlock/settings.toml beside GameSetting.ini). A change there is
 # read at the next start. A newer ffx-rust replaces only settings.default.toml.
 
+# @label General
 [frames]
 # The whole mod. false gives the game back its own timing, frame limiter and vsync.
+# @label On
 enabled = true
 # How fast the game draws: "game" (its own 30 fps), "monitor" (the refresh rate of
 # the monitor the window is on), "fixed" (fixed_fps) or "unlimited" (no limiter).
+# @label Frame rate
+# @choices game=The game's 30 fps | monitor=The monitor's refresh rate | fixed=Fixed | unlimited=Unlimited
 target = "monitor"
 # The frame rate of target "fixed", 10 to 1000.
+# @label Fixed frame rate
+# @range 10 1000
+# @step 1
 fixed_fps = 120.0
 # "game" (as the game's own setting has it), "on" or "off" for every present.
+# @label Vsync
+# @choices game=As the game's setting | on=On | off=Off
 vsync = "on"
 # The fps counter in the top-right corner (not drawn yet: ffx-rust has no overlay
 # for mods so far).
+# @label FPS counter
 overlay = true
 # What a drawn frame without a tick of the world does: "redraw" (the game draws
 # again with the world held still, so the camera and the characters can move
 # between ticks) or "repeat" (the last frame again, as the Esc menu does).
+# @label Frames between ticks
+# @choices redraw=Redraw | repeat=Repeat
 between_ticks = "redraw"
 # The effects on frames between ticks: "replay" (what they drew at the last tick
 # is drawn again: the game's speed, drawn every frame), "run" (they run every
 # drawn frame: too fast) or "hold" (missing between ticks: they flicker).
+# @label Effects between ticks
+# @choices replay=Replay | run=Run | hold=Hold
 effects = "replay"
 
+# @label Speed
 [frames.speed]
 # Game time per real second, 0.05 to 100 (1.0 is the game's speed). A scale above
 # 1.0 starts at 1.0 and ramps up over the first seconds in the world.
+# @label Time scale
+# @range 0.05 100
 time_scale = 1.0
 # The fast-forward and slow-motion scales of the hotkeys (Ctrl+F9, Shift+F9; not
 # yet in ffx-rust).
+# @label Fast-forward scale
+# @range 1 100
 fast = 10.0
+# @label Slow-motion scale
+# @range 0.05 1
 slow = 0.25
 # Sound off while faster than 1.0, as the game's own booster does.
+# @label Mute when fast
 mute_when_fast = true
 # Also 1.0 where the game's booster won't speed up (its maps and spells, the
 # sphere grid, a load).
+# @label Respect the booster's limits
 booster_limits = true
 # The scene's own animations follow the time scale and the pause: the water, the
 # scrolling clouds and other scrolling or animated surfaces, the radial blur, light
 # flashes. false: they run in real time, as in the game.
+# @label Scene animations follow the time scale
 scene_time = true
 
+# @label Smooth movement
 [frames.interpolate]
 # Draw the camera between its last two ticks (the picture is one tick, 33 ms, behind).
+# @label Camera
 camera = true
 # Draw each character's place and facing between its last two ticks.
+# @label Characters
 characters = true
 # ... and its bones (its animation).
+# @label Bones
 bones = true
 # ... and its cloth and hair (needs hold.cloth).
+# @label Cloth and hair
 cloth = true
 # Draw the map's moving objects (field animated parts, lifts, gates, boats and
 # other objects the scripts move) between their last two ticks.
+# @label Map objects
 objects = true
 # Also move the camera on frames of between_ticks = "repeat".
+# @label Camera on repeated frames
 repeats = true
 
+# @label Cuts
+# @advanced
 [frames.cuts]
 # A camera that moved further than this in one tick (world units) cut to a new
 # shot: drawn as the tick has it, with the characters.
+# @range 1 1000
 camera_distance = 100.0
 # A camera that turned more than this in one tick (degrees) cut.
+# @range 1 180
 camera_degrees = 45.0
 # A camera the game sets at once (scripts, magic) is a cut when its step jumps.
 game_sets = true
 # A character or map object that moved further than this in one tick (world
 # units) warped: drawn as it is.
+# @range 1 1000
 character_distance = 50.0
 # A character or map object that turned more than this in one tick (degrees) warped.
+# @range 1 180
 character_degrees = 120.0
 
+# @label Held between ticks
+# @advanced
 [frames.hold]
 # What redrawn frames hold still, which would otherwise run once per drawn frame:
 # the characters' bones and motion events (Ch_CalcMiddle),
@@ -83,14 +122,22 @@ fades = true
 # the cloth and hair (Sg_ClothStep).
 cloth = true
 
+# @label Budget
+# @advanced
 [frames.budget]
 # The most real time one frame counts, in seconds (the game's own is 0.3).
+# @range 0.05 1
 max_real_time = 0.3
 # The most ticks one frame runs, 1 to 892.
+# @range 1 892
+# @step 1
 max_ticks = 100
 # The most time one frame's game update may take, in ms (5 to 300): past it the
 # frame runs fewer ticks and the game runs slower than time_scale asks.
+# @range 5 300
 max_update_ms = 40.0
 # How many whole game updates one frame runs before it uses the game's exec
 # frames for more ticks, 1 to 10.
+# @range 1 10
+# @step 1
 whole_updates = 4

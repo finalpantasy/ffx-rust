@@ -61,6 +61,34 @@ assembly = "yuta.fps-unlock.dll" # optional: the code
 enabled = true                   # when mods.toml doesn't list it
 ```
 
+## Settings for players to change
+
+A mod's `settings.default.toml` is also the description of its settings,
+which the launcher (its mod settings) and the in-game mod window (F8) show
+as controls. Plain TOML with comments; no extra file.
+
+- Each setting's comment lines directly above it are its help text.
+- A table (`[frames.speed]`) is a group, shown in file order.
+- Lines in a comment that start with `# @` are hints, not help text:
+
+| Hint | On | Means |
+|---|---|---|
+| `@label Text` | a setting or a table (above its `[header]`) | the name shown (default: the key, `_` as spaces) |
+| `@choices a=Label \| b=Label` | a string | the values allowed, each with the name shown (`=Label` optional) |
+| `@range MIN MAX` | a number | a slider from MIN to MAX |
+| `@step N` | a number | its step (1 for whole numbers) |
+| `@advanced` | a setting or a table | shown folded, under "Advanced" |
+| `@hidden` | a setting or a table | not shown |
+| `@restart` | a setting | takes effect at the next start (the UI says so) |
+
+- A `true`/`false` value is a checkbox; a string without `@choices` and a
+  number without `@range` are text and number fields.
+- The player's values are `settings.toml` in the mod's folder under the
+  game's settings folder (`mods/<id>/settings.toml` beside
+  `GameSetting.ini`), made from the defaults on first use. The launcher and
+  the in-game window write only the lines that changed, and keep the
+  comments.
+
 ## For modders
 
 A code mod references `FfxRust.Modding` (the SDK, MIT, in this
