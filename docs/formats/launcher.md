@@ -194,7 +194,8 @@ back with CR LF, the six keys changed in place, every other key and the
 key bindings untouched. With no file, OK writes only the six keys,
 `Language` first (the game adds the rest with its defaults the first time
 it saves). Pressing a game in the menu without ever saving leaves the
-file as it is: with no file, the game starts in Japanese.
+file as it is: with no file, the game starts in Japanese. ffx-rust's
+launcher differs here (below).
 
 ### The staff roll (`CreditForm`, `StaffBinParser`)
 
@@ -258,6 +259,11 @@ for a started program when the launcher's environment lacks it.
 
 **Differences** from the original, on purpose or for want of the platform:
 
+- with no settings file, starting a game first writes one holding only
+  `Language`, the system's language as `LoadIniFile` picks it
+  (`GetUserDefaultLangID`; the locale off Windows), so a first run isn't
+  in Japanese; the game fills in every other key with its defaults
+  (docs/formats/platform.md). An existing file is never touched this way;
 - the version shown is ffx-rust's (`Version 0.1.0`);
 - fonts are the system's look-alikes (Microsoft Sans Serif, Arial and
   Arial Bold on Windows; Liberation Sans or DejaVu on Linux; Arial on a

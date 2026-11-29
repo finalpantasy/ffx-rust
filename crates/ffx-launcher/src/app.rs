@@ -10,7 +10,7 @@ use crate::menu::{self, Action, Layout, Rect, Selector, Texts};
 use crate::{settings, system};
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, TextureHandle, Vec2};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -234,6 +234,20 @@ impl Launcher {
         Ok(())
     }
 
+    /// Ours, not the original's: with no settings file yet, a game start
+    /// writes one holding the system's language (`load_ini` put it into the
+    /// settings in memory), so the first run isn't in Japanese, the game's
+    /// default without a file. The game fills in the other keys
+    /// (docs/formats/launcher.md, "Differences").
+    fn write_first_settings(&mut self) {
+        if self.settings_path.as_deref().is_none_or(Path::exists) {
+            return;
+        }
+        if let Err(e) = self.save_ini() {
+            eprintln!("ffx-rust-launcher: {e}");
+        }
+    }
+
     /// The master volume of the settings: `MasterVolume`, 0 when muted.
     fn apply_ini_volume(&self) {
         let ini = self.ini.as_ref();
@@ -387,6 +401,7 @@ impl Launcher {
             self.message = Some("The game was not found. Start the launcher from the game folder, or set FFX_GAME_DIR.".to_owned());
             return;
         };
+        self.write_first_settings();
         let dir = if in_game_dir { self.game.clone() } else { None };
         match system::start(&program, args, dir.as_deref()) {
             Ok(()) => self.closing = true,

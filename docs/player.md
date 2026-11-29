@@ -44,8 +44,10 @@ shows the menu's pictures and music from your copy of the game.
    launcher.
 2. Click **FINAL FANTASY X**. ffx-rust starts and the launcher closes.
 
-Without a saved setting the game starts in Japanese, as the normal game
-does, so open SETTING once before you play.
+If you never saved a setting, the launcher saves your system's language
+the first time you start the game, so the game doesn't start in Japanese
+(the normal launcher would leave it in Japanese). You can change it in
+SETTING at any time.
 
 ADDITIONAL CREDITS shows the remaster's staff list. On Windows, the other
 entries (Eternal Calm, FINAL FANTASY X-2, Last Mission, Credits & Bonus
