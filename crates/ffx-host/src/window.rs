@@ -420,21 +420,21 @@ fn update_window(_: &mut Exec, args: &Args) -> Ret {
     ret(platform::get().update_window(a(args, 0)))
 }
 
-/// `DestroyWindow(hwnd)`: the platform's, then the game's procedure gets
-/// the `WM_DESTROY` Windows sends during the call (on a platform with real
-/// windows, as `WM_CREATE`). The game answers it with `PostQuitMessage`
-/// (`Phyre_PFramework_PWindowWin32Base_WndProc`), whose `WM_QUIT` ends its
-/// message loop: quitting from the game's menu posts `WM_CLOSE`, whose
-/// handler destroys the window. Without it the loop ran on with no window.
+/// `DestroyWindow(hwnd)`: the game's procedure gets the `WM_DESTROY`
+/// Windows sends during the call (on a platform with real windows, as
+/// `WM_CREATE`), while the window still exists (the procedure finds its
+/// object through `GetWindowLongA(GWL_USERDATA)` and ignores a window
+/// without one), then the platform destroys it. The game answers it with
+/// `PostQuitMessage` (`Phyre_PFramework_PWindowWin32Base_WndProc`), whose
+/// `WM_QUIT` ends its message loop: quitting from the game's menu posts
+/// `WM_CLOSE`, whose handler destroys the window. Without it the loop ran
+/// on with no window.
 fn destroy_window(e: &mut Exec, args: &Args) -> Ret {
     let h = a(args, 0);
-    let proc_ = game_proc(h).filter(|_| platform::get().windowed());
-    let r = platform::get().destroy_window(h);
-    if r != 0
-        && let Some(p) = proc_
-    {
+    if let Some(p) = game_proc(h).filter(|_| platform::get().windowed()) {
         call_game(e, p, [h, WM_DESTROY, 0, 0]);
     }
+    let r = platform::get().destroy_window(h);
     if let Ok(mut l) = WINDOWS.lock() {
         l.retain(|e| e.0 != h);
     }
