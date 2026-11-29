@@ -68,7 +68,7 @@ repository under `mods/sdk`) and has one class deriving from `Mod`:
 public sealed class FpsUnlock : Mod {
     public override void Load(ModContext ctx) {
         // runs once, before the game boots
-        ctx.Hook(0x00821e80, Conv.Cdecl, words: 1, OnFrameSync);
+        ctx.Hook(0x00821e80, OnFrameSync);
     }
     static void OnFrameSync(ref Call call) {
         // before the original
@@ -84,21 +84,56 @@ public sealed class FpsUnlock : Mod {
   go on (or doesn't, to replace it). Every call to the function reaches
   the chain, whoever makes it: ffx-rust's ports call each other through
   one dispatcher (`Exec::call`, docs/host.md "The function table").
+  `ctx.Hook` returns false (and logs it) for an address with no function
+  of ffx-rust's.
+- **The caller:** `call.Caller` is the function that made the call (its
+  `FFX.exe` address; 0 when unknown). `ctx.Hook(addr, caller, hook)`
+  hooks only the calls `caller` makes; every other call goes on as if
+  the hook weren't there (FPS unlock holds the effect calls of
+  `Sg_MainLoop`'s draw loop this way and leaves their other callers
+  alone). The patches of a call site that Fahrenheit mods make become
+  this.
 - **Arguments and results** are the original's: `call.Arg(i)` (32-bit
   words, `ArgF(i)` as a float), `call.Ecx`/`Edx` for `thiscall` and
   `fastcall`, `call.Eax`, `call.Edx`, `call.St0` for the result.
   Changing an argument before `Next()` passes the change on.
-- **Calling game functions:** `Game.Call(addr, conv, args...)`, also
-  from a hook.
+- **Calling game functions:** `Game.Call(addr, conv, args...)` from a
+  hook (on the game thread that runs it). The call goes through the
+  whole chain of a hooked function, the caller's own hook included: a
+  mod that calls a function it hooks lets its own call through (a flag
+  it sets around the call). When the run ends during the call (the
+  executor stops), it throws `GameStoppedException`; the SDK takes it
+  quietly when the hook returns, and the stop goes on in ffx-rust.
 - **Game memory:** `Game.Ptr<T>(addr)` is a pointer to the game's
   address `addr` (an unmanaged `T`); `Game.Read<T>`/`Write<T>`. Game
   addresses are 32-bit and so are pointers stored in game memory:
-  `Game.Ptr<T>(*(uint*)p)` follows one.
-- **Settings, logging, files:** `ctx.Settings` (the mod's TOML),
-  `ctx.Log`, `ctx.ModFolder`.
-- **The frame:** `ctx.Frame` events (`BeforeTick`, `AfterTick`,
-  `BeforePresent`), and the presentation's controls ffx-rust offers mods
-  (vsync, a frame-rate cap).
+  `Game.Ptr<T>(*(uint*)p)` follows one. What a mod hands the game by
+  address (a matrix, an argument block) must be game memory too:
+  `Game.Alloc(size, align)` gives zeroed blocks of a region ffx-rust maps
+  for the mods at the boot (1 MB, never freed; from the first hook on).
+- **Settings:** `ctx.Settings` is `settings.toml` in the mod's folder
+  under the settings folder, copied from the mod's
+  `settings.default.toml` (comments and all) on its first start; a key
+  the file lacks has the default's value. `Settings.Get("frames.vsync")`
+  gives a value as text (`on`, `true`, `120.0`), `Settings.Problems` the
+  lines it could not read, `Settings.Write(...)` changes values in place
+  (keeping the comments). The subset of TOML read: comments, tables,
+  dotted keys, strings, booleans, numbers.
+- **Logging, files:** `ctx.Log`, `ctx.Warn`, `ctx.Error` (ffx-rust's
+  log and stderr, `mod: <id>: ...`), `ctx.ModFolder`, `ctx.DataFolder`.
+- **The frame** (`Frame`, from a hook): `Frame.SetInterval(seconds)`
+  sets the frame limiter's interval (`Game_Main`'s loop starts a frame
+  once that much time passed since the last; 0 uncapped; `null` the
+  game's own 2 vsyncs, 1 in the main menu). `Frame.SetVsync(on)` presents
+  every frame with vsync, without, or (`null`) as the game's setting has
+  it (the renderer's byte `+0x131c`, which `Renderer_PresentFlip` passes
+  to `Present` as the sync interval, set around each flip).
+  `Frame.RefreshRate` is the refresh rate of the monitor the window is
+  on (0 unknown: headless). These work on the D3D11 device (Windows) and
+  the wgpu one (Linux, macOS: `Fifo` with vsync, else `Immediate` or
+  `Mailbox`). On the virtual clock (the harness, `--gfx-null` runs) the
+  interval is at least 1 ms: game time moves only in the limiter's sleep
+  there.
 
 ## How it works
 
@@ -112,9 +147,20 @@ public sealed class FpsUnlock : Mod {
   The SDK loads each mod in its own `AssemblyLoadContext` and runs its
   `Load`.
 - **Hooks** live in the function table: a hooked address gets an entry
-  whose port runs the chain (`Port::Hooked`); the replaced entry is the
+  whose port runs the chain (`Port::Chain`); the replaced entry is the
   chain's end. `Exec::call` finds it as it finds any port, so a hook
-  costs one call into .NET per call of the function.
+  costs one call into .NET per call of the function. The caller is the
+  host entry the thread was in before the hooked one (`exec::spot`, the
+  ports it is inside).
+- **The boundary:** a panic in a call from .NET (the executor's stop
+  unwinds as one) is caught where it enters .NET, reported to the mod
+  and raised again once the hook returned, so it never unwinds through
+  .NET's frames.
+- **The frame's controls** are the clock's (`Clock::set_frame_interval`,
+  `set_vsync`): `Game_Main`'s loop and the virtual clock's limiter sleep
+  read the interval, the `Renderer_PresentFlip` wrapper the vsync; the
+  refresh rate is the platform's (`Platform::refresh_hz`: the monitor of
+  the window on Windows, winit's on the native platform).
 - **Memory** is the arena: a game address is an offset from its base
   (docs/host.md, "The arena"), which the SDK adds.
 - **Files:** a game file a mod's `files/` holds (the same path as in the
@@ -128,14 +174,18 @@ public sealed class FpsUnlock : Mod {
    temporary directory.
 2. **.NET host and the SDK.** `hostfxr` from `dotnet/` beside ffx-rust
    (development: `DOTNET_ROOT` or the system's), the SDK (`mods/sdk`),
-   hooks through the function table (`Port::Hooked`), `Game.Call`,
+   hooks through the function table (`Port::Chain`), `Game.Call`,
    memory, logging, settings. A test mod that hooks a function and
    counts its calls, on Windows and Linux.
-3. **FPS unlock as a mod** (`mods/fps-unlock`): the ffx-mods mod (MIT,
-   the user's) moved onto this API. Its code patches become hooks or
-   options ffx-rust offers; vsync and the frame-rate cap through the
-   presentation's controls. On by default, vsync on. In-game tests:
-   camera, characters, cloth, effects, the time scale.
+3. **FPS unlock as a mod** (`mods/fps-unlock`, docs/fps-unlock.md):
+   the ffx-mods mod (MIT, the user's) moved onto this API. Its code
+   patches became hooks or options ffx-rust offers: the limiter's
+   operands `Frame.SetInterval`, the vsync byte `Frame.SetVsync`, the
+   call-site hooks plain hooks or hooks by caller; its checks of
+   `FFX.exe`'s code (MinHook's 5 bytes, relocations) went, there is no
+   machine code to patch. On by default, vsync on. Its F8 window, corner
+   counter and hotkeys wait for an overlay (6.). In-game tests: camera,
+   characters, cloth, effects, the time scale.
 4. **Packages.** CI builds the SDK and the bundled mods (`dotnet
    publish`) and puts the .NET runtime (Microsoft's official build for
    the package's platform, checked by hash) into `dotnet/`. The launcher

@@ -13,6 +13,10 @@ internal unsafe struct NativeApi {
     public delegate* unmanaged<CallFrame*, void> Next;
     public delegate* unmanaged<uint, uint, uint, uint, uint*, uint, uint, CallOut*, int> Call;
     public delegate* unmanaged<byte*> Arena;
+    public delegate* unmanaged<double, int> FrameInterval;
+    public delegate* unmanaged<int, int> Vsync;
+    public delegate* unmanaged<uint> RefreshHz;
+    public delegate* unmanaged<uint, uint, uint> Alloc;
 }
 
 /// <summary>One hooked call (<c>CallFrame</c> in dotnet.rs).</summary>
@@ -32,6 +36,7 @@ internal unsafe struct CallFrame {
     // the host's Next: a u32 and a usize
     public uint NextChain;
     public nuint NextLeft;
+    public uint Caller;
 
     public const uint RetEax = 1, RetEdxFlag = 2, RetSt0 = 4;
 }

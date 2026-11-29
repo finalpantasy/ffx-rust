@@ -269,7 +269,7 @@ fn run() -> ExitCode {
         }
     };
     if !mods.mods.is_empty() {
-        ffx_host::mods::dotnet::booted(&exec);
+        ffx_host::mods::dotnet::booted(&mut exec);
     }
     if let Err(e) = ffx_host::harness::start(exec.shared()) {
         eprintln!("harness: {e}");

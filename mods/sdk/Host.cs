@@ -80,6 +80,9 @@ public static unsafe class Host {
         try {
             fn(ref call);
         }
+        catch (GameStoppedException) {
+            // the run ends: nothing more to do in the game
+        }
         catch (Exception e) {
             Log.Write(2, $"{modId}: hook at 0x{frame->Addr:x8} failed: {e}");
             // the game goes on as if the hook weren't there

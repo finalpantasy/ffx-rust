@@ -847,7 +847,12 @@ fn game_main_run(e: &mut Exec, args: &Args, frame: u32) -> Option<Ret> {
         }
         let now = cdecl(e, gm::GET_TIME, &[])?.st0.unwrap_or(0.0);
         let t = now - f64_at(e, gm::START_TIME);
-        let interval = vsyncs(e) * f64_at(e, gm::VSYNC_SECONDS);
+        // a mod's interval (docs/mods.md, "The frame"), else the game's
+        let interval = e
+            .shared()
+            .clock
+            .frame_interval()
+            .unwrap_or_else(|| vsyncs(e) * f64_at(e, gm::VSYNC_SECONDS));
         let over = (t - f64_at(e, gm::LIMITER_LAST)) - interval;
         // fcom: `over` kept unless it is above the interval (NaN: kept)
         let m = if over > interval { interval } else { over };

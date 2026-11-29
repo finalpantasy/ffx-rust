@@ -37,7 +37,10 @@ public sealed class ModContext {
         Name = name;
         ModFolder = folder;
         DataFolder = data;
+        _settings = new Lazy<ModSettings>(() => ModSettings.Load(this));
     }
+
+    private readonly Lazy<ModSettings> _settings;
 
     internal Mod Mod { get; }
     internal int HookCount { get; private set; }
@@ -55,6 +58,12 @@ public sealed class ModContext {
     public string DataFolder { get; }
 
     /// <summary>
+    ///     The mod's settings: <c>settings.toml</c> in <see cref="DataFolder" />, written from the mod's
+    ///     <c>settings.default.toml</c> on its first start; a key it lacks has the default's value.
+    /// </summary>
+    public ModSettings Settings => _settings.Value;
+
+    /// <summary>
     ///     Hooks the function at <paramref name="addr" /> (its address in FFX.exe). Several mods may hook one
     ///     function: the hook added last runs first. Only in <see cref="Mod.Load" />. False when nothing is there to
     ///     hook (logged).
@@ -65,11 +74,25 @@ public sealed class ModContext {
         return ok;
     }
 
+    /// <summary>
+    ///     Hooks the calls <paramref name="caller" /> (a function's address in FFX.exe) makes to the function at
+    ///     <paramref name="addr" />: <paramref name="hook" /> runs for those, and every other call goes on as if it
+    ///     weren't there (<see cref="Call.Caller" />).
+    /// </summary>
+    public bool Hook(uint addr, uint caller, HookFn hook) =>
+        Hook(addr, (ref Call call) => {
+            if (call.Caller == caller) hook(ref call);
+            else call.Next();
+        });
+
     /// <summary>An information line in ffx-rust's log, with the mod's id.</summary>
     public void Log(string text) => Modding.Log.Info($"{Id}: {text}");
 
     /// <summary>A warning in ffx-rust's log, with the mod's id.</summary>
     public void Warn(string text) => Modding.Log.Warn($"{Id}: {text}");
+
+    /// <summary>An error in ffx-rust's log, with the mod's id.</summary>
+    public void Error(string text) => Modding.Log.Error($"{Id}: {text}");
 }
 
 /// <summary>One call of a hooked function: its arguments, the rest of the chain, its result.</summary>
@@ -87,6 +110,9 @@ public unsafe ref struct Call {
 
     /// <summary>Its convention.</summary>
     public readonly Conv Conv => (Conv)_f->Conv;
+
+    /// <summary>The function that made the call (its address in FFX.exe), 0 when unknown.</summary>
+    public readonly uint Caller => _f->Caller;
 
     /// <summary><c>ecx</c> (<c>this</c> of a <see cref="Conv.Thiscall" />).</summary>
     public readonly ref uint Ecx => ref _f->Ecx;
@@ -169,6 +195,17 @@ public static unsafe class Game {
     public static void Write<T>(uint addr, T value) where T : unmanaged => Unsafe.WriteUnaligned(Base + addr, value);
 
     /// <summary>
+    ///     <paramref name="size" /> bytes of game memory for the mod, zeroed and aligned to <paramref name="align" />
+    ///     (a power of two up to 4096): their game address, for what the mod hands the game by address (a matrix, an
+    ///     argument block). They stay for the run. Once the game booted (from a hook).
+    /// </summary>
+    public static uint Alloc(uint size, uint align = 16) {
+        uint at = Host.Api->Alloc(size, align);
+        if (at == 0) throw new InvalidOperationException($"no game memory for {size} bytes (the mods' 1 MB is used up, or the game hasn't booted)");
+        return at;
+    }
+
+    /// <summary>
     ///     Calls the game's function at <paramref name="addr" /> on the game thread (from a hook): its <c>eax</c>.
     ///     <paramref name="args" /> are its arguments in order (<c>this</c> first for a <see cref="Conv.Thiscall" />).
     /// </summary>
@@ -183,10 +220,37 @@ public static unsafe class Game {
         uint edx = args.Length > 1 && regs > 1 ? args[1] : 0;
         ReadOnlySpan<uint> stack = args.Length > regs ? args[regs..] : [];
         CallOut o = default;
-        fixed (uint* s = stack) {
-            if (Host.Api->Call(addr, (uint)conv, ecx, edx, s, (uint)stack.Length, flt, &o) != 0)
-                throw new InvalidOperationException("Game.Call works on a game thread, from a hook");
-        }
-        return o;
+        int rc;
+        fixed (uint* s = stack) rc = Host.Api->Call(addr, (uint)conv, ecx, edx, s, (uint)stack.Length, flt, &o);
+        return rc switch {
+            0 => o,
+            -2 => throw new GameStoppedException(),
+            _ => throw new InvalidOperationException("Game.Call works on a game thread, from a hook"),
+        };
     }
+}
+
+/// <summary>
+///     The game stopped (the run ends) while a mod called into it (<see cref="Game.Call" />): the hook should return.
+///     The SDK takes it quietly when it leaves the hook.
+/// </summary>
+public sealed class GameStoppedException() : Exception("the game stopped");
+
+/// <summary>The presentation's controls: how often the game draws and presents (docs/mods.md, "The frame").</summary>
+public static unsafe class Frame {
+    /// <summary>
+    ///     The frame limiter's interval: the game starts a frame once <paramref name="seconds" /> passed since the last
+    ///     (0: at once, uncapped), instead of its own 2 vsyncs (1/29.97 s; 1 in the main menu). <c>null</c>: the
+    ///     game's again. False before the game booted.
+    /// </summary>
+    public static bool SetInterval(double? seconds) => Host.Api->FrameInterval(seconds ?? -1) == 0;
+
+    /// <summary>
+    ///     Every present with vsync (<c>true</c>), without (<c>false</c>), or as the game's own setting has it
+    ///     (<c>null</c>). False before the game booted.
+    /// </summary>
+    public static bool SetVsync(bool? on) => Host.Api->Vsync(on is null ? -1 : on.Value ? 1 : 0) == 0;
+
+    /// <summary>The refresh rate of the monitor the game's window is on, in Hz; 0 when unknown.</summary>
+    public static int RefreshRate => (int)Host.Api->RefreshHz();
 }

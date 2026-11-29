@@ -922,6 +922,14 @@ impl Platform for NativePlatform {
         count
     }
 
+    fn refresh_hz(&self, _: u32) -> u32 {
+        // winit's monitor of the window (its one window)
+        game_window()
+            .and_then(|w| w.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map_or(0, |mhz| (mhz + 500) / 1000)
+    }
+
     fn timer_period(&self, _: bool, _: u32) -> u32 {
         // Linux's and macOS's sleeps are fine-grained already
         0

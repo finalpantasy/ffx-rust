@@ -266,6 +266,12 @@ pub trait Platform: Send + Sync {
     fn clip_rect(&self) -> Rect;
     /// `ShowCursor(show)`: the display count after it.
     fn show_cursor(&self, show: i32) -> i32;
+    /// The refresh rate of the monitor `window` is on, in Hz; 0 when
+    /// unknown (the mods' `Display.RefreshRate`, docs/mods.md).
+    fn refresh_hz(&self, window: u32) -> u32 {
+        let _ = window;
+        0
+    }
 
     // ---- timers (any thread) --------------------------------------------
 

@@ -17,19 +17,33 @@
 //!   The hooks a mod adds in `Load` join the function table as
 //!   [`Link::Managed`]; later ones are refused (the table is fixed once the
 //!   game runs).
-//! - **A hook's call** ([`run_hook`]): the arguments in a [`CallFrame`],
-//!   the executor as this thread's router (so the mod's `Game.Call`
-//!   reaches it), then the dispatcher; the mod's `Next()` comes back
-//!   through [`Api::next`].
+//! - **A hook's call** ([`run_hook`]): the arguments and the calling
+//!   function in a [`CallFrame`], the executor as this thread's router (so
+//!   the mod's `Game.Call` reaches it), then the dispatcher; the mod's
+//!   `Next()` comes back through [`Api::next`]. A panic in a call from
+//!   .NET (the executor's stop unwinds) is caught at the boundary
+//!   ([`guarded`]): the call reports it (`Game.Call` throws
+//!   `GameStoppedException`), later calls return at once, and the panic
+//!   goes on unwinding once the hook returned to [`run_hook`].
+//! - **The frame** ([`Api::frame_interval`], [`Api::vsync`],
+//!   [`Api::refresh_hz`]): the presentation's controls
+//!   (`crate::clock::Clock::set_frame_interval`, `set_vsync`) and the
+//!   monitor's refresh rate.
+//! - **Memory for mods** ([`Api::alloc`]): a region of the arena mapped at
+//!   the boot ([`booted`]), handed out in blocks that stay: what a mod
+//!   passes the game by address (a matrix, an argument block) lives
+//!   there.
 
-use std::cell::Cell;
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use super::Mod;
-use crate::exec::{Exec, Next};
+use crate::exec::{Exec, Next, Shared};
 use crate::table::{Args, Conv, Link, Ret, Table};
 
 /// `CallFrame::flags`: `eax` is a result.
@@ -67,6 +81,8 @@ pub struct CallFrame {
     exec: *mut c_void,
     /// The rest of the chain (the host's).
     next: Next,
+    /// The function that made the call (a port's address; 0 unknown).
+    pub caller: u32,
 }
 
 /// What a call from a mod returned ([`Api::call`]).
@@ -99,7 +115,8 @@ pub struct Api {
     /// changed) arguments; its result into the frame.
     pub next: extern "C" fn(frame: *mut CallFrame),
     /// Calls the game's function at `addr` (`conv` as [`conv_number`],
-    /// `float` 0 none, 1 `f32`, 2 `f64`): 0, or -1 off a game thread.
+    /// `float` 0 none, 1 `f32`, 2 `f64`): 0, -1 off a game thread, -2 when
+    /// the game stopped (the run ends).
     pub call: extern "C" fn(
         addr: u32,
         conv: u32,
@@ -112,6 +129,19 @@ pub struct Api {
     ) -> i32,
     /// The arena's base (game address 0), null before the boot.
     pub arena: extern "C" fn() -> *mut u8,
+    /// The frame limiter's interval in seconds (0: no wait); negative or
+    /// not a number: the game's. 0, or -1 before the boot.
+    pub frame_interval: extern "C" fn(seconds: f64) -> i32,
+    /// Every present with vsync (1), without (0), or as the game has it
+    /// (-1). 0, or -1 before the boot.
+    pub vsync: extern "C" fn(mode: i32) -> i32,
+    /// The refresh rate of the monitor the game's window is on, in Hz; 0
+    /// when unknown.
+    pub refresh_hz: extern "C" fn() -> u32,
+    /// `size` bytes of game memory for the mod, zeroed, aligned to `align`
+    /// (a power of two up to 4096): their game address, 0 when the mods'
+    /// region is full or not mapped yet (before the boot). Never freed.
+    pub alloc: extern "C" fn(size: u32, align: u32) -> u32,
 }
 
 /// What the SDK hands back from `Start`.
@@ -126,10 +156,38 @@ pub struct Callbacks {
 static DISPATCH: AtomicUsize = AtomicUsize::new(0);
 /// The arena's base, set at the boot ([`booted`]).
 static ARENA: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+/// What the executors share, from the boot on (the clock's controls).
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+/// The mods' memory ([`Api::alloc`]): its start, its end, the next free
+/// byte (game addresses; 0 until mapped).
+static MEMORY: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// The size of the mods' memory.
+const MEMORY_SIZE: u32 = 0x10_0000;
+/// The game's window handle (`g_hWnd`).
+const GAME_WINDOW: u32 = 0x00cc_9ce8;
 
 thread_local! {
     /// The table while `Start` runs: the hooks the mods add join it.
     static TABLE: Cell<*mut Table> = const { Cell::new(std::ptr::null_mut()) };
+    /// A panic a call from .NET caught ([`guarded`]), raised again when
+    /// the hook returns ([`run_hook`]).
+    static CAUGHT: RefCell<Option<Box<dyn Any + Send>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` (a call from .NET into the game) without letting a panic
+/// unwind into .NET: the panic is kept for [`run_hook`] and `None` comes
+/// back; after one, every call returns `None` at once.
+fn guarded<R>(f: impl FnOnce() -> R) -> Option<R> {
+    if CAUGHT.with(|c| c.borrow().is_some()) {
+        return None;
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => Some(r),
+        Err(p) => {
+            CAUGHT.with(|c| *c.borrow_mut() = Some(p));
+            None
+        }
+    }
 }
 
 /// A convention's number in the API: 0 `cdecl`, 1 `stdcall`, 2
@@ -203,8 +261,10 @@ extern "C" fn api_next(frame: *mut CallFrame) {
     // SAFETY: the executor `run_hook` was called with, suspended in the
     // hook's call on this thread.
     let e = unsafe { &mut *f.exec.cast::<Exec>() };
-    let ret = f.next.call(e, &args);
-    put_ret(f, ret);
+    let next = f.next;
+    if let Some(ret) = guarded(|| next.call(e, &args)) {
+        put_ret(f, ret);
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // the C call's shape
@@ -232,7 +292,10 @@ extern "C" fn api_call(
         2 => ffx_bridge::route::Float::F64,
         _ => ffx_bridge::route::Float::None,
     };
-    let r = ffx_bridge::route::call(addr, conv_of(conv), ecx, edx, stack, float);
+    let Some(r) = guarded(|| ffx_bridge::route::call(addr, conv_of(conv), ecx, edx, stack, float))
+    else {
+        return -2;
+    };
     if !out.is_null() {
         // SAFETY: the SDK's out-structure.
         unsafe {
@@ -248,6 +311,59 @@ extern "C" fn api_call(
 
 extern "C" fn api_arena() -> *mut u8 {
     ARENA.load(Ordering::Acquire)
+}
+
+extern "C" fn api_frame_interval(seconds: f64) -> i32 {
+    let Some(shared) = SHARED.get() else {
+        return -1;
+    };
+    shared
+        .clock
+        .set_frame_interval((seconds >= 0.0).then_some(seconds));
+    0
+}
+
+extern "C" fn api_vsync(mode: i32) -> i32 {
+    let Some(shared) = SHARED.get() else {
+        return -1;
+    };
+    shared.clock.set_vsync(match mode {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    });
+    0
+}
+
+extern "C" fn api_refresh_hz() -> u32 {
+    let Some(shared) = SHARED.get() else {
+        return 0;
+    };
+    let mut word = [0u8; 4];
+    shared.arena().read_bytes(GAME_WINDOW, &mut word);
+    let window = u32::from_le_bytes(word);
+    if window == 0 {
+        return 0;
+    }
+    crate::platform::get().refresh_hz(window)
+}
+
+extern "C" fn api_alloc(size: u32, align: u32) -> u32 {
+    let end = MEMORY[1].load(Ordering::Acquire);
+    if end == 0 || size == 0 || !align.is_power_of_two() || align > 4096 {
+        return 0;
+    }
+    let mut next = MEMORY[2].load(Ordering::Acquire);
+    loop {
+        let at = next.next_multiple_of(align);
+        let Some(after) = at.checked_add(size).filter(|&a| a <= end) else {
+            return 0;
+        };
+        match MEMORY[2].compare_exchange(next, after, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return at,
+            Err(n) => next = n,
+        }
+    }
 }
 
 fn put_ret(f: &mut CallFrame, ret: Ret) {
@@ -293,6 +409,12 @@ pub fn run_hook(e: &mut Exec, id: u32, args: &Args, next: Next) -> Ret {
     let words = u32::try_from(stack.len()).unwrap_or(u32::MAX);
     let addr = next.addr(e);
     let exec: *mut Exec = e;
+    // the hooked function is the innermost host entry; the one before it
+    // made the call
+    let caller = crate::exec::spot::innermost(2)
+        .get(1)
+        .filter(|(k, _)| *k == crate::exec::spot::Kind::Port)
+        .map_or(0, |&(_, what)| what);
     let mut frame = CallFrame {
         addr,
         conv: conv_number(conv),
@@ -306,6 +428,7 @@ pub fn run_hook(e: &mut Exec, id: u32, args: &Args, next: Next) -> Ret {
         st0: 0.0,
         exec: exec.cast(),
         next,
+        caller,
     };
     // SAFETY: the executor outlives the guard; while the hook runs it
     // reaches the executor only through the router and the frame (on this
@@ -314,12 +437,29 @@ pub fn run_hook(e: &mut Exec, id: u32, args: &Args, next: Next) -> Ret {
     let router = unsafe { ffx_bridge::route::enter(NonNull::from(me)) };
     dispatch(id, &raw mut frame);
     drop(router);
+    if let Some(p) = CAUGHT.with(|c| c.borrow_mut().take()) {
+        std::panic::resume_unwind(p);
+    }
     ret_of(&frame)
 }
 
-/// Notes the arena's base for the mods (`Api::arena`): after the boot.
-pub fn booted(e: &Exec) {
+/// After the boot: notes the arena's base (`Api::arena`) and the shared
+/// state (the clock's controls), and maps the mods' memory
+/// ([`Api::alloc`]) when their code runs.
+pub fn booted(e: &mut Exec) {
     ARENA.store(e.arena().base(), Ordering::Release);
+    let _ = SHARED.set(Arc::clone(e.shared()));
+    if DISPATCH.load(Ordering::Acquire) == 0 || MEMORY[1].load(Ordering::Acquire) != 0 {
+        return;
+    }
+    match e.map_region(MEMORY_SIZE, "mods") {
+        Ok(at) => {
+            MEMORY[0].store(at, Ordering::Release);
+            MEMORY[2].store(at, Ordering::Release);
+            MEMORY[1].store(at + MEMORY_SIZE, Ordering::Release);
+        }
+        Err(why) => crate::log::note(&format!("mods: no memory for the mods: {why}")),
+    }
 }
 
 /// The .NET install: `dotnet/` beside `ffx-rust`, `DOTNET_ROOT`, the
@@ -493,6 +633,10 @@ static API_TABLE: Api = Api {
     next: api_next,
     call: api_call,
     arena: api_arena,
+    frame_interval: api_frame_interval,
+    vsync: api_vsync,
+    refresh_hz: api_refresh_hz,
+    alloc: api_alloc,
 };
 
 /// The library `hostfxr` stays loaded for the process.

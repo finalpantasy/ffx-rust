@@ -48,7 +48,7 @@
 //!   waits there in lockstep; its wrappers (flip labels, file opens, the
 //!   seed) register with these.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -102,6 +102,9 @@ const BOOT_SLEEP_RETURN: u32 = 0x0066_b34a;
 const APP_START_TIME: u32 = 0x00c9_0278;
 const FRAME_LIMITER_LAST: u32 = 0x00cc_9d00;
 const FRAME_VSYNCS: u32 = 0x00c3_0e88;
+/// The renderer's vsync byte: `Renderer_PresentFlip` presents with sync
+/// interval 1 when it is not 0.
+const RENDERER_VSYNC: u32 = 0x131c;
 /// `g_PhyreSceneOpeningPlaying`.
 const OPENING_PLAYING: u32 = 0x00cc_b9c2;
 /// The render lock and its owner word.
@@ -216,6 +219,13 @@ pub struct Clock {
     timing_from: Mutex<Option<Instant>>,
     wake: Mutex<()>,
     changed: Condvar,
+    /// The frame limiter's interval a mod set ([`Clock::set_frame_interval`];
+    /// `f64` bits, used while `interval_set`).
+    interval: AtomicU64,
+    interval_set: AtomicBool,
+    /// The present's vsync a mod set ([`Clock::set_vsync`]): 0 the game's,
+    /// 1 on, 2 off.
+    present_vsync: AtomicU8,
 }
 
 /// The real clock's time: the host's since `at`, times `speed`, after
@@ -299,6 +309,57 @@ impl Clock {
                 r.at = Some(now);
             }
             r.speed = speed;
+        }
+    }
+
+    /// The frame limiter's interval from now on, in seconds (`Game_Main`'s
+    /// loop starts a frame when it has passed since the last; 0: no wait),
+    /// instead of the game's vsyncs x 1/59.94 s; `None`: the game's again.
+    /// The mods' presentation control (docs/mods.md, "The frame"). Any
+    /// thread.
+    pub fn set_frame_interval(&self, seconds: Option<f64>) {
+        match seconds.filter(|s| s.is_finite() && *s >= 0.0) {
+            Some(s) => {
+                self.interval.store(s.to_bits(), Ordering::Release);
+                self.interval_set.store(true, Ordering::Release);
+            }
+            None => self.interval_set.store(false, Ordering::Release),
+        }
+    }
+
+    /// The interval [`Clock::set_frame_interval`] set, if any. On the
+    /// virtual clock at least 1 ms: game time moves only in the limiter's
+    /// sleep there, which an interval of 0 never reaches.
+    #[must_use]
+    pub fn frame_interval(&self) -> Option<f64> {
+        let real = self.is_real();
+        self.interval_set.load(Ordering::Acquire).then(|| {
+            let i = f64::from_bits(self.interval.load(Ordering::Acquire));
+            if real { i } else { i.max(0.001) }
+        })
+    }
+
+    /// Every present from now on with vsync (`Some(true)`), without
+    /// (`Some(false)`), or as the game's setting has it (`None`): the
+    /// renderer's byte `+0x131c`, which `Renderer_PresentFlip` passes to
+    /// `Present` as the sync interval, is set around each flip. The mods'
+    /// presentation control. Any thread.
+    pub fn set_vsync(&self, on: Option<bool>) {
+        let v = match on {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        self.present_vsync.store(v, Ordering::Release);
+    }
+
+    /// The vsync [`Clock::set_vsync`] set, if any.
+    #[must_use]
+    pub fn vsync(&self) -> Option<bool> {
+        match self.present_vsync.load(Ordering::Acquire) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
         }
     }
 
@@ -608,8 +669,11 @@ fn limiter_sleep(e: &Exec, ms: u32) {
     let start: f64 = mem.read(APP_START_TIME);
     let last: f64 = mem.read(FRAME_LIMITER_LAST);
     let count: u32 = mem.read(FRAME_VSYNCS);
-    let due = start + last + f64::from(count) * 0.016_683_333_333_333_335;
     let c = clock(e);
+    let interval = c
+        .frame_interval()
+        .unwrap_or(f64::from(count) * 0.016_683_333_333_333_335);
+    let due = start + last + interval;
     let ahead = (due - c.now()).max(0.0) + 1e-9;
     if ahead < 1.0 {
         c.skip(ahead);
@@ -689,8 +753,18 @@ fn present_flip(e: &mut Exec, args: &Args) -> Ret {
     c.render.store(e.id, Ordering::Release);
     crate::harness::before_present_flip(e.shared());
     crate::hitch::begin(crate::hitch::Kind::Flip, c.flips());
+    // a mod's vsync: the byte the flip passes to `Present`, put back after
+    let vsync = c.vsync().filter(|_| args.ecx != 0).map(|on| {
+        let at = args.ecx.wrapping_add(RENDERER_VSYNC);
+        let saved: u8 = e.mem().read(at);
+        e.mem().write(at, u8::from(on));
+        (at, saved)
+    });
     let t = Instant::now();
     let r = e.call_original(0x0059_3760, Conv::Thiscall, args);
+    if let Some((at, saved)) = vsync {
+        e.mem().write(at, saved);
+    }
     clock(e).flip_time.add(t.elapsed());
     crate::hitch::end(crate::hitch::Kind::Flip);
     crate::harness::after_present_flip();
