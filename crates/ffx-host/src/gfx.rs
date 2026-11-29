@@ -41,6 +41,7 @@ use crate::table::{Args, Ret};
 
 mod composite;
 pub mod gate;
+pub mod overlay;
 pub mod trace;
 #[cfg(feature = "gfx-wgpu")]
 pub mod wgpu;
@@ -584,6 +585,8 @@ pub struct Gfx {
     pub frame_sizes: Vec<(u32, u32, u32)>,
     /// The objects of Iggy's composite ([`Gfx::composite`]).
     composite: composite::Objects,
+    /// The objects of the mods' overlay ([`overlay`]).
+    overlay: overlay::Objects,
     /// What gate captures need ([`Config::gate`]).
     gate: Option<gate::Store>,
     /// This frame's `CopyTexture`s that came from region copies and
@@ -811,6 +814,7 @@ impl Gfx {
             unhandled: BTreeSet::new(),
             frame_sizes: vec![(0, 0, 0)],
             composite: composite::Objects::default(),
+            overlay: overlay::Objects::default(),
             gate,
             region_copies: Vec::new(),
             shots: trace::shots_from_env(),
@@ -1577,7 +1581,7 @@ impl Gfx {
 
     fn present(&mut self, e: &mut Exec, a: &[u32]) -> u32 {
         // the mods' overlay is part of the frame shown (off under the harness)
-        self.overlay();
+        self.draw_overlay();
         let backend = &mut self.backend;
         crate::harness::on_present(|| backend.back_buffer_image());
         if let Some((dir, every)) = &self.shots
@@ -1609,7 +1613,7 @@ impl Gfx {
 
     /// The mods' overlay (`crate::overlay`) over the finished frame, on the
     /// back buffer's render target view, before the back end presents.
-    fn overlay(&mut self) {
+    fn draw_overlay(&mut self) {
         if !crate::overlay::on() {
             return;
         }
@@ -1634,11 +1638,7 @@ impl Gfx {
             .backend
             .back_buffer_size()
             .unwrap_or((self.desc.0[0], self.desc.0[1]));
-        crate::overlay::draw(size, |[x, y, w, h], rows| {
-            #[allow(clippy::cast_sign_loss)] // positive sizes
-            let size = (w as u32, h as u32);
-            self.composite_layer(composite::Layer::Overlay, target, (x, y), size, rows);
-        });
+        crate::overlay::draw(size, |paint| self.paint_overlay(target, size, paint));
     }
 
     /// A gate capture's `Present` ([`gate::Store::present`]): this frame

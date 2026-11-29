@@ -8,13 +8,13 @@
 //!   Off, every entry point returns at once and nothing of
 //!   the game changes.
 //! - **Drawing** ([`draw`], the D3D11 layer's `Present`, before the
-//!   back end presents): egui lays out the corner texts and the window;
-//!   [`raster`] paints its triangles on the CPU into the pixels they
-//!   cover, and the layer composites that image over the back buffer as
-//!   it composites Iggy's (`crate::gfx::Gfx::composite`), so the D3D11
-//!   device and the wgpu one show the same. Nothing to show: nothing is
-//!   laid out, painted or drawn. The same shapes as the last frame: the
-//!   image is drawn again without painting or uploading it.
+//!   back end presents): egui lays out the corner texts and the window,
+//!   and the layer draws its triangles over the back buffer with objects
+//!   of its own (`crate::gfx::overlay`: a vertex and an index buffer, the
+//!   font atlas, a small shader), so the D3D11 device and the wgpu one
+//!   show the same. Nothing to show: nothing is laid out or drawn. The
+//!   same triangles as the last frame: the buffers stay, only the draws
+//!   are made again.
 //! - **Input** ([`message`], the `PeekMessage` port, the game's main
 //!   thread): the window's key and mouse messages, on both platforms.
 //!   F8 opens and closes the window and never reaches the game. While it
@@ -38,8 +38,6 @@
 
 // the window's and the messages' short names (x, y, w, h, s for the state)
 #![allow(clippy::many_single_char_names)]
-
-mod raster;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -180,7 +178,6 @@ struct ModView {
 /// The overlay's state.
 struct State {
     ctx: egui::Context,
-    painter: raster::Painter,
     start: Instant,
     mods: Vec<ModView>,
     /// `mods.toml`, when there is a settings folder.
@@ -198,8 +195,10 @@ struct State {
     last_change: Option<Instant>,
     /// `ShowCursor(TRUE)` calls made for the window, undone when it closes.
     cursor_shows: u32,
-    /// The last frame's image: its region, its shapes' hash, its pixels.
-    last: Option<([i32; 4], u64, Vec<u8>)>,
+    /// The last frame's vertices and indices (the painter keeps its
+    /// buffers while they stay the same) and draws.
+    geometry: (Vec<u8>, Vec<u32>),
+    draws: Vec<crate::gfx::overlay::Draw>,
     /// Whether the window was open at the last frame drawn.
     was_open: bool,
 }
@@ -310,7 +309,6 @@ pub fn init(found: &[Mod], running: &[Mod], settings: Option<&Path>) {
     ctx.set_visuals(egui::Visuals::dark());
     *state() = Some(State {
         ctx,
-        painter: raster::Painter::default(),
         start: Instant::now(),
         mods,
         mods_toml,
@@ -324,7 +322,8 @@ pub fn init(found: &[Mod], running: &[Mod], settings: Option<&Path>) {
         to_mods: Vec::new(),
         last_change: None,
         cursor_shows: 0,
-        last: None,
+        geometry: (Vec::new(), Vec::new()),
+        draws: Vec::new(),
         was_open: false,
     });
     ON.store(true, Ordering::Release);
@@ -657,10 +656,10 @@ pub fn show_values(mod_id: &str, pairs: &[(String, String)]) {
 }
 
 /// Draws the overlay over the back buffer (the D3D11 layer's `Present`):
-/// `paint` composites premultiplied RGBA rows at a place (`None`: the
-/// last image again). `size` is the back buffer's.
+/// `paint` draws egui's meshes and texture changes on the layer's back end
+/// (`crate::gfx::overlay`). `size` is the back buffer's.
 #[allow(clippy::too_many_lines)] // one frame of egui, in order
-pub fn draw(size: (u32, u32), paint: impl FnOnce([i32; 4], Option<&[u8]>)) {
+pub fn draw(size: (u32, u32), paint: impl FnOnce(&crate::gfx::overlay::Paint<'_>)) {
     if !on() || size.0 == 0 || size.1 == 0 {
         return;
     }
@@ -671,7 +670,6 @@ pub fn draw(size: (u32, u32), paint: impl FnOnce([i32; 4], Option<&[u8]>)) {
     let open = OPEN.load(Ordering::Relaxed);
     let corner_text = s.texts.values().any(|t| t.corner != Corner::Window);
     if !corner_text && !open && !s.was_open {
-        s.last = None;
         flush(s, false);
         return;
     }
@@ -762,52 +760,72 @@ pub fn draw(size: (u32, u32), paint: impl FnOnce([i32; 4], Option<&[u8]>)) {
         set_next_on(s, i, on);
     }
     flush(s, ctx.egui_is_using_pointer() || typing);
-    s.painter.update(&out.textures_delta);
     let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
-    let Some(region) = raster::bounds(&prims, out.pixels_per_point, size) else {
-        s.last = None;
-        return;
-    };
-    let hash = shapes_hash(&prims);
-    if let Some((r, h, _)) = &s.last
-        && *r == region
-        && *h == hash
-        && out.textures_delta.set.is_empty()
-    {
-        paint(region, None);
-        return;
+    let (vertices, indices, draws) = meshes(&prims, out.pixels_per_point, size);
+    let same = s.geometry.0 == vertices && s.geometry.1 == indices;
+    if !same {
+        s.geometry = (vertices, indices);
     }
-    #[allow(clippy::cast_sign_loss)] // positive sizes
-    let mut rows = vec![0u8; region[2] as usize * region[3] as usize * 4];
-    s.painter
-        .paint(&prims, out.pixels_per_point, region, &mut rows);
-    paint(region, Some(&rows));
-    s.last = Some((region, hash, rows));
+    s.draws = draws;
+    paint(&crate::gfx::overlay::Paint {
+        textures: &out.textures_delta,
+        geometry: (!same).then_some((&s.geometry.0[..], &s.geometry.1[..])),
+        draws: &s.draws,
+    });
 }
 
-/// A hash of the frame's triangles: the same hash, the same image.
-fn shapes_hash(prims: &[egui::ClippedPrimitive]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+/// egui's meshes for the painter: the vertices in the back buffer's
+/// pixels (`crate::gfx::overlay::VERTEX_BYTES` each), the indices, one
+/// draw per mesh with its clip rectangle in pixels inside the `screen`.
+fn meshes(
+    prims: &[egui::ClippedPrimitive],
+    ppp: f32,
+    screen: (u32, u32),
+) -> (Vec<u8>, Vec<u32>, Vec<crate::gfx::overlay::Draw>) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut draws = Vec::new();
     for p in prims {
         let egui::epaint::Primitive::Mesh(m) = &p.primitive else {
             continue;
         };
-        p.clip_rect.min.x.to_bits().hash(&mut h);
-        p.clip_rect.min.y.to_bits().hash(&mut h);
-        p.clip_rect.max.x.to_bits().hash(&mut h);
-        p.clip_rect.max.y.to_bits().hash(&mut h);
-        m.texture_id.hash(&mut h);
-        m.indices.hash(&mut h);
-        for v in &m.vertices {
-            v.pos.x.to_bits().hash(&mut h);
-            v.pos.y.to_bits().hash(&mut h);
-            v.uv.x.to_bits().hash(&mut h);
-            v.uv.y.to_bits().hash(&mut h);
-            v.color.to_array().hash(&mut h);
+        if m.indices.is_empty() {
+            continue;
         }
+        let c = p.clip_rect;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // screen pixels
+        let clip = [
+            ((c.min.x * ppp).floor() as i32).max(0),
+            ((c.min.y * ppp).floor() as i32).max(0),
+            ((c.max.x * ppp).ceil() as i32).min(screen.0 as i32),
+            ((c.max.y * ppp).ceil() as i32).min(screen.1 as i32),
+        ];
+        if clip[0] >= clip[2] || clip[1] >= clip[3] {
+            continue;
+        }
+        let (Ok(base), Ok(first), Ok(count)) = (
+            u32::try_from(vertices.len() / crate::gfx::overlay::VERTEX_BYTES),
+            u32::try_from(indices.len()),
+            u32::try_from(m.indices.len()),
+        ) else {
+            break;
+        };
+        for v in &m.vertices {
+            for f in [v.pos.x * ppp, v.pos.y * ppp, v.uv.x, v.uv.y] {
+                vertices.extend_from_slice(&f.to_le_bytes());
+            }
+            vertices.extend_from_slice(&v.color.to_array());
+        }
+        indices.extend_from_slice(&m.indices);
+        draws.push(crate::gfx::overlay::Draw {
+            texture: m.texture_id,
+            clip,
+            first,
+            count,
+            base,
+        });
     }
-    h.finish()
+    (vertices, indices, draws)
 }
 
 /// The mods' corner texts: one box per text, stacked in its corner.
@@ -830,7 +848,11 @@ fn corner_texts(ctx: &egui::Context, texts: &BTreeMap<String, Text>) {
                         .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             for (rgba, line) in &t.lines {
-                                ui.label(egui::RichText::new(line).monospace().color(color(*rgba)));
+                                let text =
+                                    egui::RichText::new(line).monospace().color(color(*rgba));
+                                ui.add(
+                                    egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend),
+                                );
                             }
                         });
                     ui.add_space(4.0);

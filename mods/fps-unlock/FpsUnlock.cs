@@ -32,6 +32,7 @@ public sealed class FpsUnlock : Mod {
     private double _savedScale = 1;
     private bool _scaleShort;
     private bool _counterShown;
+    private double _nextLive;
 
     private FrameSettings Settings => Volatile.Read(ref _settings);
 
@@ -85,7 +86,11 @@ public sealed class FpsUnlock : Mod {
         SaveWhenDue();
         if (_hooks is { LogsStats: false }) _hooks.Stats.Sample(_clock.Elapsed.TotalSeconds);
         DrawCounter(Settings);
-        if (ModOverlay.WindowOpen) DrawLive(Settings);
+        // the window's live numbers twice a second: a part of the window that changes is drawn again
+        if (ModOverlay.WindowOpen && _clock.Elapsed.TotalSeconds >= _nextLive) {
+            _nextLive = _clock.Elapsed.TotalSeconds + 0.5;
+            DrawLive(Settings);
+        }
     }
 
     private void Hotkeys() {
