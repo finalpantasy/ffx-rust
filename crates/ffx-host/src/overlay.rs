@@ -287,7 +287,7 @@ pub fn init(found: &[Mod], running: &[Mod], settings: Option<&Path>) {
         if let Ok(t) = std::fs::read_to_string(&settings_path) {
             values.extend(ffx_mod_settings::values(&t));
         }
-        let manifest_on = m.manifest.enabled.unwrap_or(true);
+        let manifest_on = m.default_on();
         mods.push(ModView {
             id: m.id.clone(),
             name: m.name().to_string(),

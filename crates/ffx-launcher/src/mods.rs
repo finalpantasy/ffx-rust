@@ -64,8 +64,9 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
             if folder.starts_with('.') {
                 continue;
             }
-            let m: Manifest = std::fs::read_to_string(dir.join("mod.toml"))
-                .ok()
+            let text = std::fs::read_to_string(dir.join("mod.toml")).ok();
+            let has_manifest = text.is_some();
+            let m: Manifest = text
                 .and_then(|t| toml::from_str(&t).ok())
                 .unwrap_or_default();
             let id = m.id.unwrap_or_else(|| folder.clone());
@@ -77,7 +78,9 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
             found.push(Mod {
                 name: m.name.unwrap_or(folder),
                 description: m.description.unwrap_or_default(),
-                manifest_on: m.enabled.unwrap_or(true),
+                // a folder without mod.toml is off until turned on (ffx-host's
+                // Mod::default_on)
+                manifest_on: has_manifest && m.enabled.unwrap_or(true),
                 groups: schema(&defaults),
                 defaults,
                 id,
@@ -255,10 +258,11 @@ mod tests {
         std::fs::create_dir_all(mods.join("b")).unwrap();
         let mut s = State::load(std::slice::from_ref(&mods), Some(&settings));
         assert_eq!(s.mods.len(), 2);
-        // by folder: "a" before "b"
-        assert_eq!(s.summary(), "A and 1 more are on");
+        // by folder: "a" before "b"; b has no mod.toml: off by default
+        assert_eq!(s.enabled, [true, false]);
+        assert_eq!(s.summary(), "A is on");
         assert!(!s.changed());
-        s.enabled[1] = false;
+        s.enabled[1] = true;
         s.values[0].insert(("x".into(), "rate".into()), Value::Int(7));
         assert!(s.changed());
         s.save().unwrap();
@@ -268,9 +272,9 @@ mod tests {
             "[x]\n# A rate.\n# @range 1 10\nrate = 7\non = true\n"
         );
         let again = State::load(&[mods], Some(&settings));
-        assert_eq!(again.enabled, [true, false]);
+        assert_eq!(again.enabled, [true, true]);
         assert_eq!(again.values[0][&("x".into(), "rate".into())], Value::Int(7));
-        assert_eq!(again.summary(), "A is on");
+        assert_eq!(again.summary(), "A and 1 more are on");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

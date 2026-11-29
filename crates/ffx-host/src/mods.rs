@@ -6,7 +6,8 @@
 //! - **Which and in what order** ([`select`]): `mods.toml` in the
 //!   documents folder lists the order and the mods turned off; a mod it
 //!   doesn't name runs when its `mod.toml` says `enabled = true` (the
-//!   default), after the named ones, by id. `FFX_NO_MODS=1`: none.
+//!   default), after the named ones, by id; a folder without `mod.toml`
+//!   runs only once the player turns it on. `FFX_NO_MODS=1`: none.
 //!   `FFX_MODS=a,b`: exactly those, in that order (the harness's and the
 //!   replays' way in: they run none otherwise).
 //! - **Files** ([`FileIndex`]): a mod's `files/` folder (else the mod's
@@ -68,6 +69,8 @@ pub struct Mod {
     pub dir: PathBuf,
     /// Its `mod.toml` (empty when it has none).
     pub manifest: Manifest,
+    /// Whether it has a `mod.toml`.
+    pub has_manifest: bool,
 }
 
 impl Mod {
@@ -88,6 +91,15 @@ impl Mod {
     #[must_use]
     pub fn assembly(&self) -> Option<PathBuf> {
         self.manifest.assembly.as_ref().map(|a| self.dir.join(a))
+    }
+
+    /// Whether it runs when `mods.toml` doesn't name it: its `mod.toml`'s
+    /// `enabled` (default `true`); a folder without `mod.toml` (the 32-bit
+    /// hook's file mods, FFX Studio's) is off until the player turns it on
+    /// (user, 2026-11-30).
+    #[must_use]
+    pub fn default_on(&self) -> bool {
+        self.has_manifest && self.manifest.enabled.unwrap_or(true)
     }
 
     /// The name players see.
@@ -121,7 +133,9 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
             if folder.starts_with('.') {
                 continue;
             }
-            let manifest = match std::fs::read_to_string(dir.join("mod.toml")) {
+            let text = std::fs::read_to_string(dir.join("mod.toml"));
+            let has_manifest = text.is_ok();
+            let manifest = match text {
                 Ok(text) => match toml::from_str::<Manifest>(&text) {
                     Ok(m) => m,
                     Err(e) => {
@@ -135,7 +149,12 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
                 Err(_) => Manifest::default(),
             };
             let id = manifest.id.clone().unwrap_or(folder);
-            found.entry(id.clone()).or_insert(Mod { id, dir, manifest });
+            found.entry(id.clone()).or_insert(Mod {
+                id,
+                dir,
+                manifest,
+                has_manifest,
+            });
         }
     }
     found.into_values().collect()
@@ -232,7 +251,7 @@ pub fn select(found: &[Mod], config: &Config, selection: &Selection) -> Vec<Mod>
                 .collect();
             for m in found {
                 let listed = config.order.contains(&m.id);
-                if !listed && !off(m) && m.manifest.enabled.unwrap_or(true) {
+                if !listed && !off(m) && m.default_on() {
                     out.push(m.clone());
                 }
             }
@@ -541,7 +560,15 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["a-files", "c-off", "yuta.b"]);
 
-        let all = select(&found, &Config::default(), &Selection::Enabled);
+        // a-files has no mod.toml: off until mods.toml turns it on
+        let defaults = select(&found, &Config::default(), &Selection::Enabled);
+        let ids: Vec<&str> = defaults.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["yuta.b"]);
+        let turned_on = Config {
+            order: vec!["a-files".into()],
+            disabled: Vec::new(),
+        };
+        let all = select(&found, &turned_on, &Selection::Enabled);
         let ids: Vec<&str> = all.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["a-files", "yuta.b"]);
 

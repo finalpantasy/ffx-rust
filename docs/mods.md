@@ -41,7 +41,9 @@ ffx-rust/
 - Which mods run, and in which order, is in `mods.toml` in ffx-rust's
   settings folder (the documents folder the game uses). A mod not listed
   there runs when its `mod.toml` says `enabled = true` (the default), after
-  the listed ones, in name order.
+  the listed ones, in name order. A mod folder without a `mod.toml` (the
+  32-bit hook's and FFX Studio's file mods) is off until the player turns
+  it on in the launcher or the F8 window (which lists it in `mods.toml`).
 - A mod's settings are `settings.toml` in its folder under the settings
   folder (`mods/<id>/settings.toml`), written from
   `settings.default.toml` on its first start.
