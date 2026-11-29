@@ -132,6 +132,16 @@ impl Files {
         Some(self.next)
     }
 
+    /// Opens a file of the host's (a mod's file standing in for a game
+    /// file, `crate::mods`) for reading: its handle, as [`Files::open`]
+    /// gives one.
+    pub fn open_host(&mut self, path: &Path) -> Option<u32> {
+        let f = std::fs::File::open(path).ok()?;
+        self.next += 4;
+        self.open.insert(self.next, f);
+        Some(self.next)
+    }
+
     /// Writes `data`; the bytes written.
     pub fn write(&mut self, h: u32, data: &[u8]) -> Option<usize> {
         use std::io::Write as _;

@@ -59,6 +59,7 @@ pub mod input;
 pub mod leaf;
 pub mod library;
 pub mod log;
+pub mod mods;
 pub mod observe;
 pub mod platform;
 pub mod player;

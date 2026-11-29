@@ -48,7 +48,7 @@ use crate::dll::Dll;
 use crate::image::Image;
 use crate::imports::{Heap, ImportFn, Imports, ThreadCrt};
 use crate::sync::Objects;
-use crate::table::{Args, Conv, Entry, Port, Ret, Table};
+use crate::table::{Args, Conv, Entry, Link, Port, Ret, Table};
 use crate::{Error, Result};
 use ffx_fpu::x87::Op;
 
@@ -302,7 +302,7 @@ pub struct Shared {
     image: Image,
     /// The player's C runtime DLLs, in load order.
     pub dlls: Vec<Dll>,
-    table: Table,
+    pub(crate) table: Table,
     imports: Imports,
     /// Import stub address → index into `imports`' bound list.
     stubs: crate::table::AddrMap<usize>,
@@ -1375,6 +1375,48 @@ fn watchdog(shared: &std::sync::Weak<Shared>) {
         if s.overdue() && !s.sync.stopping() {
             budget_stop(&s);
         }
+    }
+}
+
+/// The rest of a hook chain (docs/mods.md, "How it works"): a hook calls
+/// it to go on to the hooks added before it and, after them, the entry
+/// they replaced.
+#[derive(Debug, Clone, Copy)]
+pub struct Next {
+    chain: u32,
+    /// The hooks still to run: `links[left - 1]` next, the end at 0.
+    left: usize,
+}
+
+impl Next {
+    /// The next hook with `args`, or the replaced entry when none is left;
+    /// its result.
+    pub fn call(self, e: &mut Exec, args: &Args) -> Ret {
+        let Some(chain) = e.shared.table.chain_at(self.chain) else {
+            return Ret::VOID;
+        };
+        let after = Self {
+            left: self.left.saturating_sub(1),
+            ..self
+        };
+        match self.left.checked_sub(1).map(|i| chain.links[i]) {
+            Some(Link::Rust(f)) => f(e, args, after),
+            Some(Link::Managed(id)) => crate::mods::dotnet::run_hook(e, id, args, after),
+            None => {
+                let end = chain.end;
+                if args.slots == 0 && matches!(end.port, Port::Routed(_)) {
+                    e.run_port_from_rust(end, args).unwrap_or(Ret::VOID)
+                } else {
+                    e.run_port(end, args)
+                }
+            }
+        }
+    }
+
+    /// The address the chain hooks.
+    #[must_use]
+    pub fn addr(self, e: &Exec) -> u32 {
+        e.shared.table.chain_at(self.chain).map_or(0, |c| c.addr)
     }
 }
 
@@ -2523,6 +2565,14 @@ impl Exec {
         let esp = self.uc.reg_read(RegisterX86::ESP).ok();
         let ret = match entry.port {
             Port::Exec(f) => f(self, args),
+            Port::Chain(i) => {
+                let links = self.shared.table.chain_at(i).map_or(0, |c| c.links.len());
+                Next {
+                    chain: i,
+                    left: links,
+                }
+                .call(self, args)
+            }
             Port::Routed(f) => {
                 let me: &mut dyn ffx_bridge::route::Router = self;
                 // SAFETY: the executor outlives the guard, and while it is

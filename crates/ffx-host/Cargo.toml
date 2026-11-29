@@ -94,6 +94,9 @@ pollster = { version = "0.4", optional = true }
 wgpu = { version = "30.0.1", optional = true }
 # the window a platform hands the wgpu back end (crate::platform::GfxWindow)
 raw-window-handle = "0.6.2"
+# mod.toml and mods.toml (src/mods.rs)
+serde.workspace = true
+toml.workspace = true
 ffx-dxbc = { workspace = true, optional = true }
 miniz_oxide.workspace = true
 thiserror.workspace = true

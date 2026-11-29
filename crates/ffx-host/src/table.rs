@@ -23,6 +23,31 @@ pub enum Port {
     /// A `ported!` shim (`ffx-host-ports`): its calls go through
     /// `ffx_bridge::route`, which the executor serves while it runs.
     Routed(fn(&Args) -> Ret),
+    /// A hook chain ([`Table::chain`]): the index of its [`Chain`].
+    Chain(u32),
+}
+
+/// A hook in a [`Chain`] (docs/mods.md, "How it works").
+#[derive(Debug, Clone, Copy)]
+pub enum Link {
+    /// A Rust hook: the caller's arguments and the rest of the chain
+    /// ([`crate::exec::Next`], which it calls to go on, or doesn't to
+    /// replace the function).
+    Rust(fn(&mut Exec, &Args, crate::exec::Next) -> Ret),
+    /// A mod's .NET hook, by the number the mod host gave it.
+    Managed(u32),
+}
+
+/// The hooks on one address and the entry they replaced (the chain's end).
+/// The last hook added runs first.
+#[derive(Debug, Clone)]
+pub struct Chain {
+    /// The address.
+    pub addr: u32,
+    /// The hooks, in the order they were added.
+    pub links: Vec<Link>,
+    /// What was registered there before the first hook.
+    pub end: Entry,
 }
 
 /// One entry.
@@ -77,6 +102,8 @@ pub struct Table {
     wraps: BTreeMap<u32, &'static [u8]>,
     /// The ports wrappers replaced: address → the port.
     wrapped_ports: BTreeMap<u32, Entry>,
+    /// The hook chains ([`Port::Chain`]'s index).
+    chains: Vec<Chain>,
 }
 
 impl Table {
@@ -106,6 +133,40 @@ impl Table {
             self.wrapped_ports.insert(addr, e);
         }
         replaced
+    }
+
+    /// Adds `link` to the hooks on `addr`, in front of the ones there: the
+    /// first hook makes a chain whose end is the entry registered there.
+    /// `false` when no entry is registered at `addr` (nothing to hook).
+    pub fn chain(&mut self, addr: u32, link: Link) -> bool {
+        let Some(&entry) = self.entries.get(&addr) else {
+            return false;
+        };
+        if let Port::Chain(i) = entry.port {
+            self.chains[i as usize].links.push(link);
+            return true;
+        }
+        let Ok(i) = u32::try_from(self.chains.len()) else {
+            return false;
+        };
+        self.chains.push(Chain {
+            addr,
+            links: vec![link],
+            end: entry,
+        });
+        let hooked = Entry {
+            port: Port::Chain(i),
+            ..entry
+        };
+        self.index.insert(addr, hooked);
+        self.entries.insert(addr, hooked);
+        true
+    }
+
+    /// The hook chain `i` ([`Port::Chain`]).
+    #[must_use]
+    pub fn chain_at(&self, i: u32) -> Option<&Chain> {
+        self.chains.get(i as usize)
     }
 
     /// The port a wrapper at `addr` replaced ([`Table::wrap`]).
