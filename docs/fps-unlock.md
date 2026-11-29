@@ -67,9 +67,14 @@ into the opening (Zanarkand), `FFX_MODS=yuta.fps-unlock`): all 39 hooks go in; a
 monitor) every other frame ticks and the frames between are Redraws, with characters, cloth meshes,
 map objects and effect replays drawn between ticks and camera cuts seen; ×0.25 (one frame in eight
 ticks), ×4, ×100 (about 650 ticks a second, the budget holding about 23 frames a second), effects
-Run and Hold, `between_ticks = "repeat"` and a fixed 144 fps ran without an error. The look (smooth
-camera, characters, cloth, effects, the scene's clock) and the frame rate in a window are for the
-in-game test.
+Run and Hold, `between_ticks = "repeat"` and a fixed 144 fps ran without an error. On the real clock
+(`--clock real`, still headless) the world ran 30.0 ticks a second at every target. On Windows
+(ffx-rust.exe, the D3D11 device, a real window in the harness's background mode, 35 s each, the
+game's own `VSync=Off`): the defaults found the monitor's 100 Hz and drew 100 fps with vsync on,
+unlimited with vsync off 908 fps on the title and 116 to 145 in Zanarkand, the game target 30; the
+world kept 30 ticks a second in each. Not run yet: the wgpu device (Linux, macOS, `FFX_HOST_GFX=wgpu`)
+in a window, and everything past the opening. The look (smooth camera, characters, cloth, effects,
+the scene's clock) is for the in-game test.
 
 ## How it works
 
