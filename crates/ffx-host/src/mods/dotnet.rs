@@ -425,8 +425,10 @@ extern "C" fn api_settings_show(mod_id: *const u8, mod_len: usize, data: *const 
     let text = utf8(data, len);
     let parts: Vec<&str> = text.split('\0').collect();
     let pairs: Vec<(String, String)> = parts
-        .chunks_exact(2)
-        .map(|p| (p[0].to_string(), p[1].to_string()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[k, v]| ((*k).to_string(), (*v).to_string()))
         .collect();
     crate::overlay::show_values(&id, &pairs);
 }
@@ -760,6 +762,7 @@ pub fn start(table: &mut Table, mods: &[Mod], settings: Option<&Path>) {
     }
 }
 
+#[allow(clippy::too_many_lines)] // the hosting steps in order
 fn try_start(table: &mut Table, mods: &[Mod], settings: Option<&Path>) -> Result<(), String> {
     let exe = std::env::current_exe().ok();
     let exe_dir = exe.as_deref().and_then(Path::parent);

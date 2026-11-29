@@ -36,6 +36,9 @@
 //!   window (`ModSettings.Show`, [`show_values`]). On and off write
 //!   `mods.toml` and take effect at the next start.
 
+// the window's and the messages' short names (x, y, w, h, s for the state)
+#![allow(clippy::many_single_char_names)]
+
 mod raster;
 
 use std::collections::BTreeMap;
@@ -148,6 +151,7 @@ enum Input {
 
 /// A mod as the window shows it.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // what the window shows of it
 struct ModView {
     id: String,
     name: String,
@@ -655,6 +659,7 @@ pub fn show_values(mod_id: &str, pairs: &[(String, String)]) {
 /// Draws the overlay over the back buffer (the D3D11 layer's `Present`):
 /// `paint` composites premultiplied RGBA rows at a place (`None`: the
 /// last image again). `size` is the back buffer's.
+#[allow(clippy::too_many_lines)] // one frame of egui, in order
 pub fn draw(size: (u32, u32), paint: impl FnOnce([i32; 4], Option<&[u8]>)) {
     if !on() || size.0 == 0 || size.1 == 0 {
         return;
@@ -710,7 +715,7 @@ pub fn draw(size: (u32, u32), paint: impl FnOnce([i32; 4], Option<&[u8]>)) {
     if !open {
         events.push(egui::Event::PointerGone);
     }
-    let mut raw = egui::RawInput {
+    let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
         time: Some(s.start.elapsed().as_secs_f64()),
         events,
@@ -972,6 +977,7 @@ fn mod_section(
 }
 
 /// One setting's control.
+#[allow(clippy::too_many_lines)] // one arm per kind
 fn setting(
     ui: &mut egui::Ui,
     i: usize,
@@ -1244,7 +1250,10 @@ mod tests {
         }
         set_text("t.fps", &data);
         let g = state();
-        let t = g.as_ref().unwrap().texts.get("t.fps").unwrap();
+        let t = g.as_ref().unwrap().texts.get("t.fps").cloned().unwrap();
+        drop(g);
+        // off again: the other tests run without the overlay
+        ON.store(false, Ordering::Release);
         assert_eq!(t.corner, Corner::TopRight);
         assert_eq!(t.lines[1], (0xb3b3_b3ff, "vsync on".to_string()));
     }

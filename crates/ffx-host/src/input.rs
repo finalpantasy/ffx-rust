@@ -190,6 +190,7 @@ fn call_of(name: &str) -> DeviceCall {
 /// An `IDirectInputDevice8A` method of the game's device `a[0]` on its
 /// real device (in the layer's call, `crate::gfx`; nothing here calls back
 /// into the game). `None`: the device has no real one, the layer answers.
+#[allow(clippy::too_many_lines)] // one arm per method
 pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
     let dev = a[0];
     let host = platform::get();

@@ -14,6 +14,10 @@
 //! - **The region** ([`bounds`]): only the pixels the shapes cover are
 //!   drawn and uploaded, so a corner counter costs a few thousand pixels.
 
+// a rasteriser's names (x, y, u, v, w, h, e for the edges) and its exact
+// comparisons (vertices that are the same)
+#![allow(clippy::many_single_char_names, clippy::float_cmp)]
+
 use std::collections::HashMap;
 
 use egui::epaint::textures::TexturesDelta;
@@ -57,7 +61,7 @@ impl Painter {
     fn set(&mut self, id: TextureId, d: &ImageDelta) {
         let ImageData::Color(img) = &d.image;
         let [w, h] = img.size;
-        let px: Vec<[u8; 4]> = img.pixels.iter().map(|c| c.to_array()).collect();
+        let px: Vec<[u8; 4]> = img.pixels.iter().map(egui::Color32::to_array).collect();
         match d.pos {
             None => {
                 self.textures.insert(id, Texture { w, h, px });
@@ -117,7 +121,7 @@ impl Painter {
             if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 {
                 continue;
             }
-            for tri in mesh.indices.chunks_exact(3) {
+            for tri in mesh.indices.as_chunks::<3>().0 {
                 let v = |i: u32| {
                     let v = &mesh.vertices[i as usize];
                     Vert {
@@ -165,7 +169,8 @@ fn edge(a: &Vert, b: &Vert, px: f32, py: f32) -> f32 {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_precision_loss
+    clippy::cast_precision_loss,
+    clippy::cast_possible_wrap
 )] // clamped to the texture
 fn texel(t: &Texture, u: f32, v: f32) -> [f32; 4] {
     let x = ((u * t.w as f32) as isize).clamp(0, t.w as isize - 1) as usize;
@@ -190,8 +195,9 @@ fn blend(dst: &mut [u8], src: [f32; 4]) {
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
-    clippy::cast_possible_wrap
-)] // pixel coordinates inside the region
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines
+)] // pixel coordinates inside the region; one triangle's steps
 fn triangle(mut p: [Vert; 3], clip: &Clip, tex: &Texture, (w, _h): (usize, usize), out: &mut [u8]) {
     let mut area = edge(&p[0], &p[1], p[2].x, p[2].y);
     if area.abs() < 1e-6 {
