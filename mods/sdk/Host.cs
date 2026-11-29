@@ -27,6 +27,7 @@ public static unsafe class Host {
         try {
             Api = (NativeApi*)api.Ptr;
             ((Callbacks*)callbacks.Ptr)->Dispatch = &Dispatch;
+            ((Callbacks*)callbacks.Ptr)->Frame = &OnFrame;
             StartInfo? info = JsonSerializer.Deserialize<StartInfo>(new ReadOnlySpan<byte>(json, len));
             if (info is null) return 1;
             _loading = true;
@@ -87,6 +88,33 @@ public static unsafe class Host {
             Log.Write(2, $"{modId}: hook at 0x{frame->Addr:x8} failed: {e}");
             // the game goes on as if the hook weren't there
             if (!call.WentOn) call.Next();
+        }
+    }
+
+    /// <summary>
+    ///     Before a frame is presented (the render thread): the keys for <see cref="Keys" />, the mod window's changes
+    ///     into each mod's <see cref="ModContext.Settings" /> (<see cref="ModContext.SettingsChanged" />), then each
+    ///     mod's <see cref="ModContext.Frame" />.
+    /// </summary>
+    [UnmanagedCallersOnly]
+    private static void OnFrame(FrameInfo* info) {
+        try {
+            Keys.Begin(new ReadOnlySpan<byte>(info->Held, 256), new ReadOnlySpan<ushort>(info->Press, (int)info->Presses));
+            if (info->SettingsLen > 0) {
+                string[] parts = Encoding.UTF8.GetString(info->Settings, (int)info->SettingsLen).Split('\0');
+                Dictionary<string, List<KeyValuePair<string, string>>> byMod = [];
+                for (int i = 0; i + 2 < parts.Length; i += 3) {
+                    if (!byMod.TryGetValue(parts[i], out var list)) byMod[parts[i]] = list = [];
+                    list.Add(new(parts[i + 1], parts[i + 2]));
+                }
+                foreach (ModContext ctx in Loaded) {
+                    if (byMod.TryGetValue(ctx.Id, out var changes)) ctx.RaiseSettingsChanged(changes);
+                }
+            }
+            foreach (ModContext ctx in Loaded) ctx.RaiseFrame();
+        }
+        catch (Exception e) {
+            Log.Write(2, $"FfxRust.Modding: frame: {e}");
         }
     }
 

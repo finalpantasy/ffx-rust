@@ -347,6 +347,11 @@ pub trait Backend: Send {
     fn query_data(&mut self, id: u32, out: &mut [u8]) -> u32;
     /// `Present(sync, flags)`.
     fn present(&mut self, sync: u32, flags: u32) -> u32;
+    /// The back buffer's size, when the back end has a real one (the mods'
+    /// overlay lays itself out on it).
+    fn back_buffer_size(&self) -> Option<(u32, u32)> {
+        None
+    }
     /// The back buffer as it is now, BGRA rows (the harness's `shot`);
     /// `None` without a real one.
     fn back_buffer_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
@@ -1571,6 +1576,8 @@ impl Gfx {
     }
 
     fn present(&mut self, e: &mut Exec, a: &[u32]) -> u32 {
+        // the mods' overlay is part of the frame shown (off under the harness)
+        self.overlay();
         let backend = &mut self.backend;
         crate::harness::on_present(|| backend.back_buffer_image());
         if let Some((dir, every)) = &self.shots
@@ -1582,7 +1589,6 @@ impl Gfx {
                 crate::log::note(&format!("gfx shot {}: {err}", path.display()));
             }
         }
-        self.overlay();
         let hr = self.backend.present(a[1], a[2]);
         let f = self.frame();
         self.gate_present(e, &f);
@@ -1624,7 +1630,10 @@ impl Gfx {
         }) else {
             return;
         };
-        let size = (self.desc.0[0], self.desc.0[1]);
+        let size = self
+            .backend
+            .back_buffer_size()
+            .unwrap_or((self.desc.0[0], self.desc.0[1]));
         crate::overlay::draw(size, |[x, y, w, h], rows| {
             #[allow(clippy::cast_sign_loss)] // positive sizes
             let size = (w as u32, h as u32);

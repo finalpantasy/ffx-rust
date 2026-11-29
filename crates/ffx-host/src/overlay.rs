@@ -4,7 +4,8 @@
 //! - **On when** mods run in a run that shows a window to a player: not
 //!   under the harness (`FFX_HARNESS`), not in replays, not without mods
 //!   ([`init`]). `FFX_OVERLAY=0` turns it off, `FFX_OVERLAY=1` on under the
-//!   harness too. Off, every entry point returns at once and nothing of
+//!   harness too, `FFX_OVERLAY=open` with the window open from the start.
+//!   Off, every entry point returns at once and nothing of
 //!   the game changes.
 //! - **Drawing** ([`draw`], the D3D11 layer's `Present`, before the
 //!   back end presents): egui lays out the corner texts and the window;
@@ -95,13 +96,15 @@ fn color(rgba: u32) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-/// A corner of the screen.
+/// A corner of the screen, or the mod's part of the mod window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Corner {
     TopLeft,
     TopRight,
     BottomLeft,
     BottomRight,
+    /// Under the mod's settings in the mod window (`ModOverlay.ShowInWindow`).
+    Window,
 }
 
 impl Corner {
@@ -110,6 +113,7 @@ impl Corner {
             0 => Self::TopLeft,
             2 => Self::BottomLeft,
             3 => Self::BottomRight,
+            255 => Self::Window,
             _ => Self::TopRight,
         }
     }
@@ -120,7 +124,7 @@ impl Corner {
             Self::TopLeft => (egui::Align2::LEFT_TOP, egui::vec2(M, M)),
             Self::TopRight => (egui::Align2::RIGHT_TOP, egui::vec2(-M, M)),
             Self::BottomLeft => (egui::Align2::LEFT_BOTTOM, egui::vec2(M, -M)),
-            Self::BottomRight => (egui::Align2::RIGHT_BOTTOM, egui::vec2(-M, -M)),
+            Self::BottomRight | Self::Window => (egui::Align2::RIGHT_BOTTOM, egui::vec2(-M, -M)),
         }
     }
 }
@@ -214,7 +218,7 @@ pub fn on() -> bool {
 pub fn wanted(mods: bool, harness: bool, replay: bool) -> bool {
     match std::env::var("FFX_OVERLAY").as_deref() {
         Ok("0") => false,
-        Ok("1") => mods,
+        Ok("1" | "open") => mods,
         _ => mods && !harness && !replay,
     }
 }
@@ -320,6 +324,10 @@ pub fn init(found: &[Mod], running: &[Mod], settings: Option<&Path>) {
         was_open: false,
     });
     ON.store(true, Ordering::Release);
+    // FFX_OVERLAY=open: the window open from the start (screenshots, tests)
+    if std::env::var("FFX_OVERLAY").is_ok_and(|v| v == "open") {
+        OPEN.store(true, Ordering::Relaxed);
+    }
     crate::log::note("overlay: on (F8: the mods' window)");
 }
 
@@ -656,7 +664,8 @@ pub fn draw(size: (u32, u32), paint: impl FnOnce([i32; 4], Option<&[u8]>)) {
         return;
     };
     let open = OPEN.load(Ordering::Relaxed);
-    if s.texts.is_empty() && !open && !s.was_open {
+    let corner_text = s.texts.values().any(|t| t.corner != Corner::Window);
+    if !corner_text && !open && !s.was_open {
         s.last = None;
         flush(s, false);
         return;
@@ -709,10 +718,11 @@ pub fn draw(size: (u32, u32), paint: impl FnOnce([i32; 4], Option<&[u8]>)) {
         max_texture_side: Some(4096),
         ..egui::RawInput::default()
     };
-    if let Some(v) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
-        v.native_pixels_per_point = Some(ppp);
-    }
     let ctx = s.ctx.clone();
+    #[allow(clippy::float_cmp)] // set once per size
+    if ctx.zoom_factor() != ppp {
+        ctx.set_zoom_factor(ppp);
+    }
     let mut changed = Vec::new();
     let mut toggles = Vec::new();
     let mut still_open = open;
@@ -723,6 +733,7 @@ pub fn draw(size: (u32, u32), paint: impl FnOnce([i32; 4], Option<&[u8]>)) {
                 ui.ctx(),
                 &mut still_open,
                 &mut s.mods,
+                &s.texts,
                 s.mods_toml.is_some(),
                 s.mods_problem.as_deref(),
                 &mut changed,
@@ -797,7 +808,7 @@ fn shapes_hash(prims: &[egui::ClippedPrimitive]) -> u64 {
 /// The mods' corner texts: one box per text, stacked in its corner.
 fn corner_texts(ctx: &egui::Context, texts: &BTreeMap<String, Text>) {
     let mut by_corner: BTreeMap<Corner, Vec<&Text>> = BTreeMap::new();
-    for t in texts.values() {
+    for t in texts.values().filter(|t| t.corner != Corner::Window) {
         by_corner.entry(t.corner).or_default().push(t);
     }
     for (corner, list) in by_corner {
@@ -837,6 +848,7 @@ fn window(
     ctx: &egui::Context,
     open: &mut bool,
     mods: &mut [ModView],
+    texts: &BTreeMap<String, Text>,
     can_toggle: bool,
     mods_problem: Option<&str>,
     changed: &mut Vec<(usize, String, String, Value)>,
@@ -862,7 +874,17 @@ fn window(
                 egui::CollapsingHeader::new(egui::RichText::new(title).strong())
                     .id_salt(("ffx-overlay-mod", &m.id))
                     .default_open(i == 0)
-                    .show(ui, |ui| mod_section(ui, i, m, can_toggle, changed, toggles));
+                    .show(ui, |ui| {
+                        mod_section(ui, i, m, can_toggle, changed, toggles);
+                        if let Some(t) = texts.get(&format!("{}/#window", m.id))
+                            && t.corner == Corner::Window
+                        {
+                            ui.add_space(4.0);
+                            for (rgba, line) in &t.lines {
+                                ui.label(egui::RichText::new(line).small().color(color(*rgba)));
+                            }
+                        }
+                    });
             }
             if let Some(p) = mods_problem {
                 ui.colored_label(egui::Color32::from_rgb(255, 115, 100), p);
@@ -890,7 +912,7 @@ fn mod_section(
     }
     ui.horizontal(|ui| {
         let mut on = m.next_on;
-        let r = ui.add_enabled(can_toggle, egui::Checkbox::new(&mut on, "On"));
+        let r = ui.add_enabled(can_toggle, egui::Checkbox::new(&mut on, "Use this mod"));
         if r.changed() {
             toggles.push((i, on));
         }

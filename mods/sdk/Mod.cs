@@ -85,6 +85,50 @@ public sealed class ModContext {
             else call.Next();
         });
 
+    /// <summary>
+    ///     Every drawn frame, before it is presented, on the render thread (not the game's): read
+    ///     <see cref="Keys" />, update <see cref="Overlay" /> text, change <see cref="Frame" />'s controls here. Runs
+    ///     while the overlay is on (a player's run with mods; not under the test harness or in replays). No
+    ///     <see cref="Game.Call" /> here (it is not on a game thread); game memory may be read. A handler that throws is
+    ///     logged and not called again.
+    /// </summary>
+    public event Action? Frame;
+
+    /// <summary>
+    ///     The player changed settings in the mod window (F8): <see cref="Settings" /> holds the new values. Raised on
+    ///     the render thread before <see cref="Frame" />, once per frame with the keys changed then (a slider being
+    ///     dragged: every frame). ffx-rust writes them into <c>settings.toml</c> once the control is let go; a setting
+    ///     marked <c>@restart</c> needs no handling until the next start.
+    /// </summary>
+    public event Action<SettingsChange>? SettingsChanged;
+
+    /// <summary>What the mod draws over the game (corner text).</summary>
+    public ModOverlay Overlay => _overlay ??= new ModOverlay(Id);
+
+    private ModOverlay? _overlay;
+    private bool _frameFailed;
+
+    internal void RaiseFrame() {
+        if (_frameFailed || Frame is not { } f) return;
+        try {
+            f();
+        }
+        catch (Exception e) {
+            _frameFailed = true;
+            Error($"its Frame handler failed and is not called again: {e}");
+        }
+    }
+
+    internal void RaiseSettingsChanged(IReadOnlyList<KeyValuePair<string, string>> changes) {
+        Settings.Apply(changes);
+        try {
+            SettingsChanged?.Invoke(new SettingsChange(changes.Select(c => c.Key).ToArray()));
+        }
+        catch (Exception e) {
+            Error($"its SettingsChanged handler failed: {e}");
+        }
+    }
+
     /// <summary>An information line in ffx-rust's log, with the mod's id.</summary>
     public void Log(string text) => Modding.Log.Info($"{Id}: {text}");
 

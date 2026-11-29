@@ -17,6 +17,20 @@ internal unsafe struct NativeApi {
     public delegate* unmanaged<int, int> Vsync;
     public delegate* unmanaged<uint> RefreshHz;
     public delegate* unmanaged<uint, uint, uint> Alloc;
+    public delegate* unmanaged<byte*, nuint, byte*, nuint, void> OverlayText;
+    public delegate* unmanaged<byte*, nuint, byte*, nuint, void> SettingsShow;
+    public delegate* unmanaged<int> OverlayOpen;
+}
+
+/// <summary>What a frame hands the mods (<c>FrameInfo</c> in dotnet.rs).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct FrameInfo {
+    public uint Size;
+    public uint Presses;
+    public ushort* Press;
+    public byte* Held;
+    public byte* Settings;
+    public nuint SettingsLen;
 }
 
 /// <summary>One hooked call (<c>CallFrame</c> in dotnet.rs).</summary>
@@ -53,4 +67,5 @@ internal struct CallOut {
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct Callbacks {
     public delegate* unmanaged<uint, CallFrame*, void> Dispatch;
+    public delegate* unmanaged<FrameInfo*, void> Frame;
 }

@@ -3841,6 +3841,10 @@ impl Backend for Wgpu {
         S_OK
     }
 
+    fn back_buffer_size(&self) -> Option<(u32, u32)> {
+        self.back.as_ref().map(|t| (t.width(), t.height()))
+    }
+
     fn back_buffer_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         let back = self.back.clone()?;
         let format = back.format();

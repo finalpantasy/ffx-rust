@@ -87,6 +87,8 @@ internal sealed unsafe class FrameHooks {
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private double _nextMonitorCheck;
     private readonly bool _logStats = Environment.GetEnvironmentVariable("YUTA_FPS_UNLOCK_STATS") is { Length: > 0 } v && v != "0";
+    /// <summary>Whether the hooks sample <see cref="Stats"/> themselves (every 5 s, for the log): the counter then shows those rates.</summary>
+    public bool LogsStats => _logStats;
     private double _nextStats;
 
     private int _failed;
