@@ -12,8 +12,10 @@
 //! during the call; `DispatchMessageA/W` and `SendMessageA/W` of a message
 //! for the game's window call it in the executor (emulated or ported),
 //! and the messages the platform *sent* to the window are given to it at
-//! the next `PeekMessage`; `WM_CLOSE` is not given to the game (its
-//! handler starts the Steam launcher): it ends the run. `DefWindowProcA`
+//! the next `PeekMessage`; a `WM_CLOSE` the platform sent (the player
+//! closed the window) is not given to the game (its handler starts the
+//! launcher): it ends the run. `DestroyWindow` gives the game's procedure
+//! its `WM_DESTROY`, as Windows does during the call. `DefWindowProcA`
 //! answers the `WM_CREATE` the host made up itself. On the headless
 //! platform the game holds a stand-in window and its procedure never
 //! runs.
@@ -29,6 +31,7 @@ use crate::table::{Args, Conv, Ret};
 
 const USER32: &str = "USER32.dll";
 const WM_CREATE: u32 = 0x0001;
+const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const GWL_WNDPROC: i32 = -4;
 
@@ -417,13 +420,25 @@ fn update_window(_: &mut Exec, args: &Args) -> Ret {
     ret(platform::get().update_window(a(args, 0)))
 }
 
-/// `DestroyWindow(hwnd)`.
-fn destroy_window(_: &mut Exec, args: &Args) -> Ret {
+/// `DestroyWindow(hwnd)`: the platform's, then the game's procedure gets
+/// the `WM_DESTROY` Windows sends during the call (on a platform with real
+/// windows, as `WM_CREATE`). The game answers it with `PostQuitMessage`
+/// (`Phyre_PFramework_PWindowWin32Base_WndProc`), whose `WM_QUIT` ends its
+/// message loop: quitting from the game's menu posts `WM_CLOSE`, whose
+/// handler destroys the window. Without it the loop ran on with no window.
+fn destroy_window(e: &mut Exec, args: &Args) -> Ret {
     let h = a(args, 0);
+    let proc_ = game_proc(h).filter(|_| platform::get().windowed());
+    let r = platform::get().destroy_window(h);
+    if r != 0
+        && let Some(p) = proc_
+    {
+        call_game(e, p, [h, WM_DESTROY, 0, 0]);
+    }
     if let Ok(mut l) = WINDOWS.lock() {
         l.retain(|e| e.0 != h);
     }
-    ret(platform::get().destroy_window(h))
+    ret(r)
 }
 
 /// `SetParent(child, parent)`: the embedded mode's host window
