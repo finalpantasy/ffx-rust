@@ -67,10 +67,6 @@ impl ModsWindow {
                     )
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Changes take effect when the game starts next.")
-                                    .color(Color32::from_gray(90)),
-                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -114,17 +110,22 @@ impl ModsWindow {
             ui.label("No mods are installed. Mods go into the mods folder beside ffx-rust.");
             return;
         }
+        ui.label(
+            RichText::new("Changes take effect when the game starts next.")
+                .color(Color32::from_gray(90)),
+        );
+        ui.add_space(4.0);
         let s = &mut self.state;
+        // the first mod with settings starts unfolded
+        let first = s.mods.iter().position(|m| !m.groups.is_empty());
         for i in 0..s.mods.len() {
             let m = &s.mods[i];
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut s.enabled[i],
-                    RichText::new(&m.name).size(17.0).strong(),
-                );
-                ui.label(RichText::new(&m.id).color(Color32::from_gray(130)).small());
-            });
+            ui.checkbox(
+                &mut s.enabled[i],
+                RichText::new(&m.name).size(17.0).strong(),
+            )
+            .on_hover_text(&m.id);
             if !m.description.is_empty() {
                 ui.label(RichText::new(&m.description).color(Color32::from_gray(70)));
             }
@@ -132,7 +133,7 @@ impl ModsWindow {
                 let enabled = s.enabled[i];
                 egui::CollapsingHeader::new("Settings")
                     .id_salt(("mod-settings", &m.id))
-                    .default_open(i == 0)
+                    .default_open(Some(i) == first)
                     .show(ui, |ui| {
                         ui.add_enabled_ui(enabled, |ui| {
                             groups(ui, &m.id, &m.groups, &mut s.values[i]);

@@ -40,10 +40,12 @@ struct Manifest {
     enabled: Option<bool>,
 }
 
-/// The mods in `roots`' subfolders, by id (the first root wins a duplicate).
+/// The mods in `roots`' subfolders: root by root (the mods beside the
+/// launcher, the packaged ones, first), by folder within one; the first
+/// root wins a duplicate id.
 #[must_use]
 pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
-    let mut found: BTreeMap<String, Mod> = BTreeMap::new();
+    let mut found: Vec<Mod> = Vec::new();
     for root in roots {
         let Ok(entries) = std::fs::read_dir(root) else {
             continue;
@@ -69,7 +71,10 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
             let id = m.id.unwrap_or_else(|| folder.clone());
             let defaults =
                 std::fs::read_to_string(dir.join("settings.default.toml")).unwrap_or_default();
-            found.entry(id.clone()).or_insert(Mod {
+            if found.iter().any(|f| f.id == id) {
+                continue;
+            }
+            found.push(Mod {
                 name: m.name.unwrap_or(folder),
                 description: m.description.unwrap_or_default(),
                 manifest_on: m.enabled.unwrap_or(true),
@@ -79,7 +84,7 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
             });
         }
     }
-    found.into_values().collect()
+    found
 }
 
 /// Where ffx-rust finds mods: `mods/` beside the launcher (where ffx-rust
@@ -214,12 +219,11 @@ impl State {
             .filter(|(_, e)| **e)
             .map(|(m, _)| m.name.as_str())
             .collect();
-        if self.mods.is_empty() {
-            "No mods installed".to_owned()
-        } else if on.is_empty() {
-            "All mods off".to_owned()
-        } else {
-            on.join(", ")
+        match on.as_slice() {
+            [] if self.mods.is_empty() => "No mods installed".to_owned(),
+            [] => "All mods off".to_owned(),
+            [one] => format!("{one} is on"),
+            [first, rest @ ..] => format!("{first} and {} more are on", rest.len()),
         }
     }
 }
@@ -251,19 +255,22 @@ mod tests {
         std::fs::create_dir_all(mods.join("b")).unwrap();
         let mut s = State::load(std::slice::from_ref(&mods), Some(&settings));
         assert_eq!(s.mods.len(), 2);
-        // by id: "b" before "yuta.a"
-        assert_eq!(s.summary(), "b, A");
+        // by folder: "a" before "b"
+        assert_eq!(s.summary(), "A and 1 more are on");
         assert!(!s.changed());
-        s.enabled[0] = false;
-        s.values[1].insert(("x".into(), "rate".into()), Value::Int(7));
+        s.enabled[1] = false;
+        s.values[0].insert(("x".into(), "rate".into()), Value::Int(7));
         assert!(s.changed());
         s.save().unwrap();
         let written = std::fs::read_to_string(settings.join("mods/yuta.a/settings.toml")).unwrap();
-        assert_eq!(written, "[x]\n# A rate.\n# @range 1 10\nrate = 7\non = true\n");
+        assert_eq!(
+            written,
+            "[x]\n# A rate.\n# @range 1 10\nrate = 7\non = true\n"
+        );
         let again = State::load(&[mods], Some(&settings));
-        assert_eq!(again.enabled, [false, true]);
-        assert_eq!(again.values[1][&("x".into(), "rate".into())], Value::Int(7));
-        assert_eq!(again.summary(), "A");
+        assert_eq!(again.enabled, [true, false]);
+        assert_eq!(again.values[0][&("x".into(), "rate".into())], Value::Int(7));
+        assert_eq!(again.summary(), "A is on");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

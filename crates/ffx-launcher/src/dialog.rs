@@ -311,13 +311,14 @@ impl DialogWindow {
         );
         // the mods (ffx-rust's): which run, and the button for their settings
         label(20.0, 396.0, "Mods", big, HEADING);
-        let summary = at(22.0, 432.0, 240.0, 18.0);
-        painter.text(
-            summary.left_center(),
-            egui::Align2::LEFT_CENTER,
-            &self.mods_summary,
-            sans(small),
-            Color32::BLACK,
+        let summary = egui::RichText::new(&self.mods_summary)
+            .font(sans(small))
+            .color(Color32::BLACK);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(at(22.0, 430.0, 245.0, 22.0))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| ui.add(egui::Label::new(summary).truncate()),
         );
         if ui
             .put(
