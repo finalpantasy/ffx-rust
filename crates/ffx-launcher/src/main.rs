@@ -15,6 +15,7 @@ fn main() -> ExitCode {
             .with_resizable(true)
             .with_maximize_button(false),
         centered: true,
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     match eframe::run_native(
@@ -28,4 +29,22 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// egui's wgpu set-up, on Windows on Direct3D 12. wgpu's first choice there
+/// is Vulkan, and with Vulkan the SETTING window (a second window) showed
+/// whole black frames now and then, most visibly while its lists open
+/// (2026-11-29: 12 to 20 in 600 captured frames; 0 in 1800 on Direct3D 12).
+/// `WGPU_BACKEND` still picks another.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    #[allow(unused_mut)] // changed on Windows only
+    let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none()
+        && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup
+    {
+        // OpenGL only if Direct3D 12 has no adapter (wgpu tries it after)
+        setup.instance_descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::GL;
+    }
+    options
 }

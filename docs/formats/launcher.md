@@ -264,6 +264,10 @@ for a started program when the launcher's environment lacks it.
   (`GetUserDefaultLangID`; the locale off Windows), so a first run isn't
   in Japanese; the game fills in every other key with its defaults
   (docs/formats/platform.md). An existing file is never touched this way;
+- the window is egui on wgpu; on Windows on Direct3D 12 (with Vulkan,
+  wgpu's first choice there, the SETTING window showed whole black frames
+  now and then: 12 to 20 in 600 captured frames, none in 1800 on
+  Direct3D 12; `WGPU_BACKEND` overrides it);
 - the version shown is ffx-rust's (`Version 0.1.0`);
 - fonts are the system's look-alikes (Microsoft Sans Serif, Arial and
   Arial Bold on Windows; Liberation Sans or DejaVu on Linux; Arial on a
