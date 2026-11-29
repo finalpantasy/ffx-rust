@@ -90,6 +90,9 @@ fn main() -> ExitCode {
 #[allow(clippy::too_many_lines)] // the argument loop and the report
 fn run() -> ExitCode {
     let player = player();
+    if player {
+        ffx_host::player::mark_run();
+    }
     let mut args = std::env::args().skip(1);
     let mut game: Option<PathBuf> = std::env::var_os("FFX_GAME_DIR").map(PathBuf::from);
     let mut sym: Option<PathBuf> = None;

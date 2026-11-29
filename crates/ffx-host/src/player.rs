@@ -19,6 +19,22 @@ use std::path::{Path, PathBuf};
 /// Steam's app id of FINAL FANTASY X/X-2 HD Remaster.
 pub const STEAM_APP_ID: &str = "359870";
 
+/// Set when the run is a player's ([`mark_run`]).
+static PLAYER_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes that this run is a player's (`ffx-rust` with no arguments, not
+/// under the harness): what only a player's run does, as starting the
+/// launcher again when the game quits, asks [`is_run`].
+pub fn mark_run() {
+    PLAYER_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this run is a player's ([`mark_run`]).
+#[must_use]
+pub fn is_run() -> bool {
+    PLAYER_RUN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether `dir` holds the game (`FFX.exe`).
 #[must_use]
 pub fn has_game(dir: &Path) -> bool {

@@ -1901,9 +1901,15 @@ window: a fake handle, the 1920 x 1080 screen, no messages):
   windows' messages go to the real `DispatchMessage`. What Windows sends
   to the window (`WM_SIZE`, `WM_ACTIVATE`) arrives in `host_wndproc` on
   the game's main thread with no executor at hand: it is queued and given
-  to the game's procedure at its next `PeekMessage`. `WM_CLOSE` is not
-  given to the game (its handler starts the Steam launcher,
-  `ShellExecuteA`): it ends the run. `DefWindowProcA`, `SendMessageA/W`
+  to the game's procedure at its next `PeekMessage`. A `WM_CLOSE` the
+  window got (the player closed it) is not given to the game: it ends the
+  run. Quitting from the game's menu goes the original's way: the loop
+  posts `WM_CLOSE`, the game's procedure starts the launcher
+  (`ShellExecuteW` of `FFX&X-2_LAUNCHER.exe`: a player's run starts
+  `ffx-rust-launcher` beside `ffx-rust` instead, other runs start
+  nothing) and destroys the window; `DestroyWindow` first gives the
+  procedure its `WM_DESTROY`, as Windows does during the call while the
+  window still exists, and its `PostQuitMessage` ends the loop. `DefWindowProcA`, `SendMessageA/W`
   (the game's window: its procedure), `PostMessageA`, `PostQuitMessage`,
   `Set/GetWindowLongA` (the window procedure slot kept by the host),
   `GetClientRect`, `GetWindowRect`, `AdjustWindowRect`, `ClientToScreen`,
