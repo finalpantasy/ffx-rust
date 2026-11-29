@@ -1888,7 +1888,13 @@ window: a fake handle, the 1920 x 1080 screen, no messages):
   kept by class. `CreateWindowExA` makes the real window with the game's
   strings, styles and size, then gives the game's procedure its
   `WM_CREATE` with a `CREATESTRUCTA` in the arena, as Windows would have
-  during the call. The game holds the real `HWND` (a 32-bit value).
+  during the call. The game holds the real `HWND` (a 32-bit value);
+  the host sign-extends it into a 64-bit one, as 64-bit Windows extends
+  handles, so the special handles the game passes are right too
+  (`HWND_NOTOPMOST`, -2, in the mode switch `0x0062bf00`'s
+  `SetWindowPos` to windowed and borderless: zero-extended it named no
+  window, the call failed and the window, whose style the switch had
+  just set without `WS_VISIBLE`, stayed hidden).
 - **Messages.** `PeekMessageA/W` peek the real queue into the game's
   `MSG`; `DispatchMessageA/W` of a message for the game's window calls
   the game's procedure through `Exec::call` (emulated or ported), other
@@ -1909,6 +1915,16 @@ window: a fake handle, the 1920 x 1080 screen, no messages):
   activates it, `GetCursorPos` reads a point far outside the window, and
   `SetCursorPos`/`ClipCursor` never touch the user's pointer (always, for
   now).
+- **No console window.** `ffx-rust.exe` is built for the Windows
+  subsystem, so a start from Explorer, the launcher or Steam shows the
+  game alone. Its first step (`platform::windows::attach_console`) keeps
+  the standard handles its starter passed (a pipe or a file, as the
+  harness, `ffx-launch` and the tests pass) and points the missing ones
+  at the starter's console when it has one (`AttachConsole
+  (ATTACH_PARENT_PROCESS)`): started from a terminal it prints there.
+  cmd and PowerShell don't wait for a Windows-subsystem program, so the
+  prompt comes back at once (`start /wait ffx-rust.exe ...`, or a pipe,
+  waits).
 - **Timers.** `timeBeginPeriod`/`timeEndPeriod` forward, so `Sleep` has
   the 1 ms granularity the game asks for (its threads poll with
   `Sleep(1)`: 7,755 calls on the way to the third frame), not Windows'

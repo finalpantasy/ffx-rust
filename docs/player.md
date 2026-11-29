@@ -63,11 +63,11 @@ Pick one of these (or the launcher, above):
   for the game next to itself, then in the folder it was started from,
   then in Steam's game folders (every Steam library on the computer). If
   you installed the game through Steam, this is all it takes, wherever
-  you unpacked the package. A console window opens beside the game with
-  ffx-rust's messages; closing it closes the game.
+  you unpacked the package. Started from a terminal (cmd, PowerShell),
+  ffx-rust prints its messages there.
 - **Package in the game folder.** If you unpacked the package into the
   game folder (next to `FFX.exe`), double-click `play-ffx-rust.cmd`
-  (the same, without the console window).
+  (the same, with ffx-rust's messages in `ffx-rust.log` beside it).
 - **Package anywhere else.** Drag the game folder onto
   `play-ffx-rust.cmd`. To skip that every time, make a shortcut to
   `ffx-launch.exe` and add the game folder to its target, for example:
