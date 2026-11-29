@@ -409,14 +409,37 @@ fn sizeof_resource(e: &mut Exec, args: &Args) -> Ret {
 
 // ---- the window's last calls ----------------------------------------------
 
-/// `ShellExecuteW(hwnd, verb, file, params, dir, show)`: noted, not run;
-/// "success" (42, above 32). The window's `WM_CLOSE`
-/// (`Phyre_PFramework_PWindowWin32Base_WndProc`) starts the Steam
-/// launcher, `<game folder>\FFX&X-2_LAUNCHER.exe`, before it destroys
-/// the window: from `ffx-rust` that would start `FFX.exe` again.
+/// `ShellExecuteW(hwnd, verb, file, params, dir, show)`: "success" (42,
+/// above 32). The window's `WM_CLOSE`
+/// (`Phyre_PFramework_PWindowWin32Base_WndProc`) starts the launcher,
+/// `<game folder>\FFX&X-2_LAUNCHER.exe`, before it destroys the window, so
+/// quitting the game goes back to the launcher. From `ffx-rust` the
+/// original launcher would start `FFX.exe`: a player's run starts
+/// `ffx-rust-launcher` beside it instead (when it is there); anything else
+/// is noted, not run.
 fn shell_execute_w(e: &mut Exec, args: &Args) -> Ret {
     let file = read_wide(e, a(args, 2));
-    crate::log::note(&format!("ShellExecuteW {file:?}: not started (ffx-rust)"));
+    let launcher = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.parent()
+                .map(|d| d.join(format!("ffx-rust-launcher{}", std::env::consts::EXE_SUFFIX)))
+        })
+        .filter(|l| l.is_file());
+    let original = file
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|n| n.eq_ignore_ascii_case("FFX&X-2_LAUNCHER.exe"));
+    match launcher {
+        Some(l) if original && crate::player::is_run() => {
+            let started = std::process::Command::new(&l).spawn();
+            crate::log::note(&format!(
+                "ShellExecuteW {file:?}: {} instead: {started:?}",
+                l.display()
+            ));
+        }
+        _ => crate::log::note(&format!("ShellExecuteW {file:?}: not started (ffx-rust)")),
+    }
     Ret::eax(42)
 }
 

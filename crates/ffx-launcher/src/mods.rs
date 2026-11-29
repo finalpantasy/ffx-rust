@@ -1,0 +1,276 @@
+//! The mods the launcher lists (docs/mods.md): found where ffx-rust finds
+//! them (`mods/` beside the launcher, then the game folder's `mods/`), each
+//! with its on/off state (`mods.toml` beside `GameSetting.ini`) and its
+//! settings (`settings.default.toml`'s hints, the player's
+//! `mods/<id>/settings.toml` beside `GameSetting.ini`). Changes reach the
+//! game at its next start.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use ffx_mod_settings::{Group, ModsFile, Value, schema, values, write_changes};
+
+/// A setting's place: its table and key.
+pub type Key = (String, String);
+
+/// One mod.
+#[derive(Debug, Clone)]
+pub struct Mod {
+    /// Its id.
+    pub id: String,
+    /// The name shown.
+    pub name: String,
+    /// What it does.
+    pub description: String,
+    /// Its `mod.toml`'s `enabled` (whether it runs when `mods.toml` doesn't
+    /// name it).
+    pub manifest_on: bool,
+    /// Its settings (empty without a `settings.default.toml`).
+    pub groups: Vec<Group>,
+    /// Its `settings.default.toml`.
+    defaults: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct Manifest {
+    id: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    enabled: Option<bool>,
+}
+
+/// The mods in `roots`' subfolders: root by root (the mods beside the
+/// launcher, the packaged ones, first), by folder within one; the first
+/// root wins a duplicate id.
+#[must_use]
+pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
+    let mut found: Vec<Mod> = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let folder = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if folder.starts_with('.') {
+                continue;
+            }
+            let m: Manifest = std::fs::read_to_string(dir.join("mod.toml"))
+                .ok()
+                .and_then(|t| toml::from_str(&t).ok())
+                .unwrap_or_default();
+            let id = m.id.unwrap_or_else(|| folder.clone());
+            let defaults =
+                std::fs::read_to_string(dir.join("settings.default.toml")).unwrap_or_default();
+            if found.iter().any(|f| f.id == id) {
+                continue;
+            }
+            found.push(Mod {
+                name: m.name.unwrap_or(folder),
+                description: m.description.unwrap_or_default(),
+                manifest_on: m.enabled.unwrap_or(true),
+                groups: schema(&defaults),
+                defaults,
+                id,
+            });
+        }
+    }
+    found
+}
+
+/// Where ffx-rust finds mods: `mods/` beside the launcher (where ffx-rust
+/// is), then the game folder's.
+#[must_use]
+pub fn roots(game: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = crate::system::exe_dir()
+        .map(|d| d.join("mods"))
+        .into_iter()
+        .collect();
+    if let Some(g) = game {
+        let m = g.join("mods");
+        if !roots.contains(&m) {
+            roots.push(m);
+        }
+    }
+    roots
+}
+
+/// The mods with the player's choices, as edited in the mod window.
+#[derive(Debug, Clone)]
+pub struct State {
+    /// The mods.
+    pub mods: Vec<Mod>,
+    /// Whether each runs.
+    pub enabled: Vec<bool>,
+    /// Each mod's values (defaults where the player has none).
+    pub values: Vec<BTreeMap<Key, Value>>,
+    file: ModsFile,
+    saved_enabled: Vec<bool>,
+    saved_values: Vec<BTreeMap<Key, Value>>,
+    /// The folder of `GameSetting.ini`.
+    settings_dir: Option<PathBuf>,
+}
+
+impl State {
+    /// The mods in `roots` and the player's choices from `settings_dir`.
+    #[must_use]
+    pub fn load(roots: &[PathBuf], settings_dir: Option<&Path>) -> Self {
+        let mods = discover(roots);
+        let file = settings_dir
+            .and_then(|d| std::fs::read_to_string(d.join("mods.toml")).ok())
+            .map(|t| ModsFile::parse(&t))
+            .unwrap_or_default();
+        let enabled: Vec<bool> = mods
+            .iter()
+            .map(|m| file.enabled(&m.id, m.manifest_on))
+            .collect();
+        let values: Vec<BTreeMap<Key, Value>> = mods
+            .iter()
+            .map(|m| {
+                let mut v = values(&m.defaults);
+                if let Some(text) =
+                    settings_dir.and_then(|d| std::fs::read_to_string(settings_file(d, &m.id)).ok())
+                {
+                    v.extend(values(&text));
+                }
+                v
+            })
+            .collect();
+        Self {
+            saved_enabled: enabled.clone(),
+            saved_values: values.clone(),
+            mods,
+            enabled,
+            values,
+            file,
+            settings_dir: settings_dir.map(Path::to_path_buf),
+        }
+    }
+
+    /// Whether anything changed since the last save.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.enabled != self.saved_enabled || self.values != self.saved_values
+    }
+
+    /// Writes what changed: `mods.toml`, and each changed mod's
+    /// `settings.toml` (made from its defaults when it has none; only the
+    /// changed lines, the comments kept).
+    ///
+    /// # Errors
+    /// No settings folder, or a file that can't be written.
+    pub fn save(&mut self) -> Result<(), String> {
+        let dir = self
+            .settings_dir
+            .clone()
+            .ok_or("The settings folder (Documents) was not found.")?;
+        if self.enabled != self.saved_enabled {
+            for (m, &on) in self.mods.iter().zip(&self.enabled) {
+                // a mod off by its own mod.toml is turned on by naming it in the order
+                self.file.set_enabled(&m.id, on);
+                if on && !m.manifest_on && !self.file.order.contains(&m.id) {
+                    self.file.order.push(m.id.clone());
+                }
+            }
+            let path = dir.join("mods.toml");
+            std::fs::write(&path, self.file.to_text())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        for (i, m) in self.mods.iter().enumerate() {
+            if self.values[i] == self.saved_values[i] {
+                continue;
+            }
+            let path = settings_file(&dir, &m.id);
+            let current = std::fs::read_to_string(&path).unwrap_or_else(|_| m.defaults.clone());
+            let on_file = values(&current);
+            let changes: Vec<(String, String, Value)> = self.values[i]
+                .iter()
+                .filter(|(k, v)| on_file.get(*k) != Some(*v))
+                .map(|((t, k), v)| (t.clone(), k.clone(), v.clone()))
+                .collect();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            std::fs::write(&path, write_changes(&current, &changes))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        self.saved_enabled.clone_from(&self.enabled);
+        self.saved_values.clone_from(&self.values);
+        Ok(())
+    }
+
+    /// The names of the mods that run, for the SETTING window.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        let on: Vec<&str> = self
+            .mods
+            .iter()
+            .zip(&self.saved_enabled)
+            .filter(|(_, e)| **e)
+            .map(|(m, _)| m.name.as_str())
+            .collect();
+        match on.as_slice() {
+            [] if self.mods.is_empty() => "No mods installed".to_owned(),
+            [] => "All mods off".to_owned(),
+            [one] => format!("{one} is on"),
+            [first, rest @ ..] => format!("{first} and {} more are on", rest.len()),
+        }
+    }
+}
+
+/// A mod's `settings.toml` beside `GameSetting.ini`.
+fn settings_file(settings_dir: &Path, id: &str) -> PathBuf {
+    settings_dir.join("mods").join(id).join("settings.toml")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::State;
+    use ffx_mod_settings::Value;
+
+    #[test]
+    fn load_change_save() {
+        let root = std::env::temp_dir().join(format!("ffx-launcher-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        let settings = root.join("settings");
+        std::fs::create_dir_all(mods.join("a")).unwrap();
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::write(mods.join("a/mod.toml"), "id = \"yuta.a\"\nname = \"A\"\n").unwrap();
+        std::fs::write(
+            mods.join("a/settings.default.toml"),
+            "[x]\n# A rate.\n# @range 1 10\nrate = 5\non = true\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(mods.join("b")).unwrap();
+        let mut s = State::load(std::slice::from_ref(&mods), Some(&settings));
+        assert_eq!(s.mods.len(), 2);
+        // by folder: "a" before "b"
+        assert_eq!(s.summary(), "A and 1 more are on");
+        assert!(!s.changed());
+        s.enabled[1] = false;
+        s.values[0].insert(("x".into(), "rate".into()), Value::Int(7));
+        assert!(s.changed());
+        s.save().unwrap();
+        let written = std::fs::read_to_string(settings.join("mods/yuta.a/settings.toml")).unwrap();
+        assert_eq!(
+            written,
+            "[x]\n# A rate.\n# @range 1 10\nrate = 7\non = true\n"
+        );
+        let again = State::load(&[mods], Some(&settings));
+        assert_eq!(again.enabled, [true, false]);
+        assert_eq!(again.values[0][&("x".into(), "rate".into())], Value::Int(7));
+        assert_eq!(again.summary(), "A is on");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
