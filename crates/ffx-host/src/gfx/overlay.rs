@@ -45,6 +45,9 @@ const TEXTURES: u32 = BASE + 0x10;
 /// The most textures at once (egui makes one, the font atlas, unless a
 /// mod shows images).
 const MAX_TEXTURES: u32 = 64;
+// clear of Iggy's composite's ids (0xffff_ff00 to 0xffff_ff05), and the
+// last texture's view below u32::MAX
+const _: () = assert!(BASE > 0xffff_ff05 && TEXTURES + 2 * MAX_TEXTURES < u32::MAX);
 
 /// `DXGI_FORMAT_R8G8B8A8_UNORM`.
 const RGBA8: u32 = 28;
@@ -203,7 +206,11 @@ impl Gfx {
             for d in deltas {
                 let egui::epaint::ImageData::Color(img) = &d.image;
                 let [w, h] = img.size;
-                let rows: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+                let rows: Vec<u8> = img
+                    .pixels
+                    .iter()
+                    .flat_map(egui::Color32::to_array)
+                    .collect();
                 #[allow(clippy::cast_possible_truncation)] // egui's textures are at most 4096 wide
                 let (w32, h32) = (w as u32, h as u32);
                 match d.pos {
@@ -548,12 +555,5 @@ mod tests {
         assert_eq!(blend_desc().len(), 264);
         assert_eq!(raster_desc().len(), 40);
         assert_eq!(sampler_desc().len(), 52);
-    }
-
-    #[test]
-    fn the_ids_stay_clear_of_the_composites_and_wrap_nowhere() {
-        // the composite's ids end at 0xffff_ff07 (two layers would be 0x07)
-        assert!(BASE > 0xffff_ff07);
-        assert!(TEXTURES.checked_add(2 * MAX_TEXTURES).is_some());
     }
 }
