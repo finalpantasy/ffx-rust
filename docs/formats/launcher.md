@@ -197,6 +197,19 @@ it saves). Pressing a game in the menu without ever saving leaves the
 file as it is: with no file, the game starts in Japanese. ffx-rust's
 launcher differs here (below).
 
+### Icons
+
+The program's icon (the Win32 resources: one `RT_GROUP_ICON`, id 32512,
+seven 32-bit images of 16, 24, 32, 48, 64, 128 and 256 pixels) is the
+FINAL FANTASY X|X-2 HD Remaster logo in a white rounded square. Each form
+sets its own window icon from its .NET resources
+(`InitializeComponent`: `Icon =
+componentResourceManager.GetObject("$this.Icon")`): `MainForm`'s
+(`GameLauncher.MainForm.resources`) is the program's icon, image for
+image; `ConfigWindow`'s (`GameLauncher.ConfigWindow.resources`) is its
+own, one 256-pixel image of the logo's artwork without the title on an
+opaque white square.
+
 ### The staff roll (`CreditForm`, `StaffBinParser`)
 
 A borderless window the size of `credits_1280.png` (1100 × 560; halved,
@@ -236,6 +249,8 @@ and without it draws the menu plainly with English labels of its own.
 | `src/app.rs` | the menu, `Program`'s state (the settings in memory, the language), starting programs |
 | `src/dialog.rs` | the SETTING dialog, in its own window (egui's immediate viewport; inside the menu where the system has no second window) |
 | `src/credits.rs` | the staff roll, drawn over the menu where the original's borderless window sits |
+| `src/icon.rs` | the windows' icons from the player's `FFX&X-2_LAUNCHER.exe` (below) |
+| `build.rs` | the file icon on Windows (`crates/ffx-host/win_icon.rs`, shared with `ffx-rust.exe`) |
 | `src/system.rs` | the language, the display's modes, the documents folder, fonts, starting programs |
 | `tests/reference_files.rs`, `tests/reference/` | the settings file against what the original's own code wrote (below) |
 
@@ -257,7 +272,22 @@ player's original programs from the game folder as the original does
 entries say so in a line under the menu and a message. `SteamAppId` is set
 for a started program when the launcher's environment lacks it.
 
+**Icons.** The windows take the original's icons from the player's
+`FFX&X-2_LAUNCHER.exe` at run time, as above: the menu `MainForm`'s, the
+SETTING window `ConfigWindow`'s, each read from its form's `.resources`
+(the PE's CLI header and `ManifestResource` table, the `.resources`
+format, and the icon file inside the serialized `System.Drawing.Icon`),
+else the program's icon group, else ffx-rust's own
+(`crates/ffx-host/res/ffx-rust.ico`). The image nearest the system's
+window icon size (32 pixels on Windows, 128 elsewhere) is scaled down
+with a box filter. Wayland and macOS take a program's icon from its
+desktop entry or bundle, not from the window.
+
 **Differences** from the original, on purpose or for want of the platform:
+
+- the file icon of `ffx-rust-launcher.exe` is ffx-rust's own (the
+  repository holds none of the original's artwork); the windows show the
+  original's (above);
 
 - with no settings file, starting a game first writes one holding only
   `Language`, the system's language as `LoadIniFile` picks it
