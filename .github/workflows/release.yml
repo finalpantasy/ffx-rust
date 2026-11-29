@@ -86,12 +86,6 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      # the .NET runtime the package bundles (tools/fetch-dotnet.py), by its pin
-      - uses: actions/cache@v4
-        with:
-          path: target/package/cache
-          key: dotnet-runtime-${{ matrix.target }}-${{ hashFiles('tools/release/dotnet-runtime.txt') }}
-
       - name: Rust toolchain (rust-toolchain.toml)
         run: |
           rustup toolchain install || rustup show

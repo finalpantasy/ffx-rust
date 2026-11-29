@@ -19,6 +19,9 @@ below before you start, and keep a copy of your saves.
 - FINAL FANTASY X/X-2 HD Remaster, installed through Steam.
 - Windows 10 or 11, 64-bit. Test packages for Linux (x64 and ARM64) and
   macOS (Apple silicon) exist too: see "On Linux and macOS" below.
+- The .NET 10 runtime, for the mods' code (FPS unlock is one). The
+  installer installs it when it's missing; without it the game runs, the
+  code mods don't.
 - For achievements: Steam running and signed in.
 
 ## Installing

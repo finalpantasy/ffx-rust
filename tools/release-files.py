@@ -70,26 +70,22 @@ COMMON = {
     "licences/zvidlib-vp8-THIRD_PARTY_NOTICES.md",
     "licences/ffx-movie-NOTICE",
     "licences/ruffle-LICENSE.md",
-    # the mods (docs/mods.md, "Packages"): the SDK and the .NET runtime's notices
+    # the mods' SDK (docs/mods.md, "Packages")
     "modding/FfxRust.Modding.dll",
     "modding/FfxRust.Modding.deps.json",
     "modding/FfxRust.Modding.runtimeconfig.json",
-    "licences/dotnet-LICENSE.txt",
-    "licences/dotnet-ThirdPartyNotices.txt",
 }
 
-# The .NET runtime (dotnet/, Microsoft's build: tools/fetch-dotnet.py checks
-# its hash) and the bundled mods' files (mods/<id>/): allowed by place and
-# kind, programs included (managed assemblies are PE files too). Their
-# strings are checked like every other file's.
+# The bundled mods' files (mods/<id>/): allowed by place and kind, their
+# assemblies included (managed assemblies are PE files too). Their strings
+# are checked like every other file's.
 MOD_FILE = re.compile(r"^mods/[a-z0-9][a-z0-9._-]*/(mod\.toml|settings\.default\.toml|README\.txt|"
                       r"[A-Za-z0-9._-]+\.(dll|deps\.json|runtimeconfig\.json))$")
-DOTNET_NEEDS = ("dotnet/host/fxr/", "dotnet/shared/Microsoft.NETCore.App/")
 
 
 def bundled(rel):
-    """Whether `rel` is a file of the .NET runtime or of a bundled mod."""
-    return rel.startswith("dotnet/") or MOD_FILE.match(rel) is not None
+    """Whether `rel` is a file of a bundled mod."""
+    return MOD_FILE.match(rel) is not None
 # Steam's library by target (the Steamworks SDK's redistributable) and its notice
 STEAM_LIBRARY = {
     WINDOWS: "steam_api64.dll",
@@ -303,9 +299,6 @@ def check(root, dev, names, target=WINDOWS, steam=True):
         problems += [f"{rel}: {p}" for p in sorted(found)]
     for need in sorted(allowed - present - DEV_ONLY):
         problems.append(f"{need}: missing")
-    for need in DOTNET_NEEDS:
-        if not any(r.startswith(need) for r in present):
-            problems.append(f"{need}: missing (the .NET runtime, tools/fetch-dotnet.py)")
     if dev:
         for need in sorted(DEV_ONLY - present):
             problems.append(f"{need}: missing (a --dev package carries Unicorn's licence)")
