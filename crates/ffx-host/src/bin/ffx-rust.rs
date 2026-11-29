@@ -58,6 +58,11 @@
 //! folder of our own); `SteamAppId` set when Steam didn't set it; no time
 //! limit. Problems show in a message box.
 
+// No console window of its own on Windows: a player's start (Explorer,
+// the launcher, Steam) shows the game alone; a start from a terminal
+// prints there (`platform::windows::attach_console`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -72,6 +77,8 @@ fn player() -> bool {
 /// platform, whose event loop takes this, the main, thread and runs
 /// [`run`] on another).
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    ffx_host::platform::windows::attach_console();
     if player() && std::env::var_os("SteamAppId").is_none_or(|v| v.is_empty()) {
         // SAFETY: the first thing the process does: no other thread exists
         // to read the environment.
