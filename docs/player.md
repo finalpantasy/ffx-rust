@@ -17,7 +17,8 @@ below before you start, and keep a copy of your saves.
 ## What you need
 
 - FINAL FANTASY X/X-2 HD Remaster, installed through Steam.
-- Windows 10 or 11, 64-bit.
+- Windows 10 or 11, 64-bit. Test packages for Linux (x64 and ARM64) and
+  macOS (Apple silicon) exist too: see "On Linux and macOS" below.
 - For achievements: Steam running and signed in.
 
 ## Installing
@@ -29,19 +30,44 @@ below before you start, and keep a copy of your saves.
    with `FFX.exe` in it, usually
    `C:\Program Files (x86)\Steam\steamapps\common\FINAL FANTASY FFX&FFX-2 HD Remaster`.
 
+## Choosing the language and the settings: the launcher
+
+Start **`ffx-rust-launcher`** (`ffx-rust-launcher.exe` on Windows) from the
+package. It is the game's own menu, the one Steam shows when you press
+Play, rebuilt for ffx-rust. It finds the game as ffx-rust does (below) and
+shows the menu's pictures and music from your copy of the game.
+
+1. Click **SETTING**. Choose the language under Text (it sets the
+   subtitles and the menus), and the volume, resolution, screen mode and
+   picture quality, then **OK**. The launcher writes them where ffx-rust
+   and the normal game read them, in the same format as the normal
+   launcher.
+2. Click **FINAL FANTASY X**. ffx-rust starts and the launcher closes.
+
+If you never saved a setting, the launcher saves your system's language
+the first time you start the game, so the game doesn't start in Japanese
+(the normal launcher would leave it in Japanese). You can change it in
+SETTING at any time.
+
+ADDITIONAL CREDITS shows the remaster's staff list. On Windows, the other
+entries (Eternal Calm, FINAL FANTASY X-2, Last Mission, Credits & Bonus
+Audio) start the normal game's programs, as the normal launcher does:
+ffx-rust plays only FINAL FANTASY X. On Linux and macOS they explain that
+they need the normal game on Windows.
+
 ## Starting the game
 
-Pick one of these:
+Pick one of these (or the launcher, above):
 
 - **Double-click `ffx-rust.exe`.** Started on its own, ffx-rust looks
   for the game next to itself, then in the folder it was started from,
   then in Steam's game folders (every Steam library on the computer). If
   you installed the game through Steam, this is all it takes, wherever
-  you unpacked the package. A console window opens beside the game with
-  ffx-rust's messages; closing it closes the game.
+  you unpacked the package. Started from a terminal (cmd, PowerShell),
+  ffx-rust prints its messages there.
 - **Package in the game folder.** If you unpacked the package into the
   game folder (next to `FFX.exe`), double-click `play-ffx-rust.cmd`
-  (the same, without the console window).
+  (the same, with ffx-rust's messages in `ffx-rust.log` beside it).
 - **Package anywhere else.** Drag the game folder onto
   `play-ffx-rust.cmd`. To skip that every time, make a shortcut to
   `ffx-launch.exe` and add the game folder to its target, for example:
@@ -74,6 +100,46 @@ a message says what and where, and nothing starts. If the game
 folder is the right one and a game file is missing, let Steam repair it:
 right-click the game, Properties, Installed Files, Verify integrity of
 game files.
+
+## On Linux and macOS
+
+The Linux and macOS packages hold two programs, `ffx-rust` and its
+launcher `ffx-rust-launcher` (above), Steam's library for that system and
+the same papers. You still need the game
+installed through Steam (on Linux through Steam's Proton, on a Mac
+copied over from a Windows or Linux installation, since the game has no
+Mac version):
+
+- **Starting.** Unpack the archive and start `ffx-rust-launcher` to
+  choose the language and settings and press FINAL FANTASY X, or start
+  `ffx-rust` itself (double-click it, or `./ffx-rust` in a terminal). It looks for the game as on Windows:
+  next to itself, in the folder it was started from, then in Steam's
+  libraries (`~/.steam/steam`, `~/.local/share/Steam`, the Flatpak and
+  Snap Steam folders on Linux; `~/Library/Application Support/Steam` on
+  a Mac). Elsewhere, set `FFX_GAME_DIR` to the folder with `FFX.exe`.
+  On a Mac, the first start may need a right-click, Open, because the
+  programs aren't signed.
+- **Saves and settings.** On Linux, if you played the game through Proton,
+  ffx-rust uses Proton's saves and settings of the game
+  (`steamapps/compatdata/359870/pfx/drive_c/users/steamuser/Documents`
+  in the Steam library with the game), so both share them. Otherwise, and
+  on a Mac, they go to a folder of ffx-rust's own:
+  `~/.local/share/ffx-rust/Documents` on Linux (or under
+  `$XDG_DATA_HOME`), `~/Library/Application Support/ffx-rust/Documents`
+  on a Mac. To bring saves along, copy your Windows `Square Enix` folder
+  into it.
+- **Controls.** The keyboard and the mouse work as on Windows (the keys
+  are the keys in the same place on the keyboard, whatever their label).
+  Controllers work as Xbox controllers: buttons in the places an Xbox
+  controller has them, whatever the controller.
+- **Sound** plays on your system's default output.
+- **Steam.** With Steam running and signed in, achievements unlock as on
+  Windows; `libsteam_api.so` (Linux) or `libsteam_api.dylib` (Mac) from
+  the package must stay next to `ffx-rust`.
+- **Not yet:** the picture. The window opens, takes the controls and plays
+  the sound, but stays black until the new graphics part is finished.
+  Messages show in the terminal, and in a window when the system has
+  `zenity` or `kdialog` (Linux) or always (Mac).
 
 ## Saves and settings
 
@@ -158,7 +224,9 @@ ffx-rust is free software under the MIT or Apache-2.0 licence, at your
 choice (`licences\LICENSE-MIT`, `licences\LICENSE-APACHE`). It contains
 other people's free software, each under its own licence, all listed in
 `licences\THIRD-PARTY.txt` (the flash player Ruffle, the video decoder
-zvidlib-vp8, the libVorbis sound decoder and more). `steam_api64.dll` is
-Valve's and shipped under Valve's terms (`licences\steam_api64-NOTICE.txt`).
+zvidlib-vp8, the libVorbis sound decoder and more). Steam's library
+(`steam_api64.dll`, on Linux `libsteam_api.so`, on a Mac
+`libsteam_api.dylib`) is Valve's and shipped under Valve's terms
+(`licences\steam_api64-NOTICE.txt`, `licences/libsteam_api-NOTICE.txt`).
 FINAL FANTASY X is a trademark of Square Enix. ffx-rust is not made or
 endorsed by Square Enix or Valve.

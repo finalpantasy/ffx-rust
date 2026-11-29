@@ -690,7 +690,8 @@ impl Backend for D3d11 {
                 },
                 BufferUsage: DXGI_USAGE(w[9]),
                 BufferCount: w[10],
-                OutputWindow: HWND(w[11] as usize as *mut _),
+                // sign-extended, as 64-bit Windows extends handles
+                OutputWindow: HWND(w[11] as i32 as isize as *mut _),
                 Windowed: windows::core::BOOL(w[12] as i32),
                 SwapEffect: DXGI_SWAP_EFFECT(w[13] as i32),
                 Flags: w[14],

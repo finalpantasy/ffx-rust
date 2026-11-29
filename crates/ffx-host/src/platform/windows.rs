@@ -23,7 +23,8 @@
 //!   devices, `XInput`, the raw input device names.
 //! - **Sound** (`audio_out`): the mix on the default device through WASAPI
 //!   (the hook's `rust_audio_out.rs`, compiled here too).
-//! - **Steam** ([`steam`]): `steam_api64.dll`, loaded at run time.
+//! - **Steam** ([`steam`], `super::steam_api`): `steam_api64.dll`, loaded
+//!   at run time.
 //! - **The documents folder and message boxes** (`shell`, `ffx-launch`'s):
 //!   `SHGetFolderPathW(CSIDL_PERSONAL)`, `MessageBoxW`.
 //! - **The process end**: `TerminateProcess`.
@@ -58,7 +59,9 @@ mod input;
 /// file, compiled here too.
 #[path = "../../../ffx-launch/src/shell.rs"]
 mod shell;
-pub mod steam;
+/// Steam's library (`steam_api64.dll` here), shared with the native
+/// platform.
+pub use super::steam_api as steam;
 
 const WM_SIZE: u32 = 0x0005;
 const WM_ACTIVATE: u32 = 0x0006;
@@ -79,13 +82,20 @@ thread_local! {
     static SENT: RefCell<VecDeque<[u32; 4]>> = const { RefCell::new(VecDeque::new()) };
 }
 
-/// The real `HWND` of the game's window handle.
+/// The real `HWND` of the game's 32-bit window handle, sign-extended as
+/// 64-bit Windows extends handles: the special handles the game passes
+/// (`HWND_NOTOPMOST` -2, `HWND_TOPMOST` -1 to `SetWindowPos`) are
+/// negative, and zero-extended they name no window (the call fails).
+#[allow(clippy::cast_possible_wrap)] // the handle's bits, as the 32-bit game holds them
 pub(crate) fn hwnd(v: u32) -> HWND {
-    v as usize as HWND
+    v as i32 as isize as HWND
 }
 
+/// The game's 32-bit value of a real `HWND`: its low 32 bits (64-bit
+/// Windows' handles are significant in those).
+#[allow(clippy::cast_possible_truncation)] // the low 32 bits are the handle
 fn hwnd_u32(h: HWND) -> u32 {
-    u32::try_from(h as usize).unwrap_or(0)
+    h as usize as u32
 }
 
 fn rect(r: Rect) -> RECT {
@@ -604,5 +614,108 @@ pub(crate) fn terminate(code: u32) {
     // SAFETY: ends this process.
     unsafe {
         TerminateProcess(GetCurrentProcess(), code);
+    }
+}
+
+/// The console of the program that started this one, for a program built
+/// for the Windows subsystem (`ffx-rust`: a player's start opens no
+/// console window): standard handles the starter passed (a pipe, a file)
+/// stay; the missing ones go to the starter's console when it has one
+/// (`AttachConsole(ATTACH_PARENT_PROCESS)`, `CONOUT$` / `CONIN$`), so a
+/// run from a terminal prints its messages there. Without a console they
+/// stay missing and the messages go nowhere (Rust's standard streams
+/// treat a missing handle as a sink).
+pub fn attach_console() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    let missing = |id: STD_HANDLE| {
+        // SAFETY: reads this process's standard handle.
+        let h = unsafe { GetStdHandle(id) };
+        h.is_null() || h == INVALID_HANDLE_VALUE
+    };
+    let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    if !ids.into_iter().any(missing) {
+        return;
+    }
+    // SAFETY: no arguments but the constant; fails when the starter has
+    // no console or this process has one.
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+        return;
+    }
+    for id in ids {
+        if !missing(id) {
+            continue;
+        }
+        let name: Vec<u16> = if id == STD_INPUT_HANDLE {
+            "CONIN$"
+        } else {
+            "CONOUT$"
+        }
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        // SAFETY: a NUL-terminated name, no security attributes or template.
+        let h = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if h != INVALID_HANDLE_VALUE {
+            // SAFETY: a console handle this process owns from now on.
+            unsafe { SetStdHandle(id, h) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Platform, WindowRequest, WindowsPlatform, hwnd, wm};
+
+    /// The game's switch to windowed mode (`0x0062bf00`, the window mode
+    /// 0): the style without `WS_VISIBLE` (which hides the window), then
+    /// `SetWindowPos(HWND_NOTOPMOST, ..., SWP_SHOWWINDOW)`, which shows it
+    /// again at the new size. With the game's 32-bit `HWND_NOTOPMOST`
+    /// zero-extended the call failed and the window stayed hidden.
+    #[test]
+    fn the_windowed_switch_shows_the_window_again() {
+        let p = WindowsPlatform;
+        assert_ne!(p.register_class(0, b"ffx-rust-test-windowed\0"), 0);
+        let w = p.create_window(&WindowRequest {
+            ex_style: 0,
+            class: b"ffx-rust-test-windowed\0",
+            title: b"ffx-rust test\0",
+            style: 0x8000_0000, // WS_POPUP, as borderless
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 200,
+        });
+        assert_ne!(w, 0);
+        p.show_window(w, 4); // SW_SHOWNOACTIVATE
+        p.set_window_long(w, -16, 0x00ca_0000);
+        // SAFETY: the test's window.
+        assert_eq!(unsafe { wm::IsWindowVisible(hwnd(w)) }, 0);
+        assert_eq!(p.set_window_pos(w, 0xffff_fffe, 0, 0, 400, 300, 0x40), 1);
+        // SAFETY: as above.
+        let visible = unsafe { wm::IsWindowVisible(hwnd(w)) };
+        let mut r = super::rect(super::Rect::default());
+        // SAFETY: as above; a local out-structure.
+        unsafe { wm::GetWindowRect(hwnd(w), &raw mut r) };
+        // SAFETY: as above.
+        unsafe { wm::DestroyWindow(hwnd(w)) };
+        assert_ne!(visible, 0);
+        assert_eq!((r.right - r.left, r.bottom - r.top), (400, 300));
     }
 }
