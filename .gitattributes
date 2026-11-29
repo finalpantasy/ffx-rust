@@ -13,3 +13,7 @@ symbols/m5-not-portable.tsv merge=ffx-sorted
 # (tools/merge-modlist.py; register like ffx-sorted: git config
 # merge.ffx-modlist.driver 'python3 -I <clone>/tools/merge-modlist.py %O %A %B %P').
 crates/ffx-hook/src/ported/mod.rs merge=ffx-modlist
+# The launcher's reference settings files: their bytes are the test (CR LF, BOMs)
+crates/ffx-launcher/tests/reference/*.in -text
+crates/ffx-launcher/tests/reference/*.out -text
+crates/ffx-launcher/tests/reference/*.load -text

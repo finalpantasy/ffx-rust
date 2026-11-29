@@ -1,0 +1,352 @@
+//! The SETTING dialog (`ConfigWindow` holding `ConfigForm`): its own
+//! window, 425 × 480, centred on the menu, with the original's controls
+//! where the original puts them (`ConfigForm.InitializeComponent`) and
+//! their texts from `SettingsLoc.xml`.
+
+use crate::app::{Assets, SANS};
+use crate::ini::Settings;
+use crate::menu::{self, Texts};
+use crate::settings::{Dialog, LANGUAGES};
+use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Vec2};
+
+/// The dialog's size (`ConfigForm`'s 425 × 480).
+pub const SIZE: Vec2 = Vec2::new(425.0, 480.0);
+/// The headings' colour (`label1`, `label4`, `label6`).
+const HEADING: Color32 = Color32::from_rgb(2, 56, 130);
+
+/// What the player did this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Open,
+    /// OK: save and close (`button1_Click`).
+    Ok,
+    /// Apply: save, stay open (`button3_Click`).
+    Apply,
+    /// Cancel, Esc or the window's close button (`button2_Click`).
+    Cancel,
+}
+
+/// The dialog's result for a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Out {
+    pub outcome: Outcome,
+    /// the master volume to hear now (`OnVolumeChanged` from the track bar
+    /// and the speaker), when it changed
+    pub volume: Option<u8>,
+}
+
+/// The open dialog.
+pub struct DialogWindow {
+    pub dialog: Dialog,
+    texts: Texts,
+}
+
+impl DialogWindow {
+    /// `ConfigForm_Load`: the choices named in the player's language, the
+    /// display's resolutions, the file's values.
+    #[must_use]
+    pub fn new(file: Option<&Settings>, texts: &Texts, display: &[String]) -> Self {
+        let names = |k: &str| texts.key(k).map(str::to_owned);
+        Self {
+            dialog: Dialog::new(file, &names, display),
+            texts: texts.clone(),
+        }
+    }
+
+    fn text<'a>(&'a self, control: &str, default: &'a str) -> &'a str {
+        self.texts.control(control).unwrap_or(default)
+    }
+
+    /// Shows the dialog in its own window (inside the menu where the
+    /// system has no second window).
+    pub fn show(&mut self, ctx: &egui::Context, assets: &mut Assets, main: Option<Rect>) -> Out {
+        let title = self
+            .texts
+            .config_title
+            .clone()
+            .unwrap_or_else(|| "SETTING".to_owned());
+        let screen_h = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map_or(1080.0, |s| s.y);
+        let size = Vec2::new(SIZE.x, SIZE.y.min(screen_h));
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size(size)
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_minimize_button(false);
+        if let Some(m) = main {
+            // ConfigWindow_Load: centred on the menu
+            builder = builder.with_position(Pos2::new(
+                m.center().x - size.x / 2.0,
+                (m.center().y - size.y / 2.0).max(0.0),
+            ));
+        }
+        let mut out = Out {
+            outcome: Outcome::Open,
+            volume: None,
+        };
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("ffx-launcher-setting"),
+            builder,
+            |ui, _class| {
+                let frame = egui::Frame::NONE.fill(Color32::WHITE);
+                egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let (rect, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
+                        self.controls(ui, rect.min, assets, &mut out);
+                    });
+                });
+                let (close, enter, esc) = ui.ctx().input(|i| {
+                    (
+                        i.viewport().close_requested(),
+                        i.key_pressed(egui::Key::Enter),
+                        i.key_pressed(egui::Key::Escape),
+                    )
+                });
+                if close || esc {
+                    out.outcome = Outcome::Cancel;
+                } else if enter && out.outcome == Outcome::Open {
+                    out.outcome = Outcome::Ok;
+                }
+            },
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_lines)] // one control after the other, as InitializeComponent
+    fn controls(&mut self, ui: &mut egui::Ui, o: Pos2, assets: &mut Assets, out: &mut Out) {
+        let at = |x: f32, y: f32, w: f32, h: f32| {
+            Rect::from_min_size(o + Vec2::new(x, y), Vec2::new(w, h))
+        };
+        let sans = |px: f32| FontId::new(px, FontFamily::Name(SANS.into()));
+        let painter = ui.painter().clone();
+        let label = |x: f32, y: f32, text: &str, px: f32, color: Color32| {
+            painter.text(
+                o + Vec2::new(x, y),
+                egui::Align2::LEFT_TOP,
+                text,
+                sans(px),
+                color,
+            );
+        };
+        // 15.75 pt and 9.75 pt Microsoft Sans Serif at 96 dpi
+        let (big, small) = (21.0, 13.0);
+        label(20.0, 12.0, self.text("label1", "Language"), big, HEADING);
+        label(
+            22.0,
+            52.0,
+            self.text("label2", "Text"),
+            small,
+            Color32::BLACK,
+        );
+        label(20.0, 104.0, self.text("label4", "Audio"), big, HEADING);
+        label(
+            23.0,
+            148.0,
+            self.text("label5", "Master volume"),
+            small,
+            Color32::BLACK,
+        );
+        label(20.0, 238.0, self.text("label6", "Video"), big, HEADING);
+        label(
+            22.0,
+            277.0,
+            self.text("label7", "Resolution"),
+            small,
+            Color32::BLACK,
+        );
+        label(
+            21.0,
+            314.0,
+            self.text("label8", "Screen mode"),
+            small,
+            Color32::BLACK,
+        );
+        label(
+            22.0,
+            353.0,
+            self.text("label9", "Video Quality Setting"),
+            small,
+            Color32::BLACK,
+        );
+
+        ui.style_mut().override_font_id = Some(sans(small));
+        let d = &mut self.dialog;
+        combo(
+            ui,
+            at(195.0, 50.0, 199.0, 24.0),
+            "language",
+            &mut d.language,
+            &LANGUAGES.map(|l| l.1.to_owned()),
+        );
+        if let Some(sel) = &mut d.resolution {
+            combo(
+                ui,
+                at(235.0, 275.0, 160.0, 24.0),
+                "resolution",
+                sel,
+                &d.resolutions,
+            );
+        } else {
+            combo(
+                ui,
+                at(235.0, 275.0, 160.0, 24.0),
+                "resolution",
+                &mut 0,
+                std::slice::from_ref(&d.resolution_fallback),
+            );
+        }
+        let modes: Vec<String> = d.screen_modes.iter().map(|m| m.text.clone()).collect();
+        combo(
+            ui,
+            at(235.0, 311.0, 160.0, 24.0),
+            "screen-mode",
+            &mut d.screen_mode,
+            &modes,
+        );
+        let qualities: Vec<String> = d.qualities.iter().map(|q| q.text.clone()).collect();
+        combo(
+            ui,
+            at(235.0, 350.0, 160.0, 24.0),
+            "quality",
+            &mut d.quality,
+            &qualities,
+        );
+
+        // the speaker: mute on a click (pictureBox2_Click)
+        let speaker = format!(
+            "{}{}",
+            menu::MENU,
+            if d.mute {
+                "speaker_off.png"
+            } else {
+                "speaker_on.png"
+            }
+        );
+        let sp = at(21.0, 192.0, 32.0, 32.0);
+        let resp = ui.allocate_rect(sp, egui::Sense::click());
+        match assets.texture(ui.ctx(), &speaker) {
+            Some(t) => {
+                painter.image(
+                    t.id(),
+                    sp,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            None => {
+                painter.text(
+                    sp.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if d.mute { "🔇" } else { "🔊" },
+                    sans(20.0),
+                    Color32::BLACK,
+                );
+            }
+        }
+        if resp.clicked() {
+            d.mute = !d.mute;
+            out.volume = Some(if d.mute { 0 } else { d.volume });
+        }
+        label(65.0, 198.0, "-", 16.0, Color32::BLACK);
+        label(231.0, 198.0, "+", 16.0, Color32::BLACK);
+        // the track bar: 0..100, ticks every 10 on both sides
+        let track = at(83.0, 186.0, 147.0, 45.0);
+        for i in 0..=10u8 {
+            let x = track.min.x + 13.0 + (track.width() - 26.0) * f32::from(i) / 10.0;
+            painter.line_segment(
+                [
+                    Pos2::new(x, track.min.y + 6.0),
+                    Pos2::new(x, track.min.y + 10.0),
+                ],
+                (1.0, Color32::GRAY),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(x, track.max.y - 14.0),
+                    Pos2::new(x, track.max.y - 10.0),
+                ],
+                (1.0, Color32::GRAY),
+            );
+        }
+        let mut v = d.volume;
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(track.shrink2(Vec2::new(4.0, 12.0))),
+            |ui| {
+                ui.spacing_mut().slider_width = track.width() - 8.0;
+                ui.add(egui::Slider::new(&mut v, 0..=100).show_value(false));
+            },
+        );
+        if v != d.volume {
+            d.volume = v;
+            out.volume = Some(if d.mute { 0 } else { v });
+        }
+        // the value (label12: a sunken box, centred)
+        let value = at(255.0, 191.0, 46.0, 35.0);
+        sunken(&painter, value);
+        painter.text(
+            value.center(),
+            egui::Align2::CENTER_CENTER,
+            d.volume.to_string(),
+            sans(small),
+            Color32::BLACK,
+        );
+        // the line above the buttons (panel1: 4 px, sunken)
+        let line = at(0.0, 400.0, 425.0, 4.0);
+        painter.rect_filled(
+            Rect::from_min_size(line.min, Vec2::new(line.width(), 2.0)),
+            0.0,
+            Color32::from_gray(160),
+        );
+        painter.rect_filled(
+            Rect::from_min_size(line.min + Vec2::new(0.0, 2.0), Vec2::new(line.width(), 2.0)),
+            0.0,
+            Color32::from_gray(250),
+        );
+
+        ui.style_mut().override_font_id = Some(sans(13.33));
+        let button = |ui: &mut egui::Ui, x: f32, text: &str| {
+            ui.put(at(x, 425.0, 100.0, 28.0), egui::Button::new(text))
+                .clicked()
+        };
+        let (ok, cancel, apply) = (
+            self.text("button1", "OK").to_owned(),
+            self.text("button2", "Cancel").to_owned(),
+            self.text("button3", "Apply").to_owned(),
+        );
+        if button(ui, 40.0, &ok) {
+            out.outcome = Outcome::Ok;
+        }
+        if button(ui, 160.0, &cancel) {
+            out.outcome = Outcome::Cancel;
+        }
+        if button(ui, 280.0, &apply) {
+            out.outcome = Outcome::Apply;
+        }
+    }
+}
+
+/// A drop-down list (`ComboBoxStyle.DropDownList`).
+fn combo(ui: &mut egui::Ui, r: Rect, id: &str, selected: &mut usize, items: &[String]) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+        let shown = items.get(*selected).cloned().unwrap_or_default();
+        egui::ComboBox::from_id_salt(id)
+            .width(r.width())
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for (i, item) in items.iter().enumerate() {
+                    ui.selectable_value(selected, i, item);
+                }
+            });
+    });
+}
+
+/// A sunken (3D) border.
+fn sunken(p: &egui::Painter, r: Rect) {
+    let (dark, light) = (Color32::from_gray(160), Color32::from_gray(250));
+    p.line_segment([r.left_top(), r.right_top()], (1.0, dark));
+    p.line_segment([r.left_top(), r.left_bottom()], (1.0, dark));
+    p.line_segment([r.left_bottom(), r.right_bottom()], (1.0, light));
+    p.line_segment([r.right_top(), r.right_bottom()], (1.0, light));
+}

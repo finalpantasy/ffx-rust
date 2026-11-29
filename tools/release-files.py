@@ -91,8 +91,8 @@ def programs(target=WINDOWS, steam=True):
     """The executable files of `target`'s package."""
     lib = {STEAM_LIBRARY[target]} if steam else set()
     if target == WINDOWS:
-        return {"ffx-rust.exe", "ffx-launch.exe"} | lib
-    return {"ffx-rust"} | lib
+        return {"ffx-rust.exe", "ffx-rust-launcher.exe", "ffx-launch.exe"} | lib
+    return {"ffx-rust", "ffx-rust-launcher"} | lib
 
 
 def package(target=WINDOWS, steam=True):

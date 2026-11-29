@@ -1,0 +1,39 @@
+[package]
+name = "ffx-launcher"
+description = "ffx-rust-launcher: the FINAL FANTASY X/X-2 HD Remaster launcher (FFX&X-2_LAUNCHER.exe) recreated for ffx-rust, its artwork and text read from the player's own copy (docs/formats/launcher.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "ffx-rust-launcher"
+path = "src/main.rs"
+
+[dependencies]
+# the window: egui on wgpu (the workspace's wgpu 30), X11 and Wayland on Linux
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
+# its back ends without WebGL (egui-wgpu's defaults add it); ffx-host's version
+wgpu = "30.0.1"
+# the menu's artwork (PNG inside data/metamenu.vbf)
+png = "0.18.1"
+# the menu's layout and text (XML inside data/metamenu.vbf)
+quick-xml = "0.37.5"
+# the menu's music (Ogg Vorbis) and its output
+lewton = "0.10.2"
+cpal = "0.18"
+ffx-vbf.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Globalization",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true
