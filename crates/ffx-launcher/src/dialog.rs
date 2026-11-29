@@ -39,17 +39,24 @@ pub struct Out {
 pub struct DialogWindow {
     pub dialog: Dialog,
     texts: Texts,
+    icon: std::sync::Arc<egui::IconData>,
 }
 
 impl DialogWindow {
     /// `ConfigForm_Load`: the choices named in the player's language, the
     /// display's resolutions, the file's values.
     #[must_use]
-    pub fn new(file: Option<&Settings>, texts: &Texts, display: &[String]) -> Self {
+    pub fn new(
+        file: Option<&Settings>,
+        texts: &Texts,
+        display: &[String],
+        icon: std::sync::Arc<egui::IconData>,
+    ) -> Self {
         let names = |k: &str| texts.key(k).map(str::to_owned);
         Self {
             dialog: Dialog::new(file, &names, display),
             texts: texts.clone(),
+            icon,
         }
     }
 
@@ -71,6 +78,7 @@ impl DialogWindow {
         let size = Vec2::new(SIZE.x, SIZE.y.min(screen_h));
         let mut builder = egui::ViewportBuilder::default()
             .with_title(title)
+            .with_icon(self.icon.clone())
             .with_inner_size(size)
             .with_resizable(false)
             .with_maximize_button(false)

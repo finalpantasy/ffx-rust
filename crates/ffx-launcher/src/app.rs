@@ -137,6 +137,8 @@ pub struct Launcher {
     music_volume: f32,
     effect_volume: f32,
     dialog: Option<DialogWindow>,
+    /// the SETTING window's icon (`ConfigWindow`'s, icon.rs)
+    setting_icon: Arc<egui::IconData>,
     /// the settings' language when the dialog opened (`OnConfigClicked`)
     language_before: String,
     credits: Option<Credits>,
@@ -149,7 +151,7 @@ pub struct Launcher {
 impl Launcher {
     /// The launcher as `Program.Main` and `InitGlobalConfig` set it up.
     #[must_use]
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, icons: &crate::icon::Icons) -> Self {
         install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::light());
         // the dialog's lists open in the dialog's font
@@ -189,6 +191,7 @@ impl Launcher {
             music_volume: 1.0,
             effect_volume: 1.0,
             dialog: None,
+            setting_icon: icon_data(&icons.setting),
             language_before: String::new(),
             credits: None,
             message: None,
@@ -461,7 +464,12 @@ impl Launcher {
                     // a monitor's size
                     system::modes_up_to(size.x as u32, size.y as u32)
                 });
-                self.dialog = Some(DialogWindow::new(self.ini.as_ref(), &self.texts, &display));
+                self.dialog = Some(DialogWindow::new(
+                    self.ini.as_ref(),
+                    &self.texts,
+                    &display,
+                    self.setting_icon.clone(),
+                ));
             }
         }
     }
@@ -828,4 +836,14 @@ fn install_fonts(ctx: &egui::Context) {
         p.extend(cjk);
     }
     ctx.set_fonts(defs);
+}
+
+/// A picture as a window icon.
+#[must_use]
+pub fn icon_data(p: &menu::Picture) -> Arc<egui::IconData> {
+    Arc::new(egui::IconData {
+        rgba: p.rgba.clone(),
+        width: p.width,
+        height: p.height,
+    })
 }

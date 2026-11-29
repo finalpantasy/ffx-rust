@@ -6,9 +6,12 @@ use eframe::egui;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // the original's window icons, from the player's launcher (icon.rs)
+    let icons = ffx_launcher::icon::Icons::load(ffx_launcher::system::find_game().as_deref());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("FINAL FANTASY X/X-2 Launcher")
+            .with_icon(ffx_launcher::app::icon_data(&icons.menu))
             .with_app_id("ffx-rust-launcher")
             .with_inner_size([1280.0, 720.0])
             // fixed once the menu's size is known (`Launcher::ui`)
@@ -21,7 +24,7 @@ fn main() -> ExitCode {
     match eframe::run_native(
         "ffx-rust-launcher",
         options,
-        Box::new(|cc| Ok(Box::new(ffx_launcher::app::Launcher::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ffx_launcher::app::Launcher::new(cc, &icons)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -12,6 +12,7 @@ pub mod app;
 pub mod audio;
 pub mod credits;
 pub mod dialog;
+pub mod icon;
 pub mod ini;
 pub mod menu;
 pub mod settings;
