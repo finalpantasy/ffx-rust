@@ -45,6 +45,10 @@ ffx-rust/
 - A mod's settings are `settings.toml` in its folder under the settings
   folder (`mods/<id>/settings.toml`), written from
   `settings.default.toml` on its first start.
+- **In the game, F8** opens the mod window: every mod with its settings
+  (they apply at once and are saved in `settings.toml`), and whether it
+  runs from the next start (`mods.toml`). F8 closes it again. Mods may
+  show text in the screen's corners (FPS unlock's fps counter, top right).
 - `FFX_NO_MODS=1` starts the game without any mod. Under the test
   harness and in replays no mod runs unless `FFX_MODS` names it.
 
@@ -149,6 +153,30 @@ public sealed class FpsUnlock : Mod {
   lines it could not read, `Settings.Write(...)` changes values in place
   (keeping the comments). The subset of TOML read: comments, tables,
   dotted keys, strings, booleans, numbers.
+- **Every drawn frame:** `ctx.Frame` (an event) runs on the render
+  thread before the frame is presented: hotkeys, overlay text, the
+  frame's controls go there. No `Game.Call` there (not a game thread);
+  game memory may be read. A handler that throws is logged and not
+  called again. It runs while the overlay is on (below).
+- **Keys:** `Keys.Pressed(Key.F9, KeyMods.Ctrl)` (pressed since the last
+  frame with exactly those modifiers held; `repeat: true` counts the
+  keyboard's repeats), `Keys.Held(key)`, `Keys.Modifiers`, read in
+  `ctx.Frame`. `Key` is the Windows virtual key, the same on every
+  platform. F8 is the mod window's; nothing is pressed while its text
+  field has the keyboard.
+- **The overlay:** `ctx.Overlay.Show(id, Corner.TopRight, lines)` shows a
+  text box in a corner until it is shown again or hidden
+  (`ctx.Overlay.Hide(id)`); each `OverlayLine` has a colour
+  (`OverlayLine.White`, `Grey`, `Yellow`, `Red`, `Rgba(...)`). Boxes in one
+  corner stack. `ctx.Overlay.ShowInWindow(lines)` puts lines under the
+  mod's settings in the mod window (live numbers, its hotkeys);
+  `ModOverlay.WindowOpen` says whether it is open.
+- **Settings changed in the mod window:** `ctx.SettingsChanged` (render
+  thread, before `ctx.Frame`) with the keys that changed;
+  `ctx.Settings` already holds the new values, and ffx-rust writes them
+  into `settings.toml` once the control is let go (a slider being dragged
+  changes them every frame). `ctx.Settings.Show(values)` shows a mod's own
+  live changes (a hotkey's) in the window without writing them.
 - **Logging, files:** `ctx.Log`, `ctx.Warn`, `ctx.Error` (ffx-rust's
   log and stderr, `mod: <id>: ...`), `ctx.ModFolder`, `ctx.DataFolder`.
 - **The frame** (`Frame`, from a hook): `Frame.SetInterval(seconds)`
@@ -191,6 +219,34 @@ public sealed class FpsUnlock : Mod {
   read the interval, the `Renderer_PresentFlip` wrapper the vsync; the
   refresh rate is the platform's (`Platform::refresh_hz`: the monitor of
   the window on Windows, winit's on the native platform).
+- **The overlay** (`crates/ffx-host/src/overlay.rs`,
+  `crates/ffx-host/src/gfx/overlay.rs`) is on in a run with mods that a
+  player sees: not under the harness (`FFX_HARNESS`), not in replays,
+  not without mods; `FFX_OVERLAY=0` turns it off, `FFX_OVERLAY=1` on
+  under the harness too, `FFX_OVERLAY=open` with the window open from the
+  start (screenshots). Off, nothing of the game changes: no message is
+  held back, nothing is drawn, the mods' `Frame` doesn't run.
+  - *Drawing:* egui (the launcher's, MIT/Apache) lays out the corner
+    text and the window at the D3D11 layer's `Present`; the layer draws
+    its triangles over the back buffer with objects of its own (a vertex
+    and an index buffer made again only when the shapes change, the font
+    atlas as a texture, `overlay.hlsl` compiled with `fxc`, a scissor per
+    clip rectangle) and binds the game's state again, as Iggy's composite
+    does, so the D3D11 device and the wgpu one draw the same. One point is
+    the back buffer's height in 720ths. Nothing shown: no layout, no draw.
+  - *Input:* the `PeekMessage` port hands the overlay the window's key and
+    mouse messages on both platforms (`WM_KEYDOWN`..`WM_MOUSEWHEEL`). F8
+    never reaches the game. While the window is open the mouse is its,
+    and so are the keys while a text field has the focus (the keyboard's
+    `GetDeviceState` then reads nothing held); the cursor shows while it
+    is open. Every key press goes to the mods' `Keys`.
+  - *Settings:* the window builds its controls from
+    `settings.default.toml`'s hints and writes `settings.toml` and
+    `mods.toml` through the `ffx-mod-settings` crate (the launcher's too),
+    the changed lines only.
+  - *The SDK's side:* `Callbacks::frame` (`FrameInfo`: keys held, presses,
+    the window's changes) at `Renderer_PresentFlip` before the flip;
+    `Api::overlay_text`, `settings_show`, `overlay_open`.
 - **Memory** is the arena: a game address is an offset from its base
   (docs/host.md, "The arena"), which the SDK adds.
 - **Files:** a game file a mod's `files/` holds (the same path as in the
@@ -239,7 +295,7 @@ workflow installs the .NET 10 SDK (`actions/setup-dotnet`) to build them.
    call-site hooks plain hooks or hooks by caller; its checks of
    `FFX.exe`'s code (MinHook's 5 bytes, relocations) went, there is no
    machine code to patch. On by default, vsync on. Its F8 window, corner
-   counter and hotkeys wait for an overlay (6.). In-game tests: camera,
+   counter and hotkeys are on the overlay (6.). In-game tests: camera,
    characters, cloth, effects, the time scale.
 4. **Packages.** CI builds the SDK and the bundled mods into the
    package; the installer sees to .NET 10 on the player's computer. The launcher
@@ -248,5 +304,10 @@ workflow installs the .NET 10 SDK (`actions/setup-dotnet`) to build them.
    64-bit ffx-rust backend in Fahrenheit needs (address translation,
    32-bit pointer fields, hooks through ffx-rust's API instead of code
    patches, its GUI on ffx-rust's overlay).
-6. Later: an in-game overlay for mod settings (FPS unlock's F8 window),
-   typed hook signatures generated from `ffx.sym`.
+6. **The overlay** (done 2026-11-29): the mod window (F8) from the
+   settings' hints, corner text, keys and a per-frame event for mods
+   ("The overlay" under "How it works"); FPS unlock's counter, hotkeys and
+   live settings on it. Checked on Windows (D3D11, a real window in the
+   harness's background mode, keys and clicks posted to it) and on Linux
+   (wgpu, headless). Later: images and more widgets for mods, a mod's own
+   window parts, typed hook signatures generated from `ffx.sym`.

@@ -20,7 +20,8 @@ effects ran too fast and slow character motions looked choppy; the effects' repl
 interpolation and the cloth hold answer that. In the test of 2026-11-08 the characters, their
 bones, hair and cloth were smooth and sat right, hard cuts snapped them, and ×100 and the title's
 water were fine, so the characters are interpolated by default. As `yuta.fps-unlock`, with its
-settings in `settings.toml` and its window in the F8 window, it has not been run in the game yet.
+settings in `settings.toml` and its window in the F8 window, it ran in ffx-rust on 2026-11-29 (the
+checks below); its window, counter and hotkeys on ffx-rust's overlay the same day.
 In that test (2026-11-08) the scrolling clouds and the water of the opening campfire kept real-time
 speed at ×0.1: they run on the scene's own clock, which the mod now drives with game time ("The
 scene's clock" below; not yet run in the game).
@@ -39,10 +40,13 @@ scene's clock" below; not yet run in the game).
   drawn fps, the frames with ticks, redrawn and repeated, the world's ticks a second, the scale,
   the monitor's rate, and how many characters, cloth meshes, map objects and effects were drawn
   between ticks. `YUTA_FPS_UNLOCK_TRACE=<file>` writes the test trace ("Testing" below).
-- **Later** (they need an overlay for mods in ffx-rust, docs/mods.md "Plan" 6): the F8 window
-  (every setting live, the Live and Advanced parts), the corner counter (`frames.overlay`), the
-  hotkeys (Alt+F9 vsync, Ctrl+F9 and Shift+F9 the fast and slow scales, Ctrl+Shift+F9 ×1,
-  Ctrl+PgUp/PgDn the steps) and saving a changed scale (only after 5 s at it, `ScaleGuard`).
+- **In the game:** F8 opens the mod window with every setting (they apply at once and are saved
+  into `settings.toml`; the live numbers under them: drawn fps, ticks, the scale and its budget,
+  what is drawn between ticks). The corner counter (`frames.overlay`, top right): drawn fps, world
+  ticks a second, vsync, the scale. Hotkeys: Alt+F9 vsync on/off, Ctrl+F9 and Shift+F9 the fast
+  and slow scales (and back to ×1), Ctrl+Shift+F9 ×1, Ctrl+PgUp/PgDn the scale's steps. What they
+  change is saved half a second later; a fast-forward scale only after 5 s at it (`ScaleGuard`), a
+  scale set in the window at once (the start-up ramp still starts at ×1).
 
 ## In ffx-rust
 
@@ -60,7 +64,9 @@ changed is how it reaches the game (`FrameHooks.cs`, `Ffx.cs`, `FpsUnlock.cs`; d
 | Calls through a hook's `next` (the effects' replay, the camera, the objects, a cut's world matrices) | `Game.Call` through the whole chain; the mod's own hooks let its calls through as before (`_replaying`, `_settingCamera`, `_placingObjects`, outside `Ch_DrawMain`) |
 | Native memory the game reads (a world matrix, a draw event, the objects' argument block) | `Game.Alloc`: game addresses, as the game's pointers are 32-bit |
 | Process pointers into `FFX.exe`'s memory | Game addresses read through `Game.Ptr`/`Read` (`Ffx.cs`), kept as `nint` keys by the history classes |
-| `ModHost`, `MiniToml`, the F8 window's live settings | `ctx.Settings` (the SDK's TOML reader, from ffx-mods' `MiniToml`), read at the start |
+| `ModHost`, `MiniToml`, the F8 window's live settings | `ctx.Settings` (the SDK's TOML reader, from ffx-mods' `MiniToml`), read at the start; the mod window's changes through `ctx.SettingsChanged` |
+| `render_imgui` (ImGui, the render thread): hotkeys, saving, the counter | `ctx.Frame` (the render thread, before the present): `Keys.Pressed` for the hotkeys, `ctx.Overlay.Show` for the counter, `ctx.Settings.Show`/`Write` for what the hotkeys change |
+| Its own part of Fahrenheit's F8 window (ImGui) | ffx-rust's mod window, made from `settings.default.toml`'s hints; the Live part as `ctx.Overlay.ShowInWindow` lines |
 
 **Checked so far** (2026-11-29, Linux, `--gfx-null`, the virtual clock, 30 s runs from the boot
 into the opening (Zanarkand), `FFX_MODS=yuta.fps-unlock`): all 39 hooks go in; at the default (60 Hz without a

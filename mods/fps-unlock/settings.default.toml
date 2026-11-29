@@ -1,7 +1,9 @@
 # FPS unlock settings. ffx-rust makes settings.toml from this file on the mod's
 # first start, in the mod's folder under the game's settings folder
-# (mods/yuta.fps-unlock/settings.toml beside GameSetting.ini). A change there is
-# read at the next start. A newer ffx-rust replaces only settings.default.toml.
+# (mods/yuta.fps-unlock/settings.toml beside GameSetting.ini). In the game, F8
+# opens the mod window: a change there applies at once and is saved there. A
+# change made in the file is read at the next start. A newer ffx-rust replaces
+# only settings.default.toml.
 
 # @label General
 [frames]
@@ -22,8 +24,8 @@ fixed_fps = 120.0
 # @label Vsync
 # @choices game=As the game's setting | on=On | off=Off
 vsync = "on"
-# The fps counter in the top-right corner (not drawn yet: ffx-rust has no overlay
-# for mods so far).
+# The fps counter in the top-right corner: drawn frames and world ticks a
+# second, vsync, the time scale.
 # @label FPS counter
 overlay = true
 # What a drawn frame without a tick of the world does: "redraw" (the game draws
@@ -46,8 +48,8 @@ effects = "replay"
 # @label Time scale
 # @range 0.05 100
 time_scale = 1.0
-# The fast-forward and slow-motion scales of the hotkeys (Ctrl+F9, Shift+F9; not
-# yet in ffx-rust).
+# The fast-forward and slow-motion scales of the hotkeys (Ctrl+F9, Shift+F9; each
+# again goes back to 1.0).
 # @label Fast-forward scale
 # @range 1 100
 fast = 10.0
