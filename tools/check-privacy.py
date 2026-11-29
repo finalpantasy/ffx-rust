@@ -73,7 +73,7 @@ GIT_DIR = [str(REPO)]
 
 def git(*args):
     return subprocess.run(["git", "-C", GIT_DIR[0], *args], capture_output=True,
-                          text=True, encoding="utf-8", check=True).stdout
+                          text=True, encoding="utf-8", errors="replace", check=True).stdout
 
 
 def main():
