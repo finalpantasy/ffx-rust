@@ -36,20 +36,31 @@ const VS: u32 = OWN;
 const PS: u32 = OWN + 1;
 const BLEND: u32 = OWN + 2;
 const RASTER: u32 = OWN + 3;
+/// Each layer's texture and view: `TEXTURE + 2 * layer`, `VIEW + 2 * layer`.
 const TEXTURE: u32 = OWN + 4;
 const VIEW: u32 = OWN + 5;
+
+/// What a composite draws: Iggy's image, or the mods' overlay
+/// (`crate::overlay`), each with its own texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    /// Iggy's Flash image.
+    Iggy = 0,
+    /// The mods' overlay.
+    Overlay = 1,
+}
 
 /// `DXGI_FORMAT_R8G8B8A8_UNORM`.
 const RGBA8: u32 = 28;
 /// `D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP`.
 const STRIP: u32 = 5;
 
-/// The objects once made: whether the shaders and states are, and the
-/// texture's size.
+/// The objects once made: whether the shaders and states are, and each
+/// layer's texture's size.
 #[derive(Debug, Default)]
 pub(super) struct Objects {
     made: bool,
-    size: (u32, u32),
+    size: [(u32, u32); 2],
 }
 
 /// `D3D11_BLEND_DESC`: no alpha to coverage, one target: `ONE`,
@@ -74,7 +85,10 @@ fn raster_desc() -> Vec<u8> {
 }
 
 impl Gfx {
-    fn composite_objects(&mut self, (w, h): (u32, u32), rows: &[u8]) -> bool {
+    fn composite_objects(&mut self, layer: Layer, (w, h): (u32, u32), rows: Option<&[u8]>) -> bool {
+        let n = layer as usize;
+        #[allow(clippy::cast_possible_truncation)] // 0 or 1
+        let (texture, view) = (TEXTURE + 2 * n as u32, VIEW + 2 * n as u32);
         let ok = |hr: u32| hr >> 31 == 0;
         if !self.composite.made {
             let made = ok(self.backend.create(
@@ -107,36 +121,40 @@ impl Gfx {
             }
             self.composite.made = true;
         }
-        if self.composite.size == (w, h) {
+        let Some(rows) = rows else {
+            // the image drawn last, again
+            return self.composite.size[n] == (w, h);
+        };
+        if self.composite.size[n] == (w, h) {
             self.backend
-                .op(&Op::Update(TEXTURE, 0, None, rows, w * 4, 0));
+                .op(&Op::Update(texture, 0, None, rows, w * 4, 0));
         } else {
-            self.backend.release(VIEW);
-            self.backend.release(TEXTURE);
-            self.composite.size = (0, 0);
+            self.backend.release(view);
+            self.backend.release(texture);
+            self.composite.size[n] = (0, 0);
             // width, height, 1 mip, 1 layer, RGBA8, 1 sample, DEFAULT,
             // SHADER_RESOURCE, no CPU access, no flags
             let desc = [w, h, 1, 1, RGBA8, 1, 0, 0, 0x8, 0, 0];
             let init = [(w * 4, 0, rows.to_vec())];
             let made = ok(self.backend.create(
-                TEXTURE,
+                texture,
                 &Create::Texture {
                     dims: 2,
                     desc: &desc,
                     init: &init,
                 },
             )) && ok(self.backend.create(
-                VIEW,
+                view,
                 &Create::View {
                     class: class::SRV,
-                    resource: TEXTURE,
+                    resource: texture,
                     desc: None,
                 },
             ));
             if !made {
                 return false;
             }
-            self.composite.size = (w, h);
+            self.composite.size[n] = (w, h);
         }
         true
     }
@@ -148,15 +166,30 @@ impl Gfx {
         &mut self,
         target: u32,
         origin: (i32, i32),
-        (w, h): (u32, u32),
+        size: (u32, u32),
         rows: &[u8],
     ) -> bool {
-        if w == 0 || h == 0 || rows.len() < (w as usize) * (h as usize) * 4 {
+        self.composite_layer(Layer::Iggy, target, origin, size, Some(rows))
+    }
+
+    /// [`Self::composite`] for `layer`; `rows` `None` draws the layer's
+    /// last image again (false when it had another size).
+    pub fn composite_layer(
+        &mut self,
+        layer: Layer,
+        target: u32,
+        origin: (i32, i32),
+        (w, h): (u32, u32),
+        rows: Option<&[u8]>,
+    ) -> bool {
+        if w == 0 || h == 0 || rows.is_some_and(|r| r.len() < (w as usize) * (h as usize) * 4) {
             return false;
         }
-        if !self.composite_objects((w, h), rows) {
+        if !self.composite_objects(layer, (w, h), rows) {
             return false;
         }
+        #[allow(clippy::cast_possible_truncation)] // 0 or 1
+        let view = VIEW + 2 * layer as u32;
         #[allow(clippy::cast_precision_loss)]
         let viewport = [
             origin.0 as f32,
@@ -176,7 +209,7 @@ impl Gfx {
         b.op(&Op::Shader(b'v', VS));
         b.op(&Op::Shader(b'g', 0));
         b.op(&Op::Shader(b'p', PS));
-        b.op(&Op::Resources(b'p', 0, &[VIEW]));
+        b.op(&Op::Resources(b'p', 0, &[view]));
         b.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
         self.rebind();
         true

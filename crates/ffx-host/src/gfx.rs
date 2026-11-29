@@ -460,6 +460,8 @@ impl Resource {
 struct View {
     resource: u32,
     desc: Vec<u8>,
+    /// A render target view (the mods' overlay draws on the back buffer's).
+    rtv: bool,
 }
 
 /// What is bound on the immediate context (as the hook's layer keeps
@@ -1152,6 +1154,7 @@ impl Gfx {
                 View {
                     resource: a[1],
                     desc: desc.unwrap_or_default(),
+                    rtv: class == class::RTV,
                 },
             );
         }
@@ -1579,6 +1582,7 @@ impl Gfx {
                 crate::log::note(&format!("gfx shot {}: {err}", path.display()));
             }
         }
+        self.overlay();
         let hr = self.backend.present(a[1], a[2]);
         let f = self.frame();
         self.gate_present(e, &f);
@@ -1595,6 +1599,37 @@ impl Gfx {
             e.end(Stop::Milestone(format!("Present {}", self.presents)));
         }
         hr
+    }
+
+    /// The mods' overlay (`crate::overlay`) over the finished frame, on the
+    /// back buffer's render target view, before the back end presents.
+    fn overlay(&mut self) {
+        if !crate::overlay::on() {
+            return;
+        }
+        let bb = self.back_buffer;
+        let on_bb = |id: &u32| {
+            self.views
+                .get(id)
+                .is_some_and(|v| v.rtv && v.resource == bb)
+        };
+        // the one the game drew with last, else the newest
+        let bound = self.bound.rtv[0];
+        let Some(target) = Some(bound).filter(on_bb).or_else(|| {
+            self.views
+                .iter()
+                .filter(|(_, v)| v.rtv && v.resource == bb)
+                .map(|(&id, _)| id)
+                .max()
+        }) else {
+            return;
+        };
+        let size = (self.desc.0[0], self.desc.0[1]);
+        crate::overlay::draw(size, |[x, y, w, h], rows| {
+            #[allow(clippy::cast_sign_loss)] // positive sizes
+            let size = (w as u32, h as u32);
+            self.composite_layer(composite::Layer::Overlay, target, (x, y), size, rows);
+        });
     }
 
     /// A gate capture's `Present` ([`gate::Store::present`]): this frame

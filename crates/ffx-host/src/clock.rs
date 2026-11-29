@@ -752,6 +752,10 @@ fn present_flip(e: &mut Exec, args: &Args) -> Ret {
     let c = clock(e);
     c.render.store(e.id, Ordering::Release);
     crate::harness::before_present_flip(e.shared());
+    // the mods' frame (keys, their corner text, the mod window's changes),
+    // before this flip's vsync is read
+    crate::mods::dotnet::frame();
+    let c = clock(e);
     crate::hitch::begin(crate::hitch::Kind::Flip, c.flips());
     // a mod's vsync: the byte the flip passes to `Present`, put back after
     let vsync = c.vsync().filter(|_| args.ecx != 0).map(|on| {

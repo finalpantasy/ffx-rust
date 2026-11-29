@@ -143,6 +143,34 @@ pub struct Api {
     /// (a power of two up to 4096): their game address, 0 when the mods'
     /// region is full or not mapped yet (before the boot). Never freed.
     pub alloc: extern "C" fn(size: u32, align: u32) -> u32,
+    /// The overlay's corner text `id` (UTF-8, the mod's id first): `data`
+    /// as `crate::overlay::set_text` reads it, empty to hide it.
+    pub overlay_text: extern "C" fn(id: *const u8, id_len: usize, data: *const u8, len: usize),
+    /// A mod's live settings for the mod window (`ModSettings.Show`):
+    /// `data` is `key\0value\0` pairs (UTF-8, values as the SDK's text).
+    pub settings_show:
+        extern "C" fn(mod_id: *const u8, mod_len: usize, data: *const u8, len: usize),
+    /// Whether the mod window (F8) is open: 1, else 0.
+    pub overlay_open: extern "C" fn() -> i32,
+}
+
+/// What a frame hands the mods (`Callbacks::frame`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct FrameInfo {
+    /// `size_of::<FrameInfo>()`.
+    pub size: u32,
+    /// How many presses.
+    pub presses: u32,
+    /// The presses since the last frame (`crate::overlay::PRESS_*` above
+    /// the virtual key).
+    pub press: *const u16,
+    /// The keys held: 256 bytes by virtual key, 0x80 when held.
+    pub held: *const u8,
+    /// The settings the mod window changed: `mod\0key\0value\0` triples.
+    pub settings: *const u8,
+    /// Their length in bytes.
+    pub settings_len: usize,
 }
 
 /// What the SDK hands back from `Start`.
@@ -151,10 +179,15 @@ pub struct Api {
 pub struct Callbacks {
     /// Runs hook `id` on a call.
     pub dispatch: Option<extern "C" fn(id: u32, frame: *mut CallFrame)>,
+    /// A frame is about to be presented (the render thread): the mods'
+    /// `Frame` events, with the keys and the settings changes.
+    pub frame: Option<extern "C" fn(info: *const FrameInfo)>,
 }
 
 /// The SDK's dispatcher (0 until started).
 static DISPATCH: AtomicUsize = AtomicUsize::new(0);
+/// The SDK's frame callback (0 until started).
+static FRAME: AtomicUsize = AtomicUsize::new(0);
 /// The arena's base, set at the boot ([`booted`]).
 static ARENA: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
 /// What the executors share, from the boot on (the clock's controls).
@@ -365,6 +398,75 @@ extern "C" fn api_alloc(size: u32, align: u32) -> u32 {
             Err(n) => next = n,
         }
     }
+}
+
+/// `len` bytes at `p` as text (empty for a null pointer).
+fn utf8(p: *const u8, len: usize) -> String {
+    if p.is_null() || len == 0 {
+        return String::new();
+    }
+    // SAFETY: the SDK passes `len` bytes it owns for the call.
+    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, len) }).into_owned()
+}
+
+extern "C" fn api_overlay_text(id: *const u8, id_len: usize, data: *const u8, len: usize) {
+    let id = utf8(id, id_len);
+    let data = if data.is_null() || len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: as in `utf8`.
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    crate::overlay::set_text(&id, data);
+}
+
+extern "C" fn api_settings_show(mod_id: *const u8, mod_len: usize, data: *const u8, len: usize) {
+    let id = utf8(mod_id, mod_len);
+    let text = utf8(data, len);
+    let parts: Vec<&str> = text.split('\0').collect();
+    let pairs: Vec<(String, String)> = parts
+        .chunks_exact(2)
+        .map(|p| (p[0].to_string(), p[1].to_string()))
+        .collect();
+    crate::overlay::show_values(&id, &pairs);
+}
+
+extern "C" fn api_overlay_open() -> i32 {
+    i32::from(crate::overlay::window_open())
+}
+
+/// Before a frame is presented (`Renderer_PresentFlip`, the render
+/// thread): the mods' `Frame` events, with the keys and the changes the
+/// mod window made. Nothing when no mod code runs or the overlay is off.
+pub fn frame() {
+    let f = FRAME.load(Ordering::Acquire);
+    if f == 0 {
+        return;
+    }
+    let Some(info) = crate::overlay::frame() else {
+        return;
+    };
+    // SAFETY: set from the SDK's `Callbacks::frame`, a function pointer.
+    let f: extern "C" fn(*const FrameInfo) = unsafe { std::mem::transmute(f) };
+    let mut settings = Vec::new();
+    for (id, list) in &info.settings {
+        for (k, v) in list {
+            for part in [id.as_str(), k, v] {
+                settings.extend_from_slice(part.as_bytes());
+                settings.push(0);
+            }
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)] // a small structure
+    let block = FrameInfo {
+        size: std::mem::size_of::<FrameInfo>() as u32,
+        presses: u32::try_from(info.presses.len()).unwrap_or(0),
+        press: info.presses.as_ptr(),
+        held: info.held.as_ptr(),
+        settings: settings.as_ptr(),
+        settings_len: settings.len(),
+    };
+    f(&raw const block);
 }
 
 fn put_ret(f: &mut CallFrame, ret: Ret) {
@@ -642,6 +744,9 @@ static API_TABLE: Api = Api {
     vsync: api_vsync,
     refresh_hz: api_refresh_hz,
     alloc: api_alloc,
+    overlay_text: api_overlay_text,
+    settings_show: api_settings_show,
+    overlay_open: api_overlay_open,
 };
 
 /// The library `hostfxr` stays loaded for the process.
@@ -743,7 +848,10 @@ fn try_start(table: &mut Table, mods: &[Mod], settings: Option<&Path>) -> Result
     // SAFETY: `Start`'s signature in the SDK.
     let start: StartFn = unsafe { std::mem::transmute(start) };
     let json = mods_json(mods, settings);
-    let mut cb = Callbacks { dispatch: None };
+    let mut cb = Callbacks {
+        dispatch: None,
+        frame: None,
+    };
     TABLE.with(|t| t.set(table));
     let len = i32::try_from(json.len()).unwrap_or(i32::MAX);
     // SAFETY: the API table is static; the JSON outlives the call; the
@@ -752,6 +860,9 @@ fn try_start(table: &mut Table, mods: &[Mod], settings: Option<&Path>) -> Result
     TABLE.with(|t| t.set(std::ptr::null_mut()));
     if let Some(d) = cb.dispatch {
         DISPATCH.store(d as usize, Ordering::Release);
+    }
+    if let Some(f) = cb.frame {
+        FRAME.store(f as usize, Ordering::Release);
     }
     if rc != 0 {
         return Err(format!("the SDK's Start returned {rc}"));

@@ -254,6 +254,12 @@ fn run() -> ExitCode {
         ffx_host::files::child(&sq, "FINAL FANTASY X&X-2 HD Remaster")
     });
     let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
+    // the mods' overlay (F8 window, their corner text and keys) in runs
+    // with mods that show a player the game: no harness, no replay
+    if ffx_host::overlay::wanted(!mods.mods.is_empty(), harness, replay.is_some()) {
+        let found = ffx_host::mods::discover(&mod_roots);
+        ffx_host::overlay::init(&found, &mods.mods, settings.as_deref());
+    }
     let mut exec = match ffx_host::boot_opts(&game.join("FFX.exe"), table, &opts) {
         Ok(e) => e,
         Err(e) => {

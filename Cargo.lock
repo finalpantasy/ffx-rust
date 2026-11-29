@@ -1479,6 +1479,7 @@ name = "ffx-host"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "egui 0.37.0",
  "ffx-bridge",
  "ffx-core",
  "ffx-dxbc",
@@ -1487,6 +1488,7 @@ dependencies = [
  "ffx-host-ports",
  "ffx-kernel",
  "ffx-magic",
+ "ffx-mod-settings",
  "ffx-pcore",
  "ffx-phyre",
  "ffx-sound",

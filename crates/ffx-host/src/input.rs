@@ -230,7 +230,15 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
             if size == 256 {
                 let mut held = [0u8; 256];
                 crate::harness::keyboard_state(&mut held);
-                let (r, out) = keyboard(Some(state.as_deref().map_err(|&r| r)), &held, harness());
+                let (r, mut out) =
+                    keyboard(Some(state.as_deref().map_err(|&r| r)), &held, harness());
+                // the mods' window types into a text field: the game reads
+                // no key held (crate::overlay)
+                if crate::overlay::keyboard_taken()
+                    && let Some(o) = out.as_mut()
+                {
+                    o.fill(0);
+                }
                 if let (Some(out), true) = (out, a[2] != 0) {
                     mem.write_bytes(a[2], &out);
                 }
