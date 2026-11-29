@@ -15,6 +15,8 @@ pub mod dialog;
 pub mod icon;
 pub mod ini;
 pub mod menu;
+pub mod mods;
+pub mod mods_window;
 pub mod settings;
 pub mod system;
 

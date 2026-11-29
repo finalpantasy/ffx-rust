@@ -1569,10 +1569,13 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "eframe",
+ "ffx-mod-settings",
  "ffx-vbf",
  "lewton",
  "png",
  "quick-xml 0.37.5",
+ "serde",
+ "toml",
  "wgpu",
  "windows-sys 0.61.2",
 ]

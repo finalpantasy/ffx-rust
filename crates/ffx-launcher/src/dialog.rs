@@ -1,7 +1,9 @@
 //! The SETTING dialog (`ConfigWindow` holding `ConfigForm`): its own
 //! window, 425 × 480, centred on the menu, with the original's controls
 //! where the original puts them (`ConfigForm.InitializeComponent`) and
-//! their texts from `SettingsLoc.xml`.
+//! their texts from `SettingsLoc.xml`. ffx-rust adds a "Mods" section
+//! under them (the mods that run, and a button for the mod settings
+//! window, `crate::mods_window`), so the window is 60 px taller.
 
 use crate::app::{Assets, SANS};
 use crate::ini::Settings;
@@ -9,8 +11,10 @@ use crate::menu::{self, Texts};
 use crate::settings::{Dialog, LANGUAGES};
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Vec2};
 
-/// The dialog's size (`ConfigForm`'s 425 × 480).
-pub const SIZE: Vec2 = Vec2::new(425.0, 480.0);
+/// The dialog's size: `ConfigForm`'s 425 × 480, and 60 for the mods.
+pub const SIZE: Vec2 = Vec2::new(425.0, 540.0);
+/// How far the line and the buttons moved down for the mods.
+const MODS_H: f32 = 60.0;
 /// The headings' colour (`label1`, `label4`, `label6`).
 const HEADING: Color32 = Color32::from_rgb(2, 56, 130);
 
@@ -24,6 +28,8 @@ pub enum Outcome {
     Apply,
     /// Cancel, Esc or the window's close button (`button2_Click`).
     Cancel,
+    /// The mod settings button (ffx-rust's).
+    Mods,
 }
 
 /// The dialog's result for a frame.
@@ -38,6 +44,8 @@ pub struct Out {
 /// The open dialog.
 pub struct DialogWindow {
     pub dialog: Dialog,
+    /// The mods that run, for the "Mods" section.
+    pub mods_summary: String,
     texts: Texts,
     icon: std::sync::Arc<egui::IconData>,
 }
@@ -55,6 +63,7 @@ impl DialogWindow {
         let names = |k: &str| texts.key(k).map(str::to_owned);
         Self {
             dialog: Dialog::new(file, &names, display),
+            mods_summary: String::new(),
             texts: texts.clone(),
             icon,
         }
@@ -300,8 +309,27 @@ impl DialogWindow {
             sans(small),
             Color32::BLACK,
         );
+        // the mods (ffx-rust's): which run, and the button for their settings
+        label(20.0, 396.0, "Mods", big, HEADING);
+        let summary = at(22.0, 432.0, 240.0, 18.0);
+        painter.text(
+            summary.left_center(),
+            egui::Align2::LEFT_CENTER,
+            &self.mods_summary,
+            sans(small),
+            Color32::BLACK,
+        );
+        if ui
+            .put(
+                at(275.0, 427.0, 120.0, 26.0),
+                egui::Button::new("Mod settings…"),
+            )
+            .clicked()
+        {
+            out.outcome = Outcome::Mods;
+        }
         // the line above the buttons (panel1: 4 px, sunken)
-        let line = at(0.0, 400.0, 425.0, 4.0);
+        let line = at(0.0, 400.0 + MODS_H, 425.0, 4.0);
         painter.rect_filled(
             Rect::from_min_size(line.min, Vec2::new(line.width(), 2.0)),
             0.0,
@@ -315,7 +343,7 @@ impl DialogWindow {
 
         ui.style_mut().override_font_id = Some(sans(13.33));
         let button = |ui: &mut egui::Ui, x: f32, text: &str| {
-            ui.put(at(x, 425.0, 100.0, 28.0), egui::Button::new(text))
+            ui.put(at(x, 425.0 + MODS_H, 100.0, 28.0), egui::Button::new(text))
                 .clicked()
         };
         let (ok, cancel, apply) = (
