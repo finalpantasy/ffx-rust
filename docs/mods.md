@@ -120,6 +120,33 @@ public sealed class FpsUnlock : Mod {
 - **Files:** a game file a mod's `files/` holds (the same path as in the
   game folder or in an archive, without case) is read from there.
 
+## Packages
+
+`tools/package-release.sh` puts three things beside the programs:
+
+- `modding/`: the SDK, built by `tools/build-mods.py` (`dotnet build -c
+  Release`, deterministic, no PDBs, build paths mapped to `/ffx-rust`).
+- `mods/<id>/`: the bundled mods (`tools/release/bundled-mods.txt`, folders
+  under `mods/`), built the same way, without a copy of the SDK.
+- `dotnet/`: Microsoft's .NET runtime for the package's platform
+  (`tools/fetch-dotnet.py`): the version, address and SHA-512 per platform
+  are pinned in `tools/release/dotnet-runtime.txt`, the download is
+  checked against the hash and cached in `target/package/cache`. Its
+  licence and notices go to `licences/dotnet-LICENSE.txt` and
+  `licences/dotnet-ThirdPartyNotices.txt`. About 80 MB unpacked.
+
+The package check (`tools/release-files.py check`) allows `dotnet/` and
+the bundled mods' files (`mod.toml`, `settings.default.toml`,
+`README.txt`, assemblies and their `.deps.json`/`.runtimeconfig.json`)
+by place and kind, requires the runtime's `host/fxr/` and
+`shared/Microsoft.NETCore.App/`, and searches their strings like every
+other file's. The release workflow installs the .NET 10 SDK
+(`actions/setup-dotnet`) and caches the runtime by its pin.
+
+To move to a newer runtime, take the `dotnet-runtime-*` files of the
+release from Microsoft's `releases.json` (address and `hash`) into
+`dotnet-runtime.txt`.
+
 ## Plan
 
 1. **Loader and files.** `mods.rs`: discovery, `mod.toml`, `mods.toml`,

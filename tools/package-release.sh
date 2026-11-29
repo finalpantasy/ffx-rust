@@ -3,6 +3,7 @@
 # launcher ffx-rust-launcher (crates/ffx-launcher: language and settings,
 # then Play; docs/formats/launcher.md), on Windows also ffx-launch.exe,
 # Steam's library, the licences and
+# the mods (the SDK, the bundled mods, the .NET runtime: docs/mods.md),
 # the player's README (docs/player.md), staged, checked and archived (M5
 # stage 5; docs/host.md, "The release package"). The release workflow
 # (.github/workflows/release.yml) runs it once per platform.
@@ -203,6 +204,16 @@ if [[ $steam == 1 ]]; then
     fi
     cp "tools/release/$steam_notice" "$stage/licences/"
 fi
+# the mods (docs/mods.md, "Packages"): the SDK in modding/, the bundled
+# mods (tools/release/bundled-mods.txt) in mods/, and the .NET runtime
+# ffx-rust hosts them with in dotnet/ (pinned and checked by SHA-512:
+# tools/release/dotnet-runtime.txt), its licence and notices into
+# licences/. A dry run builds and fetches these too (no cargo build is
+# involved; the runtime comes from the cache after the first time).
+"$py" -I tools/build-mods.py "$stage"
+"$py" -I tools/fetch-dotnet.py "$target" "$stage/dotnet"
+mv "$stage/dotnet/LICENSE.txt" "$stage/licences/dotnet-LICENSE.txt"
+mv "$stage/dotnet/ThirdPartyNotices.txt" "$stage/licences/dotnet-ThirdPartyNotices.txt"
 # the report names functions with it (ffx-rust looks beside itself)
 cp symbols/ffx.sym "$stage/ffx.sym"
 if [[ $windows == 1 ]]; then
