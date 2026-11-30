@@ -2460,6 +2460,8 @@ pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
         // lock too
         return crate::input::enum_objects(e, args);
     }
+    let _span = crate::perf::span(crate::perf::Kind::D3d11);
+    crate::perf::count(crate::perf::Count::Methods, 1);
     let shared = Arc::clone(e.shared());
     let mut slot = shared.gfx.lock();
     let Some(g) = slot.as_mut() else {

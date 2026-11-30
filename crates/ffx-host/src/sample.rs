@@ -72,6 +72,10 @@ impl Window {
 /// `/proc/self/task` (Linux; empty elsewhere).
 fn threads_cpu() -> HashMap<u32, (String, Duration)> {
     let mut out = HashMap::new();
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    for (game, t) in pc::threads_cpu() {
+        out.insert(game, (format!("game thread {game:#x}"), t));
+    }
     let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
         return out;
     };
@@ -221,7 +225,14 @@ fn write_files(shared: &Shared, prefix: &str) {
     }
     let _ = std::fs::write(format!("{prefix}.entries.tsv"), out);
     if let Some(pcs) = pc::report() {
-        let _ = std::fs::write(format!("{prefix}.pc.tsv"), pcs);
+        // Linux: instruction addresses; Windows: whole stacks
+        let name = if cfg!(windows) { "stacks" } else { "pc" };
+        let roles = format!(
+            "# main {:#x} render {:#x}\n",
+            crate::exec::MAIN_THREAD,
+            shared.clock.render_thread()
+        );
+        let _ = std::fs::write(format!("{prefix}.{name}.tsv"), roles + &pcs);
     }
 }
 
@@ -265,6 +276,10 @@ pub fn thread_cpu() -> Option<Duration> {
 /// `FFX_HOST_SAMPLE_THREAD=<id>` (hex, `0x1014`) the CPU sampler keeps only
 /// that thread's samples.
 pub fn thread_started(id: u32) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if std::env::var_os("FFX_HOST_SAMPLE").is_some() {
+        pc::register(id);
+    }
     let Ok(want) = std::env::var("FFX_HOST_SAMPLE_THREAD") else {
         return;
     };
@@ -545,8 +560,352 @@ mod pc {
     }
 }
 
-/// No CPU-time sampler off Linux.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+/// The stack sampler on Windows: every `FFX_HOST_SAMPLE_US` microseconds
+/// of wall time (default 1000) each game thread is suspended, its stack
+/// walked from the thread's context (`RtlVirtualUnwind`) and resumed.
+/// `<prefix>.stacks.tsv` holds one line per sample, weighted by the wall
+/// time since the tick before, so the weights of a thread add up to the
+/// window: where the wall time goes, waits included, with the callers
+/// (`tools/host-stacks.py` names the frames from the PDB and the DLLs'
+/// exports).
+///
+/// The walk takes no lock of its own and allocates nothing while a thread
+/// is suspended. `RtlLookupFunctionEntry` takes the loader's function
+/// table lock (shared): a thread suspended while it holds that lock for
+/// writing (a module load, a JIT code heap being registered) would hang
+/// the process. Not seen in a warmed-up scene; a development aid only.
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod pc {
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext,
+        RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThreadId, GetCurrentThreadStackLimits, GetThreadTimes, OpenThread, ResumeThread,
+        SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
+
+    /// Frames kept per sample (innermost first).
+    const DEPTH: usize = 96;
+
+    /// A game thread the sampler walks: its game id, its handle (as an
+    /// integer: kept for the process's life) and its stack's bounds.
+    #[derive(Debug, Clone, Copy)]
+    struct Thread {
+        game: u32,
+        handle: usize,
+        stack: (usize, usize),
+    }
+
+    static THREADS: Mutex<Vec<Thread>> = Mutex::new(Vec::new());
+    /// The samples: `game id, weight in µs, n, n frames` each.
+    static SAMPLES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static DONE: AtomicBool = AtomicBool::new(false);
+    /// The one game thread to keep (0: all).
+    static ONLY: AtomicU32 = AtomicU32::new(0);
+    static LOOP: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+    /// `CONTEXT` wants 16-byte alignment.
+    #[repr(C, align(16))]
+    struct Aligned(CONTEXT);
+
+    /// Notes the calling thread as game thread `game`.
+    pub(super) fn register(game: u32) {
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: plain Win32 calls on the calling thread; the out
+        // pointers are live locals.
+        let handle = unsafe {
+            GetCurrentThreadStackLimits(&raw mut low, &raw mut high);
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                GetCurrentThreadId(),
+            )
+        };
+        if handle.is_null() {
+            return;
+        }
+        if let Ok(mut t) = THREADS.lock() {
+            t.push(Thread {
+                game,
+                handle: handle as usize,
+                stack: (low, high),
+            });
+        }
+    }
+
+    pub(super) fn start() {
+        register(crate::exec::MAIN_THREAD);
+        if std::env::var("FFX_HOST_SAMPLE_MAIN").is_ok_and(|v| v == "1") {
+            ONLY.store(crate::exec::MAIN_THREAD, Ordering::Relaxed);
+        } else if let Some(id) = std::env::var("FFX_HOST_SAMPLE_THREAD")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        {
+            ONLY.store(id, Ordering::Relaxed);
+        }
+        let period = std::env::var("FFX_HOST_SAMPLE_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(1000, |us| us.clamp(100, 1_000_000));
+        DONE.store(false, Ordering::Relaxed);
+        let spawned = std::thread::Builder::new()
+            .name("ffx-stack-sample".into())
+            .spawn(move || run(Duration::from_micros(period)));
+        if let (Ok(h), Ok(mut l)) = (spawned, LOOP.lock()) {
+            *l = Some(h);
+        }
+    }
+
+    pub(super) fn stop() {
+        DONE.store(true, Ordering::Relaxed);
+        if let Some(h) = LOOP.lock().ok().and_then(|mut l| l.take()) {
+            let _ = h.join();
+        }
+    }
+
+    pub(super) fn reset() {
+        if let Ok(mut s) = SAMPLES.lock() {
+            s.clear();
+        }
+    }
+
+    pub(super) fn only_this_thread() {}
+
+    fn run(period: Duration) {
+        let mut ctx = Box::new(Aligned(
+            // SAFETY: `CONTEXT` is plain data; all zeros is a valid value.
+            unsafe { std::mem::zeroed() },
+        ));
+        let mut frames = [0u64; DEPTH];
+        let mut threads: Vec<Thread> = Vec::new();
+        let mut tick: Vec<u64> = Vec::new();
+        let mut last = Instant::now();
+        while !DONE.load(Ordering::Relaxed) {
+            std::thread::sleep(period);
+            let now = Instant::now();
+            let weight = u64::try_from(now.duration_since(last).as_micros()).unwrap_or(u64::MAX);
+            last = now;
+            threads.clear();
+            if let Ok(t) = THREADS.lock() {
+                threads.extend_from_slice(&t);
+            }
+            let only = ONLY.load(Ordering::Relaxed);
+            tick.clear();
+            tick.reserve(threads.len() * (DEPTH + 3));
+            for t in &threads {
+                if only != 0 && t.game != only {
+                    continue;
+                }
+                let handle = t.handle as *mut std::ffi::c_void;
+                // SAFETY: the handle is ours and stays open. Between the
+                // suspend and the resume this thread takes no lock and
+                // allocates nothing (`walk` writes into `frames`), so it
+                // cannot wait on something the suspended thread holds,
+                // but for the loader's lock (the module's doc).
+                let n = unsafe {
+                    if SuspendThread(handle) == u32::MAX {
+                        continue;
+                    }
+                    ctx.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
+                    let n = if GetThreadContext(handle, &raw mut ctx.0) == 0 {
+                        0
+                    } else {
+                        walk(&mut ctx.0, t.stack, &mut frames)
+                    };
+                    ResumeThread(handle);
+                    n
+                };
+                if n == 0 {
+                    continue;
+                }
+                tick.extend_from_slice(&[u64::from(t.game), weight, n as u64]);
+                tick.extend_from_slice(&frames[..n]);
+            }
+            if let Ok(mut s) = SAMPLES.lock() {
+                s.extend_from_slice(&tick);
+            }
+        }
+    }
+
+    /// The return addresses of the suspended thread whose context is
+    /// `ctx`, innermost first; `stack` is its stack's bounds.
+    ///
+    /// # Safety
+    /// The thread `ctx` was read from is suspended, and `stack` is its
+    /// stack.
+    unsafe fn walk(ctx: &mut CONTEXT, stack: (usize, usize), out: &mut [u64; DEPTH]) -> usize {
+        let mut n = 0;
+        while n < DEPTH {
+            let pc = ctx.Rip;
+            if pc < 0x1_0000 {
+                break;
+            }
+            out[n] = pc;
+            n += 1;
+            let mut base = 0u64;
+            // SAFETY: looks `pc` up in the modules' and the JIT's tables.
+            let entry = unsafe { RtlLookupFunctionEntry(pc, &raw mut base, std::ptr::null_mut()) };
+            #[allow(clippy::cast_possible_truncation)] // 64-bit target
+            let sp = ctx.Rsp as usize;
+            if sp < stack.0 || sp + 8 > stack.1 || !sp.is_multiple_of(8) {
+                break;
+            }
+            if entry.is_null() {
+                // a leaf: the return address is on top of the stack
+                // SAFETY: `sp` is inside the suspended thread's stack.
+                ctx.Rip = unsafe { *(sp as *const u64) };
+                ctx.Rsp += 8;
+            } else {
+                let mut data = std::ptr::null_mut();
+                let mut frame = 0u64;
+                // SAFETY: the entry belongs to `pc`, the context is the
+                // frame's, and the stack it reads is the suspended
+                // thread's (checked above).
+                unsafe {
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        base,
+                        pc,
+                        entry,
+                        ctx,
+                        &raw mut data,
+                        &raw mut frame,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+        n
+    }
+
+    /// The module holding `addr`: its base and path.
+    fn module(addr: u64) -> Option<(u64, String)> {
+        let mut h = std::ptr::null_mut();
+        // SAFETY: asks for the module at an address without touching its
+        // reference count; `h` and `name` are live locals.
+        unsafe {
+            if GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                addr as *const u16,
+                &raw mut h,
+            ) == 0
+                || h.is_null()
+            {
+                return None;
+            }
+            let mut name = [0u16; 520];
+            let n = GetModuleFileNameW(h, name.as_mut_ptr(), 520) as usize;
+            Some((h as u64, String::from_utf16_lossy(&name[..n.min(520)])))
+        }
+    }
+
+    /// `<prefix>.stacks.tsv`: `m index base path` for each module, then
+    /// `s thread µs frame...` for each sample (innermost first; a frame
+    /// is `module+offset` in hex, or `?address` outside the modules: JIT
+    /// code).
+    pub(super) fn report() -> Option<String> {
+        let samples = SAMPLES.lock().ok()?.clone();
+        if samples.is_empty() {
+            return None;
+        }
+        let mut blocks: HashMap<u64, Option<usize>> = HashMap::new();
+        let mut modules: Vec<(u64, String)> = Vec::new();
+        let mut body = String::new();
+        let mut i = 0;
+        while i + 3 <= samples.len() {
+            let (game, weight) = (samples[i], samples[i + 1]);
+            let n = usize::try_from(samples[i + 2]).unwrap_or(0);
+            let Some(frames) = samples.get(i + 3..i + 3 + n) else {
+                break;
+            };
+            i += 3 + n;
+            let _ = write!(body, "s\t{game:#x}\t{weight}\t");
+            for (k, &pc) in frames.iter().enumerate() {
+                // modules are loaded on 64 KB boundaries
+                let m = *blocks.entry(pc >> 16).or_insert_with(|| {
+                    let (base, path) = module(pc)?;
+                    Some(
+                        modules
+                            .iter()
+                            .position(|m| m.0 == base)
+                            .unwrap_or_else(|| {
+                                modules.push((base, path));
+                                modules.len() - 1
+                            }),
+                    )
+                });
+                if k > 0 {
+                    body.push(' ');
+                }
+                let _ = match m {
+                    Some(m) => write!(body, "{m}+{:x}", pc - modules[m].0),
+                    None => write!(body, "?{pc:x}"),
+                };
+            }
+            body.push('\n');
+        }
+        let mut out = String::from(
+            "# m\tindex\tbase\tpath\n# s\tthread\tmicroseconds\tframes, innermost first\n",
+        );
+        for (i, (base, path)) in modules.iter().enumerate() {
+            let _ = writeln!(out, "m\t{i}\t{base:#x}\t{path}");
+        }
+        out.push_str(&body);
+        Some(out)
+    }
+
+    pub(super) fn thread_cpu() -> Option<Duration> {
+        None
+    }
+
+    /// Each registered game thread's CPU time so far (user + kernel).
+    pub(super) fn threads_cpu() -> Vec<(u32, Duration)> {
+        let threads = THREADS.lock().map(|t| t.clone()).unwrap_or_default();
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        threads
+            .iter()
+            .filter_map(|t| {
+                let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
+                // SAFETY: our own handle; the out pointers are live locals.
+                let ok = unsafe {
+                    GetThreadTimes(
+                        t.handle as *mut std::ffi::c_void,
+                        &raw mut c,
+                        &raw mut e,
+                        &raw mut k,
+                        &raw mut u,
+                    )
+                };
+                let ticks =
+                    |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+                // 100 ns units
+                (ok != 0).then(|| (t.game, Duration::from_nanos((ticks(k) + ticks(u)) * 100)))
+            })
+            .collect()
+    }
+}
+
+/// No CPU-time sampler elsewhere.
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(windows, target_arch = "x86_64")
+)))]
 mod pc {
     pub(super) fn start() {}
     pub(super) fn stop() {}
