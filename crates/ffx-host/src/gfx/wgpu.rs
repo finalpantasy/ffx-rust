@@ -218,6 +218,9 @@ struct ViewObj {
     serial: u64,
     texture: w::Texture,
     tex_serial: u64,
+    /// The texture's object (the one the view was made of: it is the
+    /// texture viewed while its serial is `tex_serial`).
+    tex_id: u32,
     /// The view's format.
     format: w::TextureFormat,
     samples: u32,
@@ -1265,6 +1268,7 @@ impl Wgpu {
                 serial,
                 texture,
                 tex_serial,
+                tex_id: resource,
                 format: view_format,
                 samples,
                 size,
@@ -1420,18 +1424,19 @@ impl Wgpu {
         }
     }
 
-    /// Marks the textures behind views as used by the command list.
-    fn touch_view_texture(&mut self, serial: u64) {
+    /// Marks the texture behind a view (its [`ViewObj::tex_id`] and
+    /// `tex_serial`) as used by the command list. A texture released
+    /// since, or another one made under its handle, is not that texture:
+    /// serials are never reused, and a texture stays under the handle it
+    /// was made with.
+    fn touch_view_texture(&mut self, id: u32, serial: u64) {
         let epoch = self.epoch;
         prof::add(C::Touches, 1);
-        for o in self.objects.values_mut() {
-            prof::add(C::TouchVisited, 1);
-            if let Obj::Tex(t) = o
-                && t.serial == serial
-            {
-                t.epoch = epoch;
-                return;
-            }
+        prof::add(C::TouchVisited, 1);
+        if let Some(Obj::Tex(t)) = self.objects.get_mut(&id)
+            && t.serial == serial
+        {
+            t.epoch = epoch;
         }
     }
 
@@ -2309,7 +2314,7 @@ impl Wgpu {
                     color_formats.push(Some(v.format));
                     size.get_or_insert(v.size);
                     samples.get_or_insert(v.samples);
-                    attached.push(v.tex_serial);
+                    attached.push((v.tex_id, v.tex_serial));
                 }
                 _ => {
                     colors.push(None);
@@ -2326,6 +2331,7 @@ impl Wgpu {
                 v.size,
                 v.samples,
                 v.tex_serial,
+                v.tex_id,
             )
         });
         // a depth target of another size than the colour targets: Direct3D
@@ -2344,7 +2350,7 @@ impl Wgpu {
         if let Some(d) = &depth {
             size.get_or_insert(d.4);
             samples.get_or_insert(d.5);
-            attached.push(d.6);
+            attached.push((d.7, d.6));
         }
         let (Some(size), Some(samples)) = (size, samples) else {
             // nothing to draw into
@@ -2428,9 +2434,9 @@ impl Wgpu {
                 let id = b.srv[g].get(t.slot as usize).copied().unwrap_or(0);
                 let chosen = match self.view(id).filter(|v| v.class == class::SRV).cloned() {
                     // read and written by the same draw: Direct3D 11 unbinds it
-                    Some(v) if attached.contains(&v.tex_serial) => None,
+                    Some(v) if attached.iter().any(|a| a.1 == v.tex_serial) => None,
                     Some(v) => {
-                        self.touch_view_texture(v.tex_serial);
+                        self.touch_view_texture(v.tex_id, v.tex_serial);
                         match self.pick(&v, t) {
                             Ok(x) => Some(x),
                             Err(why) => {
@@ -2576,8 +2582,8 @@ impl Wgpu {
         {
             c.3 = true;
         }
-        for s in attached.clone() {
-            self.touch_view_texture(s);
+        for &(id, serial) in &attached {
+            self.touch_view_texture(id, serial);
         }
         let (_, _, _, scissor_on) =
             formats::raster(self.state(b.raster, StateKind::Raster).map(|s| s.0));
@@ -2627,8 +2633,8 @@ impl Wgpu {
         {
             return;
         }
-        let (view, s) = (v.view.clone(), v.tex_serial);
-        self.touch_view_texture(s);
+        let (view, id, s) = (v.view.clone(), v.tex_id, v.tex_serial);
+        self.touch_view_texture(id, s);
         self.cmds.push(Cmd::ClearColor { view, color });
     }
 
@@ -2636,8 +2642,8 @@ impl Wgpu {
         let Some(v) = self.view(id).filter(|v| v.class == class::DSV) else {
             return;
         };
-        let (view, s, f) = (v.view.clone(), v.tex_serial, v.format);
-        self.touch_view_texture(s);
+        let (view, id, s, f) = (v.view.clone(), v.tex_id, v.tex_serial, v.format);
+        self.touch_view_texture(id, s);
         if let Some(c) = self.depth_copies.get_mut(&s) {
             c.3 = true;
         }
@@ -4079,5 +4085,61 @@ mod tests {
         assert!(out.iter().all(|&b| b == 7), "{out:?}");
         assert!(g.read(10, 0, 16, &mut out));
         assert!(out.iter().all(|&b| b == 9), "{out:?}");
+    }
+
+    /// The flush that last used texture `id` (0: none yet).
+    fn texture_epoch(g: &Wgpu, id: u32) -> u64 {
+        match g.objects.get(&id) {
+            Some(Obj::Tex(t)) => t.epoch,
+            _ => panic!("no texture {id}"),
+        }
+    }
+
+    #[test]
+    fn a_views_use_marks_its_texture_and_no_other() {
+        let Some(mut g) = device() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        // two 4 x 4 RGBA8 render targets, a view of the first
+        let desc = [4, 4, 1, 1, 28, 1, 0, 0, 0x28, 0, 0];
+        let texture = Create::Texture {
+            dims: 2,
+            desc: &desc,
+            init: &[],
+        };
+        let view = Create::View {
+            class: class::RTV,
+            resource: 10,
+            desc: None,
+        };
+        assert_eq!(g.create(10, &texture), S_OK);
+        assert_eq!(g.create(20, &texture), S_OK);
+        assert_eq!(g.create(11, &view), S_OK);
+        assert_eq!((texture_epoch(&g, 10), texture_epoch(&g, 20)), (0, 0));
+        g.op(&Op::ClearTarget(11, [0.0; 4]));
+        assert_eq!(texture_epoch(&g, 10), g.epoch);
+        assert_eq!(texture_epoch(&g, 20), 0);
+        // so a write to it now is staged behind the clear, and a write to
+        // the other one goes straight to the queue
+        let before = g.cmds.len();
+        g.op(&Op::Update(10, 0, None, &[9u8; 64], 16, 0));
+        assert_eq!(g.cmds.len(), before + 1);
+        g.op(&Op::Update(20, 0, None, &[9u8; 64], 16, 0));
+        assert_eq!(g.cmds.len(), before + 1);
+        let mut out = vec![0u8; 64];
+        assert!(g.read(10, 0, 16, &mut out));
+        assert!(out.iter().all(|&b| b == 9), "{out:?}");
+        // the texture released and another made under its handle: the old
+        // view's texture is not that one (the view keeps its own alive)
+        g.release(10);
+        assert_eq!(g.create(10, &texture), S_OK);
+        g.op(&Op::ClearTarget(11, [0.0; 4]));
+        assert_eq!(texture_epoch(&g, 10), 0);
+        // and with the handle gone the use marks nothing
+        g.release(10);
+        g.op(&Op::ClearTarget(11, [0.0; 4]));
+        assert_eq!(texture_epoch(&g, 20), 0);
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
     }
 }
