@@ -28,6 +28,8 @@
 //! (docs/host.md, "Without Unicorn").
 
 mod cpu;
+#[cfg(all(test, not(feature = "dev-unicorn")))]
+mod fastpath_tests;
 pub mod seh;
 pub mod spot;
 
@@ -1035,6 +1037,41 @@ impl Shared {
         self.table.get(at).map(|e| e.name)
     }
 
+    /// Every live thread's call and memory counters ([`spot::Count`]) as
+    /// `name value` pairs for the harness's `calls`: `main.` for the main
+    /// thread's, `t<id>.` for another's, whose `t<id>.start` names its
+    /// outermost host entry (the render thread's is its thread function).
+    #[must_use]
+    pub fn calls(&self) -> String {
+        use std::fmt::Write as _;
+        let spots = self.spots.lock().map(|s| s.clone()).unwrap_or_default();
+        let mut out = format!("threads {}", spots.len());
+        for s in spots {
+            let who = if s.id == MAIN_THREAD {
+                "main".to_string()
+            } else {
+                format!("t{:x}", s.id)
+            };
+            if s.id != MAIN_THREAD {
+                let start = s.frames().0.first().map_or_else(
+                    || "-".to_string(),
+                    |f| match f.kind {
+                        spot::Kind::Port => self
+                            .port_name(f.what)
+                            .map_or_else(|| format!("{:#x}", f.what), str::to_string),
+                        spot::Kind::Import => format!("import{}", f.what),
+                        spot::Kind::Trap => format!("trap{:#x}", f.what),
+                    },
+                );
+                let _ = write!(out, " {who}.start {start}");
+            }
+            for ((_, name), n) in spot::Count::ALL.iter().zip(s.counts()) {
+                let _ = write!(out, " {who}.{name} {n}");
+            }
+        }
+        out
+    }
+
     /// The host entries a thread is in (its spot), innermost first, by
     /// name (ports and traps by `ffx.sym`/the overlay, imports by
     /// `DLL!name`): the caller chain of an unported address, or where a
@@ -1459,6 +1496,18 @@ pub struct Exec {
     /// The ports' stack frames (`StackFrame`) on the game stack: each
     /// frame's address and the `esp` below which it was carved.
     frames: Vec<(u32, u32)>,
+    /// Why [`ffx_bridge::route::Router::with_slots`] could not put a
+    /// shim's words on the game stack (the shim did not run): the error of
+    /// the call that entered it ([`Exec::run_port_from_rust`]).
+    slots_error: Option<Error>,
+    /// Word buffers kept from earlier [`Exec::on_game_stack`] calls, for
+    /// the copy of the arguments that carries `slots` (no allocation per
+    /// call).
+    spare_words: Vec<Vec<u32>>,
+    /// The call path as it was before the fast paths (`fastpath_tests`
+    /// run both and compare).
+    #[cfg(test)]
+    pub(crate) reference: bool,
     /// Nesting of [`ffx_bridge::route::Router::call_x87`] (its stubs).
     #[cfg(feature = "dev-unicorn")]
     x87_depth: u32,
@@ -1563,6 +1612,10 @@ impl Exec {
             seh: seh::State::default(),
             scratch: [0; 4],
             frames: Vec::new(),
+            slots_error: None,
+            spare_words: Vec::new(),
+            #[cfg(test)]
+            reference: false,
             #[cfg(feature = "dev-unicorn")]
             x87_depth: 0,
             trap_exit: None,
@@ -1968,6 +2021,7 @@ impl Exec {
         if self.halted() {
             return Err(Error::Stopped);
         }
+        self.spot.count(spot::Count::Call, 1);
         // a port's address first: one lookup for the common case (m5-perf1)
         let (addr, port) = match self.shared.table.get(addr) {
             Some(&e) => (addr, Some(e)),
@@ -1979,6 +2033,7 @@ impl Exec {
         let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
         let r = if let Some(entry) = port {
             *self.stats.ports.entry(addr).or_default() += 1;
+            self.spot.count(port_count(entry.port), 1);
             self.spot.enter(spot::Kind::Port, addr, esp);
             let ret = if args.slots == 0 && matches!(entry.port, Port::Routed(_)) {
                 self.run_port_from_rust(entry, args)
@@ -1998,6 +2053,7 @@ impl Exec {
                 .imports
                 .bound(i)
                 .is_some_and(|b| b.name.ends_with("!RaiseException"));
+            self.spot.count(spot::Count::Import, 1);
             self.spot.enter(
                 spot::Kind::Import,
                 u32::try_from(i).unwrap_or(u32::MAX),
@@ -2018,6 +2074,7 @@ impl Exec {
             self.spot.leave();
             r
         } else if let Some(t) = self.shared.trap(addr) {
+            self.spot.count(spot::Count::Trap, 1);
             self.spot.enter(spot::Kind::Trap, addr, esp);
             let ret = (t.run)(self, t.tag, args);
             self.spot.leave();
@@ -2034,6 +2091,7 @@ impl Exec {
             .flatten()
         {
             self.stats.leaf_calls += 1;
+            self.spot.count(spot::Count::Leaf, 1);
             let first = args.stack.first().copied().unwrap_or(0);
             Ok(crate::leaf::run(&self.mem(), leaf, args.ecx, first))
         } else if let Some(target) = self
@@ -2045,6 +2103,7 @@ impl Exec {
         {
             // `*out = target(a)`: the call, then the store (m5-wp5e)
             self.stats.leaf_calls += 1;
+            self.spot.count(spot::Count::Leaf, 1);
             let a = args.stack.first().copied().unwrap_or(0);
             let out = args.stack.get(1).copied().unwrap_or(0);
             let inner = Args {
@@ -2085,6 +2144,8 @@ impl Exec {
     pub fn call_original(&mut self, addr: u32, conv: Conv, args: &Args) -> Result<Ret> {
         if let Some(entry) = self.shared.table.wrapped_port(addr).copied() {
             *self.stats.ports.entry(addr).or_default() += 1;
+            self.spot.count(spot::Count::Call, 1);
+            self.spot.count(port_count(entry.port), 1);
             let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
             self.spot.enter(spot::Kind::Port, addr, esp);
             let ret = if args.slots == 0 && matches!(entry.port, Port::Routed(_)) {
@@ -2575,12 +2636,24 @@ impl Exec {
                 .call(self, args)
             }
             Port::Routed(f) => {
+                // (the arena in place for the port's scalar reads and
+                // writes; the rest still come through the router)
+                let view = Some(self.shared.arena.view());
                 let me: &mut dyn ffx_bridge::route::Router = self;
                 // SAFETY: the executor outlives the guard, and while it is
                 // set the port reaches the executor only through it.
-                let router = unsafe { ffx_bridge::route::enter(std::ptr::NonNull::from(me)) };
+                let router = unsafe {
+                    ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view)
+                };
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args)));
                 drop(router);
+                if r.is_err()
+                    && let Some(esp) = esp
+                {
+                    // an unwound shim that had its words on the game
+                    // stack (`with_slots`) left `esp` below them
+                    let _ = self.uc.reg_write(RegisterX86::ESP, esp);
+                }
                 match r {
                     Ok(ret) => ret,
                     Err(p) if p.is::<Halted>() => Ret::VOID,
@@ -2609,13 +2682,25 @@ impl Exec {
         ret
     }
 
-    /// [`Exec::run_port`] for a call from Rust (`args.slots` 0): the words
-    /// are written to the game stack below the current frame first, as a
-    /// caller in the game would have pushed them, so a shim that reads its
-    /// caller's argument slots (a varargs `printf` reads its `va_list`
-    /// there) finds them in the arena.
+    /// [`Exec::run_port`] of a `ported!` port for a call from Rust
+    /// (`args.slots` 0). A shim that reads its caller's argument slots (a
+    /// varargs `printf` reads its `va_list` there) must find the words in
+    /// the arena, as a caller in the game would have pushed them: such a
+    /// shim (`ported!`'s `; slots`) asks for them itself
+    /// ([`ffx_bridge::route::Router::with_slots`], which is
+    /// [`Exec::on_game_stack`]), so the other ports, which can't see the
+    /// game stack, run on the words as they are. Before, every port got
+    /// them written there at every call.
+    ///
+    /// # Errors
+    /// When the words don't fit the game stack (the shim did not run).
     fn run_port_from_rust(&mut self, entry: Entry, args: &Args) -> Result<Ret> {
-        self.on_game_stack(args, |e, a| e.run_port(entry, a))
+        #[cfg(test)]
+        if self.reference {
+            return self.on_game_stack(args, |e, a| e.run_port(entry, a));
+        }
+        let ret = self.run_port(entry, args);
+        self.slots_error.take().map_or(Ok(ret), Err)
     }
 
     /// Runs `run` with `args`' words on the game stack below the current
@@ -2637,6 +2722,52 @@ impl Exec {
         if base < self.stack.0 + 0x1000 {
             return Err(Error::StackOverflow(base));
         }
+        self.spot.count(spot::Count::OnStack, 1);
+        self.spot.count(spot::Count::StackWords, u64::from(words));
+        #[cfg(test)]
+        if self.reference {
+            return self.on_game_stack_reference(args, esp, base, run);
+        }
+        // one mapped check for all the words; a stack that isn't mapped
+        // there gets them word by word, each bad access counted
+        if !self.shared.arena.write_words(base, &args.stack) {
+            let mut mem = self.mem();
+            for (i, &w) in (0u32..).zip(&args.stack) {
+                ffx_bridge::Mem::write(&mut mem, base + 4 * i, w);
+            }
+        }
+        // the return address's word, as for a call from the game
+        ffx_bridge::Mem::write(&mut self.mem(), base - 4, self.sentinel);
+        self.uc.reg_write(RegisterX86::ESP, u64::from(base - 4))?;
+        // the arguments with `slots`, their words in a kept buffer (a
+        // clone here was an allocation and a release at every call)
+        let mut stack = self.spare_words.pop().unwrap_or_default();
+        stack.clear();
+        stack.extend_from_slice(&args.stack);
+        let on_stack = Args {
+            ecx: args.ecx,
+            edx: args.edx,
+            stack,
+            slots: base,
+        };
+        let ret = run(self, &on_stack);
+        if self.spare_words.len() < SPARE_WORDS {
+            self.spare_words.push(on_stack.stack);
+        }
+        self.uc.reg_write(RegisterX86::ESP, u64::from(esp))?;
+        Ok(ret)
+    }
+
+    /// [`Exec::on_game_stack`]'s writes and call as they were before the
+    /// fast path: each word its own checked write, the arguments cloned.
+    #[cfg(test)]
+    fn on_game_stack_reference<R>(
+        &mut self,
+        args: &Args,
+        esp: u32,
+        base: u32,
+        run: impl FnOnce(&mut Self, &Args) -> R,
+    ) -> Result<R> {
         let mut mem = self.mem();
         for (i, &w) in (0u32..).zip(&args.stack) {
             ffx_bridge::Mem::write(&mut mem, base + 4 * i, w);
@@ -3573,6 +3704,18 @@ fn watched(name: &str) -> bool {
     !w.is_empty() && w.iter().any(|n| n == name)
 }
 
+/// How many word buffers an executor keeps ([`Exec::on_game_stack`]).
+const SPARE_WORDS: usize = 32;
+
+/// Which counter a call to a port of this kind adds to.
+const fn port_count(port: Port) -> spot::Count {
+    match port {
+        Port::Routed(_) => spot::Count::PortRouted,
+        Port::Exec(_) => spot::Count::PortExec,
+        Port::Chain(_) => spot::Count::PortChain,
+    }
+}
+
 /// The payload [`Exec::run_port`] catches: the thread was halted while a
 /// routed port ran.
 pub(crate) struct Halted;
@@ -3595,6 +3738,7 @@ impl ffx_bridge::route::Router for Exec {
         float: ffx_bridge::route::Float,
     ) -> ffx_bridge::route::Raw {
         use ffx_bridge::route::{Float, Raw};
+        self.spot.count(spot::Count::Route, 1);
         // (Exec::call resolves thunks itself; the emulator's check below
         // needs the target)
         #[cfg(feature = "dev-unicorn")]
@@ -3631,6 +3775,7 @@ impl ffx_bridge::route::Router for Exec {
 
     fn call_x87(&mut self, addr: u32, st: &[f64], float: ffx_bridge::route::Float) -> f64 {
         use ffx_bridge::route::Float;
+        self.spot.count(spot::Count::X87, 1);
         // an intrinsic with a Rust side (through its thunk or its slot's
         // stub): no emulator
         let target = self.shared.thunk(addr).unwrap_or(addr);
@@ -3649,10 +3794,14 @@ impl ffx_bridge::route::Router for Exec {
     }
 
     fn read_bytes(&mut self, addr: u32, out: &mut [u8]) {
+        self.spot.count(spot::Count::Read, 1);
+        self.spot.count(spot::Count::ReadBytes, out.len() as u64);
         self.shared.arena.read_bytes(addr, out);
     }
 
     fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+        self.spot.count(spot::Count::Write, 1);
+        self.spot.count(spot::Count::WriteBytes, data.len() as u64);
         self.shared.arena.write_bytes(addr, data);
     }
 
@@ -3677,6 +3826,7 @@ impl ffx_bridge::route::Router for Exec {
         if at < self.stack.0 + 0x1000 || at > esp {
             return 0;
         }
+        self.spot.count(spot::Count::Frame, 1);
         let mut mem = self.mem();
         ffx_bridge::Mem::write_bytes(&mut mem, at, &vec![0; (esp - at) as usize]);
         if self.uc.reg_write(RegisterX86::ESP, u64::from(at)).is_err() {
@@ -3696,6 +3846,22 @@ impl ffx_bridge::route::Router for Exec {
                 break;
             }
         }
+    }
+
+    fn with_slots(&mut self, args: &Args, run: fn(&Args) -> Ret) -> Option<Ret> {
+        match self.on_game_stack(args, |_, on_stack| run(on_stack)) {
+            Ok(ret) => Some(ret),
+            // no room for the words: the shim does not run, and the call
+            // that entered it fails (`Exec::run_port_from_rust`)
+            Err(e) => {
+                self.slots_error = Some(e);
+                Some(Ret::VOID)
+            }
+        }
+    }
+
+    fn mem_view(&self) -> Option<ffx_bridge::route::MemView> {
+        Some(self.shared.arena.view())
     }
 }
 

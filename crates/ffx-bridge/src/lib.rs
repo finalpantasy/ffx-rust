@@ -70,7 +70,15 @@ pub trait Mem {
     fn image_base(&self) -> u32;
 
     /// A value at `addr`.
+    #[inline]
     fn read<T: Value>(&self, addr: u32) -> T {
+        // (a word in its own small buffer: all 64 bytes were zeroed at
+        // every scalar read)
+        if T::SIZE <= 8 {
+            let mut b = [0u8; 8];
+            self.read_bytes(addr, &mut b[..T::SIZE]);
+            return T::from_bytes(&b[..T::SIZE]);
+        }
         let mut b = [0u8; 64];
         if T::SIZE <= b.len() {
             self.read_bytes(addr, &mut b[..T::SIZE]);
@@ -83,7 +91,14 @@ pub trait Mem {
     }
 
     /// Stores a value at `addr`.
+    #[inline]
     fn write<T: Value>(&mut self, addr: u32, value: T) {
+        if T::SIZE <= 8 {
+            let mut b = [0u8; 8];
+            value.to_bytes(&mut b[..T::SIZE]);
+            self.write_bytes(addr, &b[..T::SIZE]);
+            return;
+        }
         let mut b = [0u8; 64];
         if T::SIZE <= b.len() {
             value.to_bytes(&mut b[..T::SIZE]);
@@ -316,14 +331,40 @@ impl Mem for RawMem {
 }
 
 #[cfg(not(target_pointer_width = "32"))]
-impl Mem for RawMem {
-    fn read_bytes(&self, addr: u32, out: &mut [u8]) {
+impl RawMem {
+    /// Fills `out` from `addr` through the thread's router
+    /// ([`route::Router::read_bytes`]; zeros without one): every read
+    /// before the router's memory could be read in place
+    /// ([`route::MemView`]), now the ones that can't be (no view, bytes
+    /// over a page's end, an unmapped page).
+    #[inline(never)]
+    pub fn read_routed(addr: u32, out: &mut [u8]) {
         if route::with(|r| r.read_bytes(addr, out)).is_none() {
             out.fill(0);
         }
     }
-    fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+
+    /// Stores `data` at `addr` through the thread's router (dropped
+    /// without one), as [`RawMem::read_routed`] reads.
+    #[inline(never)]
+    pub fn write_routed(addr: u32, data: &[u8]) {
         let _ = route::with(|r| r.write_bytes(addr, data));
+    }
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+impl Mem for RawMem {
+    #[inline]
+    fn read_bytes(&self, addr: u32, out: &mut [u8]) {
+        if !route::read_in_place(addr, out) {
+            Self::read_routed(addr, out);
+        }
+    }
+    #[inline]
+    fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+        if !route::write_in_place(addr, data) {
+            Self::write_routed(addr, data);
+        }
     }
     fn image_base(&self) -> u32 {
         self.image

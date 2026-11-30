@@ -199,6 +199,18 @@ impl Arena {
         Err(Error::Map(from, size, "arena full".into()))
     }
 
+    /// The arena in place for the ports' memory ([`ffx_bridge::RawMem`]
+    /// under a router that hands this out): its base and its page bitmap.
+    #[must_use]
+    pub fn view(&self) -> ffx_bridge::route::MemView {
+        // SAFETY: the 4 GB reservation and the bitmap of all its pages
+        // (`PAGE_WORDS`) live as long as the arena, which every executor
+        // that hands the view out holds; a page is committed readable and
+        // writable before its bit is set (`Arena::map`) and never
+        // unmapped.
+        unsafe { ffx_bridge::route::MemView::new(self.base, self.pages.as_ptr()) }
+    }
+
     /// Whether `addr..addr + len` lies in mapped regions.
     #[must_use]
     #[inline]
@@ -216,6 +228,23 @@ impl Arena {
         (first..=last).all(|page| {
             self.pages[(page / 64) as usize].load(Ordering::Acquire) & (1 << (page % 64)) != 0
         })
+    }
+
+    /// Stores `words` at `addr` (little-endian, as the game's) when the
+    /// whole range is mapped: one check for them all. False, with nothing
+    /// written, when part of it is not (the caller's word-by-word writes
+    /// then count each bad access).
+    #[must_use]
+    pub fn write_words(&self, addr: u32, words: &[u32]) -> bool {
+        if !self.is_mapped(addr, 4 * words.len()) {
+            return false;
+        }
+        let dst = self.ptr(addr).cast::<[u8; 4]>();
+        for (i, w) in words.iter().enumerate() {
+            // SAFETY: inside mapped regions; `[u8; 4]` has alignment 1.
+            unsafe { dst.add(i).write(w.to_le_bytes()) }
+        }
+        true
     }
 
     /// Copies `data` into the arena at `addr` (no mapping check: the
