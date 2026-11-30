@@ -569,11 +569,13 @@ mod pc {
 /// (`tools/host-stacks.py` names the frames from the PDB and the DLLs'
 /// exports).
 ///
-/// The walk takes no lock of its own and allocates nothing while a thread
-/// is suspended. `RtlLookupFunctionEntry` takes the loader's function
-/// table lock (shared): a thread suspended while it holds that lock for
-/// writing (a module load, a JIT code heap being registered) would hang
-/// the process. Not seen in a warmed-up scene; a development aid only.
+/// While a thread is suspended the sampler only reads its context and
+/// copies its stack (256 KB at most, from the stack pointer up) into a
+/// buffer it already has; the thread is resumed before the walk, which
+/// reads the copy. `RtlLookupFunctionEntry` takes ntdll's function-table
+/// lock, and a thread suspended while it holds that lock for writing (a
+/// module load, a JIT registering its tables: the mods' .NET runtime)
+/// would otherwise hang the process. A development aid only.
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod pc {
     use std::collections::HashMap;
@@ -598,6 +600,12 @@ mod pc {
 
     /// Frames kept per sample (innermost first).
     const DEPTH: usize = 96;
+    /// Bytes of a suspended thread's stack copied for the walk, from its
+    /// stack pointer up (a deeper stack's outer frames are not walked).
+    const STACK_COPY: usize = 256 * 1024;
+    /// Zeroed bytes kept after the copy: an unwind of the last copied
+    /// frame reads its saved registers there, not past the buffer.
+    const STACK_SLACK: usize = 64 * 1024;
 
     /// A game thread the sampler walks: its game id, its handle (as an
     /// integer: kept for the process's life) and its stack's bounds.
@@ -689,6 +697,7 @@ mod pc {
             unsafe { std::mem::zeroed() },
         ));
         let mut frames = [0u64; DEPTH];
+        let mut copy = vec![0u8; STACK_COPY + STACK_SLACK];
         let mut threads: Vec<Thread> = Vec::new();
         let mut tick: Vec<u64> = Vec::new();
         let mut last = Instant::now();
@@ -710,23 +719,41 @@ mod pc {
                 }
                 let handle = t.handle as *mut std::ffi::c_void;
                 // SAFETY: the handle is ours and stays open. Between the
-                // suspend and the resume this thread takes no lock and
-                // allocates nothing (`walk` writes into `frames`), so it
-                // cannot wait on something the suspended thread holds,
-                // but for the loader's lock (the module's doc).
-                let n = unsafe {
+                // suspend and the resume this thread only reads the
+                // context and copies the stack into `copy` (allocated
+                // before): it takes no lock and calls nothing that does,
+                // so it cannot wait on something the suspended thread
+                // holds. The unwind tables are read after the resume:
+                // `RtlLookupFunctionEntry` takes ntdll's function-table
+                // lock, which a thread suspended while it registers a
+                // JIT's tables (the mods' .NET runtime) would hold for
+                // good. The copied range is inside the thread's stack.
+                let (got, len) = unsafe {
                     if SuspendThread(handle) == u32::MAX {
                         continue;
                     }
                     ctx.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
-                    let n = if GetThreadContext(handle, &raw mut ctx.0) == 0 {
-                        0
-                    } else {
-                        walk(&mut ctx.0, t.stack, &mut frames)
-                    };
+                    let got = GetThreadContext(handle, &raw mut ctx.0) != 0;
+                    let mut len = 0;
+                    if got {
+                        #[allow(clippy::cast_possible_truncation)] // 64-bit target
+                        let sp = ctx.0.Rsp as usize;
+                        if sp >= t.stack.0 && sp < t.stack.1 && sp.is_multiple_of(8) {
+                            len = (t.stack.1 - sp).min(STACK_COPY);
+                            std::ptr::copy_nonoverlapping(sp as *const u8, copy.as_mut_ptr(), len);
+                        }
+                    }
                     ResumeThread(handle);
-                    n
+                    (got, len)
                 };
+                if !got {
+                    continue;
+                }
+                // what an earlier, longer copy left after this one
+                copy[len..len + 256].fill(0);
+                // SAFETY: `copy` holds the `len` bytes the thread's stack
+                // had from `ctx`'s stack pointer up, and the slack after.
+                let n = unsafe { walk(&mut ctx.0, &copy, len, &mut frames) };
                 if n == 0 {
                     continue;
                 }
@@ -739,13 +766,42 @@ mod pc {
         }
     }
 
-    /// The return addresses of the suspended thread whose context is
-    /// `ctx`, innermost first; `stack` is its stack's bounds.
+    /// Moves the registers that point into the sampled stack (`len`
+    /// bytes from `from`) to the same place in its copy at `to`: the
+    /// stack pointer and the registers a frame may keep its frame
+    /// pointer in or have saved one from.
+    fn rebase(ctx: &mut CONTEXT, from: u64, to: u64, len: u64) {
+        for r in [
+            &mut ctx.Rsp,
+            &mut ctx.Rbp,
+            &mut ctx.Rbx,
+            &mut ctx.Rsi,
+            &mut ctx.Rdi,
+            &mut ctx.R12,
+            &mut ctx.R13,
+            &mut ctx.R14,
+            &mut ctx.R15,
+        ] {
+            if *r >= from && *r - from <= len {
+                *r = *r - from + to;
+            }
+        }
+    }
+
+    /// The return addresses of the thread whose context was `ctx` when
+    /// `copy[..len]` was copied from its stack pointer up, innermost
+    /// first. The walk reads the copy only, so the thread runs meanwhile.
     ///
     /// # Safety
-    /// The thread `ctx` was read from is suspended, and `stack` is its
-    /// stack.
-    unsafe fn walk(ctx: &mut CONTEXT, stack: (usize, usize), out: &mut [u64; DEPTH]) -> usize {
+    /// `copy` is at least [`STACK_SLACK`] bytes longer than `len`.
+    unsafe fn walk(
+        ctx: &mut CONTEXT,
+        copy: &[u8],
+        len: usize,
+        out: &mut [u64; DEPTH],
+    ) -> usize {
+        let (from, to, len) = (ctx.Rsp, copy.as_ptr() as u64, len as u64);
+        rebase(ctx, from, to, len);
         let mut n = 0;
         while n < DEPTH {
             let pc = ctx.Rip;
@@ -754,25 +810,24 @@ mod pc {
             }
             out[n] = pc;
             n += 1;
+            let sp = ctx.Rsp;
+            if sp < to || sp + 8 > to + len || !sp.is_multiple_of(8) {
+                break;
+            }
             let mut base = 0u64;
             // SAFETY: looks `pc` up in the modules' and the JIT's tables.
             let entry = unsafe { RtlLookupFunctionEntry(pc, &raw mut base, std::ptr::null_mut()) };
-            #[allow(clippy::cast_possible_truncation)] // 64-bit target
-            let sp = ctx.Rsp as usize;
-            if sp < stack.0 || sp + 8 > stack.1 || !sp.is_multiple_of(8) {
-                break;
-            }
             if entry.is_null() {
                 // a leaf: the return address is on top of the stack
-                // SAFETY: `sp` is inside the suspended thread's stack.
-                ctx.Rip = unsafe { *(sp as *const u64) };
+                // SAFETY: `sp` is inside the copy (checked above).
+                ctx.Rip = unsafe { (sp as *const u64).read_unaligned() };
                 ctx.Rsp += 8;
             } else {
                 let mut data = std::ptr::null_mut();
                 let mut frame = 0u64;
                 // SAFETY: the entry belongs to `pc`, the context is the
-                // frame's, and the stack it reads is the suspended
-                // thread's (checked above).
+                // frame's, and the stack it reads is the copy (checked
+                // above, with the slack after it for the last frame).
                 unsafe {
                     RtlVirtualUnwind(
                         UNW_FLAG_NHANDLER,
@@ -785,6 +840,9 @@ mod pc {
                         std::ptr::null_mut(),
                     );
                 }
+                // a frame pointer the frame had saved points into the
+                // thread's own stack again
+                rebase(ctx, from, to, len);
             }
         }
         n
