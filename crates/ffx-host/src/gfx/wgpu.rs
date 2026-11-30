@@ -360,6 +360,38 @@ struct BindSpec {
     uniforms: Vec<(u32, u64, u64)>,
 }
 
+/// What is set on the open draw pass. A pass keeps its pipeline, bind
+/// groups (with their dynamic offsets), viewport, scissor, blend constant
+/// and stencil reference from one draw to the next, whatever the pipeline
+/// (WebGPU, "GPURenderPassEncoder": each is the pass's own state, checked
+/// at the draw), and a new pass begins with none of them set: so a draw
+/// sets only what differs from what its pass has. Vertex and index
+/// buffers are set by every draw.
+#[derive(Default)]
+struct PassState {
+    pipeline: Option<Arc<w::RenderPipeline>>,
+    /// Each group and the dynamic offsets it was set with.
+    groups: [Option<Arc<w::BindGroup>>; 2],
+    offsets: [Vec<u32>; 2],
+    /// As bits: the same value is the same bits.
+    viewport: Option<[u32; 6]>,
+    scissor: Option<[u32; 4]>,
+    blend_constant: Option<[u32; 4]>,
+    stencil_ref: Option<u32>,
+}
+
+impl PassState {
+    /// A new pass: nothing is set.
+    fn begin(&mut self) {
+        self.pipeline = None;
+        self.groups = [None, None];
+        self.viewport = None;
+        self.scissor = None;
+        self.blend_constant = None;
+        self.stencil_ref = None;
+    }
+}
+
 /// A draw's attachments.
 #[derive(Clone)]
 struct Targets {
@@ -2892,6 +2924,11 @@ impl Wgpu {
         let t = prof::start();
         let geometry = self.geometry.buffer.clone();
         let upload = self.upload.buffer.clone();
+        #[allow(clippy::cast_precision_loss)]
+        let max = device.limits().max_texture_dimension_2d as f32;
+        let mut set = PassState::default();
+        let mut offsets: Vec<u32> = Vec::new();
+        let (mut sets, mut skipped) = (0u64, 0u64);
         let mut enc = device.create_command_encoder(&w::CommandEncoderDescriptor {
             label: Some("ffx frame"),
         });
@@ -2955,6 +2992,7 @@ impl Wgpu {
                         multiview_mask: None,
                     });
                     pass = Some((rp.forget_lifetime(), key));
+                    set.begin();
                 }
                 prof::add(C::Draws, 1);
                 let groups = [
@@ -2964,15 +3002,6 @@ impl Wgpu {
                 let (Some((rp, _)), [Some(g0), Some(g1)]) = (pass.as_mut(), groups) else {
                     continue;
                 };
-                let offsets = |s: &BindSpec| -> Vec<u32> {
-                    if d.linked.dynamic {
-                        s.uniforms.iter().map(|u| u.1 as u32).collect()
-                    } else {
-                        Vec::new()
-                    }
-                };
-                let (o0, o1) = (offsets(&d.binds[0]), offsets(&d.binds[1]));
-                let max = device.limits().max_texture_dimension_2d as f32;
                 let vp = d.viewport;
                 let vp = [
                     vp[0],
@@ -2982,11 +3011,20 @@ impl Wgpu {
                     vp[4].clamp(0.0, 1.0),
                     vp[5].clamp(0.0, 1.0),
                 ];
-                ev!(
-                    self,
+                ev!(self, {
+                    let offsets = |s: &BindSpec| -> Vec<u32> {
+                        if d.linked.dynamic {
+                            s.uniforms.iter().map(|u| u.1 as u32).collect()
+                        } else {
+                            Vec::new()
+                        }
+                    };
                     Ev::Want(Box::new(Want {
                         pipeline: d.pipeline.clone(),
-                        groups: [(g0.clone(), o0.clone()), (g1.clone(), o1.clone())],
+                        groups: [
+                            (g0.clone(), offsets(&d.binds[0])),
+                            (g1.clone(), offsets(&d.binds[1])),
+                        ],
                         viewport: vp,
                         scissor: d.scissor,
                         blend_constant: d.blend_constant,
@@ -2994,26 +3032,67 @@ impl Wgpu {
                         vertex: d.vertex.iter().map(|(s, v)| (*s, At::of(v))).collect(),
                         index: d.call.indexed.as_ref().map(|(v, f)| (At::of(v), *f)),
                     }))
-                );
-                rp.set_pipeline(&d.pipeline);
-                ev!(self, Ev::Pipeline(d.pipeline.clone()));
-                rp.set_bind_group(0, &*g0, &o0);
-                ev!(self, Ev::BindGroup(0, g0.clone(), o0.clone()));
-                rp.set_bind_group(1, &*g1, &o1);
-                ev!(self, Ev::BindGroup(1, g1.clone(), o1.clone()));
-                rp.set_viewport(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
-                ev!(self, Ev::Viewport(vp));
-                rp.set_scissor_rect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
-                ev!(self, Ev::Scissor(d.scissor));
-                rp.set_blend_constant(w::Color {
-                    r: f64::from(d.blend_constant[0]),
-                    g: f64::from(d.blend_constant[1]),
-                    b: f64::from(d.blend_constant[2]),
-                    a: f64::from(d.blend_constant[3]),
                 });
-                ev!(self, Ev::BlendConstant(d.blend_constant));
-                rp.set_stencil_reference(d.stencil_ref);
-                ev!(self, Ev::StencilReference(d.stencil_ref));
+                let before = sets;
+                if !set
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &d.pipeline))
+                {
+                    rp.set_pipeline(&d.pipeline);
+                    ev!(self, Ev::Pipeline(d.pipeline.clone()));
+                    set.pipeline = Some(d.pipeline.clone());
+                    sets += 1;
+                }
+                for (g, group) in [&g0, &g1].into_iter().enumerate() {
+                    offsets.clear();
+                    if d.linked.dynamic {
+                        offsets.extend(d.binds[g].uniforms.iter().map(|u| u.1 as u32));
+                    }
+                    if set.groups[g].as_ref().is_some_and(|b| Arc::ptr_eq(b, group))
+                        && set.offsets[g] == offsets
+                    {
+                        continue;
+                    }
+                    rp.set_bind_group(g as u32, &**group, &offsets);
+                    ev!(self, Ev::BindGroup(g as u32, group.clone(), offsets.clone()));
+                    set.groups[g] = Some(group.clone());
+                    set.offsets[g].clear();
+                    set.offsets[g].extend_from_slice(&offsets);
+                    sets += 1;
+                }
+                let bits = vp.map(f32::to_bits);
+                if set.viewport != Some(bits) {
+                    rp.set_viewport(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
+                    ev!(self, Ev::Viewport(vp));
+                    set.viewport = Some(bits);
+                    sets += 1;
+                }
+                if set.scissor != Some(d.scissor) {
+                    rp.set_scissor_rect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
+                    ev!(self, Ev::Scissor(d.scissor));
+                    set.scissor = Some(d.scissor);
+                    sets += 1;
+                }
+                let bits = d.blend_constant.map(f32::to_bits);
+                if set.blend_constant != Some(bits) {
+                    rp.set_blend_constant(w::Color {
+                        r: f64::from(d.blend_constant[0]),
+                        g: f64::from(d.blend_constant[1]),
+                        b: f64::from(d.blend_constant[2]),
+                        a: f64::from(d.blend_constant[3]),
+                    });
+                    ev!(self, Ev::BlendConstant(d.blend_constant));
+                    set.blend_constant = Some(bits);
+                    sets += 1;
+                }
+                if set.stencil_ref != Some(d.stencil_ref) {
+                    rp.set_stencil_reference(d.stencil_ref);
+                    ev!(self, Ev::StencilReference(d.stencil_ref));
+                    set.stencil_ref = Some(d.stencil_ref);
+                    sets += 1;
+                }
+                skipped += 7 - (sets - before);
                 let mut ok = true;
                 for (slot, src) in &d.vertex {
                     match src {
@@ -3257,6 +3336,8 @@ impl Wgpu {
             ev!(self, Ev::End);
         }
         drop(pass);
+        prof::add(C::Sets, sets);
+        prof::add(C::SetsSkipped, skipped);
         let buffer = enc.finish();
         prof::end(C::EncodeNs, t);
         let t = prof::start();
@@ -4573,10 +4654,13 @@ mod tests {
         );
         assert_eq!(e.others, ["clear color", "clear depth", "upload texture"]);
         assert_eq!(e.draws, recorded);
-        // every draw sets its state, or once per pass and at every change
-        for n in e.sets {
-            assert!(n >= e.passes.len() && n <= 2 * e.draws, "{:?}", e.sets);
-        }
+        // set once per pass and at every change, all in pass 1 but the
+        // last: the pipeline twice (an indexed strip has its own, with
+        // the strip's restart index: to it and back), the pixel shader's
+        // group twice (the vertex shader's never), the viewport and the
+        // blend constant once each, and the stencil reference once in
+        // pass 5
+        assert_eq!(e.sets, [6 + 2, 2 * 6 + 2, 6 + 1, 6, 6 + 1, 6 + 1]);
         // the picture: the last draws cover the back buffer with the
         // first texture (opaque, premultiplied), as BGRA
         assert_eq!((w, h), (16, 8));
