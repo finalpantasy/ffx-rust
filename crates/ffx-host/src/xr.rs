@@ -1,8 +1,8 @@
-//! VR through OpenXR (docs/spira-vr.md): what the game thread, the mods'
+//! VR through `OpenXR` (docs/spira-vr.md): what the game thread, the mods'
 //! API and the graphics layer share.
 //!
 //! A mod asks for VR ([`request`]) before the device exists; the wgpu back
-//! end then makes its Vulkan device through the OpenXR runtime and runs the
+//! end then makes its Vulkan device through the `OpenXR` runtime and runs the
 //! session (`crate::gfx::wgpu::xr`). Each frame:
 //!
 //! - the mod turns the game's camera by [`head`] and widens its field of
@@ -16,7 +16,7 @@
 //!   in front of the player. The runtime keeps both in place as the head
 //!   moves, at the headset's rate.
 //!
-//! `FFX_XR=split` runs the split and the desktop picture without OpenXR (a
+//! `FFX_XR=split` runs the split and the desktop picture without `OpenXR` (a
 //! check of the split on any machine).
 
 use std::sync::Mutex;
@@ -35,7 +35,7 @@ impl Default for Request {
 }
 
 /// A view's extent: the tangents of its half-angles, left, right, up and
-/// down (left and down negative), as OpenXR's `XrFovf` gives them after
+/// down (left and down negative), as `OpenXR`'s `XrFovf` gives them after
 /// `tan`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Tangents {
@@ -75,7 +75,7 @@ impl Tangents {
     }
 }
 
-/// A rotation as a unit quaternion (x, y, z, w), OpenXR's axes: x right,
+/// A rotation as a unit quaternion (x, y, z, w), `OpenXR`'s axes: x right,
 /// y up, the view along -z.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quat(pub [f32; 4]);
@@ -86,13 +86,22 @@ impl Default for Quat {
     }
 }
 
+impl std::ops::Mul for Quat {
+    type Output = Self;
+
+    /// `rhs` applied in `self`'s frame (the Hamilton product).
+    fn mul(self, rhs: Self) -> Self {
+        self.product(rhs)
+    }
+}
+
 impl Quat {
     /// No rotation.
     pub const IDENTITY: Self = Self([0.0, 0.0, 0.0, 1.0]);
 
-    /// `self` then `other` applied in `self`'s frame (`self * other`).
+    /// The Hamilton product: `other` applied in `self`'s frame.
     #[must_use]
-    pub fn mul(self, other: Self) -> Self {
+    fn product(self, other: Self) -> Self {
         let [ax, ay, az, aw] = self.0;
         let [bx, by, bz, bw] = other.0;
         Self([
@@ -114,8 +123,8 @@ impl Quat {
     #[must_use]
     pub fn rotate(self, v: [f32; 3]) -> [f32; 3] {
         let q = self
-            .mul(Quat([v[0], v[1], v[2], 0.0]))
-            .mul(self.conjugate());
+            .product(Quat([v[0], v[1], v[2], 0.0]))
+            .product(self.conjugate());
         [q.0[0], q.0[1], q.0[2]]
     }
 
@@ -124,16 +133,15 @@ impl Quat {
     /// points straight up or down.
     #[must_use]
     pub fn yaw_only(self) -> Self {
-        let f = self.rotate([0.0, 0.0, -1.0]);
-        let (x, z) = (f[0], f[2]);
-        let len = (x * x + z * z).sqrt();
-        if len < 1e-4 {
+        let view = self.rotate([0.0, 0.0, -1.0]);
+        let (vx, vz) = (view[0], view[2]);
+        if (vx * vx + vz * vz).sqrt() < 1e-4 {
             return Self::IDENTITY;
         }
         // heading: the angle from -z towards -x (counter-clockwise from above)
-        let yaw = (-x).atan2(-z);
-        let (s, c) = (yaw * 0.5).sin_cos();
-        Self([0.0, s, 0.0, c])
+        let yaw = (-vx).atan2(-vz);
+        let (sin, cos) = (yaw * 0.5).sin_cos();
+        Self([0.0, sin, 0.0, cos])
     }
 
     /// Normalised; identity for a zero or non-finite quaternion.
@@ -207,8 +215,13 @@ struct Shared {
     head: Quat,
     /// The player's forward (yaw only) in the reference space.
     forward: Quat,
+    /// Where the head was at the last recentre (the UI quad is placed from
+    /// there).
+    origin: [f32; 3],
     /// A recentre is due at the next head pose.
     recenter: bool,
+    /// A forward was taken (the first head pose takes one).
+    centred: bool,
     /// The headset's refresh rate (Hz), 0 unknown.
     refresh: f32,
     /// This frame's views.
@@ -228,6 +241,7 @@ fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
 
 /// Asks for VR (a mod, before the boot). False when the device already
 /// exists (too late; the next start).
+#[must_use]
 pub fn request(r: Request) -> bool {
     with(|s| {
         if s.status != Status::Off && s.status != Status::Requested {
@@ -262,7 +276,7 @@ pub fn set_status(status: Status, reason: &str) {
     let changed = with(|s| {
         let changed = s.status != status;
         s.status = status;
-        s.reason = reason.to_owned();
+        reason.clone_into(&mut s.reason);
         changed
     });
     if changed {
@@ -282,7 +296,7 @@ pub fn split_on() -> bool {
     matches!(status(), Status::Running | Status::Idle) || split_forced()
 }
 
-/// `FFX_XR=split`: the split and the desktop picture without OpenXR.
+/// `FFX_XR=split`: the split and the desktop picture without `OpenXR`.
 #[must_use]
 pub fn split_forced() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -293,17 +307,20 @@ pub fn split_forced() -> bool {
 /// next frame's display (identity without a session).
 #[must_use]
 pub fn head() -> Quat {
-    with(|s| s.forward.conjugate().mul(s.head).normalized())
+    with(|s| s.forward.conjugate().product(s.head).normalized())
 }
 
-/// The back end's newest head pose (in the reference space); a pending
-/// recentre takes its heading as the new forward.
-pub fn set_head(q: Quat) {
+/// The back end's newest head pose (rotation and position in the reference
+/// space); a pending recentre takes its heading as the new forward and its
+/// position as the UI's origin.
+pub fn set_head(q: Quat, position: [f32; 3]) {
     with(|s| {
         s.head = q.normalized();
-        if s.recenter {
+        if s.recenter || !s.centred {
             s.forward = s.head.yaw_only();
+            s.origin = position;
             s.recenter = false;
+            s.centred = true;
             crate::log::note("xr: recentred");
         }
     });
@@ -318,6 +335,12 @@ pub fn recenter() {
 #[must_use]
 pub fn forward() -> Quat {
     with(|s| s.forward)
+}
+
+/// Where the head was at the last recentre, in the reference space.
+#[must_use]
+pub fn origin() -> [f32; 3] {
+    with(|s| s.origin)
 }
 
 /// The headset's refresh rate (Hz, 0 unknown).
@@ -368,7 +391,7 @@ mod tests {
         let left = Quat([0.0, s, 0.0, c]);
         let (s, c) = (std::f32::consts::PI / 12.0).sin_cos();
         let up = Quat([s, 0.0, 0.0, c]);
-        let q = left.mul(up);
+        let q = left.product(up);
         let f = q.yaw_only().rotate([0.0, 0.0, -1.0]);
         assert!(close(f, [-1.0, 0.0, 0.0]), "{f:?}");
     }

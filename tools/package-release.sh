@@ -36,7 +36,7 @@
 # --out DIR    where the archive goes (default target/package/dist).
 #
 # FFX_RELEASE_FEATURES: ffx-host's features for the package (default "swf":
-# Iggy's screens on Ruffle), built with --no-default-features. dev-unicorn in
+# Iggy's screens on Ruffle; "swf,xr" on Linux and Windows: VR), built with --no-default-features. dev-unicorn in
 # it is refused unless --dev; --dev adds it. Since WP9 (2026-11-12) ffx-host
 # builds without dev-unicorn: the release's executor has no emulator, and a
 # call to an address with no Rust side stops the run naming it (docs/host.md,
@@ -89,7 +89,11 @@ windows=0
 [[ $platform == win64 ]] && windows=1
 exe=""
 [[ $windows == 1 ]] && exe=.exe
-features="${FFX_RELEASE_FEATURES-swf}"
+# VR (OpenXR on the wgpu back end's Vulkan, docs/spira-vr.md) where there
+# is Vulkan: Linux and Windows; the OpenXR loader is loaded at run time
+default_features=swf
+[[ $platform == linux-* || $platform == win64 ]] && default_features=swf,xr
+features="${FFX_RELEASE_FEATURES-$default_features}"
 has_unicorn() { [[ ",$features," == *,dev-unicorn,* ]]; }
 if [[ $dev == 0 ]] && has_unicorn; then
     echo "package-release.sh: FFX_RELEASE_FEATURES has dev-unicorn (Unicorn, GPL-2.0): a release must not link it. Use --dev for a development package." >&2
