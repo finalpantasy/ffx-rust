@@ -3527,8 +3527,12 @@ impl Backend for Wgpu {
         let mut d = sc.back_buffer();
         if d[0] == 0 || d[1] == 0 {
             let (ww, wh) = self.window.as_ref().map_or((1920, 1080), |w| w.size());
-            d[0] = if ww == 0 { 1920 } else { ww };
-            d[1] = if wh == 0 { 1080 } else { wh };
+            if d[0] == 0 {
+                d[0] = if ww == 0 { 1920 } else { ww };
+            }
+            if d[1] == 0 {
+                d[1] = if wh == 0 { 1080 } else { wh };
+            }
         }
         if d[4] == 0 {
             d[4] = 28;
@@ -3548,8 +3552,17 @@ impl Backend for Wgpu {
         height: u32,
         format: u32,
     ) -> Option<(u32, u32)> {
-        // offscreen (traces, headless): the buffer stays as it is
-        let (ww, wh) = self.window.as_ref()?.size();
+        // With no window, a zero dimension retains the current back buffer's
+        // size. Before the first GetBuffer, use the swap-chain description or
+        // the same defaults GetBuffer uses for missing dimensions.
+        let (ww, wh) = if let Some(window) = &self.window {
+            window.size()
+        } else {
+            self.back_buffer_size().unwrap_or_else(|| {
+                let [w, h, ..] = self.swap_desc;
+                (if w == 0 { 1920 } else { w }, if h == 0 { 1080 } else { h })
+            })
+        };
         let w = if width == 0 { ww } else { width };
         let h = if height == 0 { wh } else { height };
         if w == 0 || h == 0 {
@@ -3564,7 +3577,7 @@ impl Backend for Wgpu {
         // the old buffer goes; the game's next GetBuffer makes the new one
         // (DXGI requires every reference to it released before the call)
         if id == self.back_buffer {
-            self.objects.remove(&id);
+            self.release(id);
             self.back = None;
         }
         Some((w, h))
@@ -3937,6 +3950,62 @@ mod tests {
         let (w, h, px) = g.back_buffer_image().expect("an image");
         assert_eq!((w, h), (16, 8));
         assert_eq!(&px[..4], &[0, 0, 255, 255]);
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    #[test]
+    fn offscreen_resize_updates_the_texture_and_its_readback() {
+        let Some(mut g) = device() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        assert_eq!(g.back_buffer(1), S_OK);
+        assert_eq!(g.back_buffer_size(), Some((16, 8)));
+
+        assert_eq!(g.resize_buffers(1, 3840, 2160, 0), Some((3840, 2160)));
+        assert_eq!(g.back_buffer_size(), None);
+        assert_eq!(g.back_buffer(1), S_OK);
+        assert_eq!(g.back_buffer_size(), Some((3840, 2160)));
+        assert_eq!(
+            g.create(
+                2,
+                &Create::View {
+                    class: class::RTV,
+                    resource: 1,
+                    desc: None,
+                },
+            ),
+            S_OK
+        );
+        g.op(&Op::ClearTarget(2, [1.0, 0.0, 0.0, 1.0]));
+        let (w, h, pixels) = g.back_buffer_image().expect("a resized image");
+        assert_eq!((w, h, pixels.len()), (3840, 2160, 3840 * 2160 * 4));
+        assert_eq!(&pixels[..4], &[0, 0, 255, 255]);
+        g.release(2);
+
+        assert_eq!(g.resize_buffers(1, 32, 0, 87), Some((32, 2160)));
+        assert_eq!(g.resize_buffers(1, 0, 18, 0), Some((32, 18)));
+        assert_eq!(g.back_buffer(1), S_OK);
+        assert_eq!(g.back_buffer_size(), Some((32, 18)));
+        assert_eq!(
+            g.back.as_ref().unwrap().format(),
+            w::TextureFormat::Bgra8Unorm
+        );
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    #[test]
+    fn offscreen_back_buffer_keeps_a_supplied_dimension() {
+        let Some(mut g) = device() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        g.swap_desc[1] = 0;
+        assert_eq!(g.back_buffer(1), S_OK);
+        assert_eq!(g.back_buffer_size(), Some((16, 1080)));
+        assert_eq!(g.resize_buffers(1, 0, 0, 0), Some((16, 1080)));
+        assert_eq!(g.back_buffer(1), S_OK);
+        assert_eq!(g.back_buffer_size(), Some((16, 1080)));
         assert!(g.problems().is_empty(), "{:?}", g.problems());
     }
 
