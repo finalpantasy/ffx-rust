@@ -70,7 +70,9 @@ pub enum Count {
     OnStack,
     /// The words so written.
     StackWords,
-    /// Game memory reads the router served (`RawMem` in a routed port).
+    /// Game memory reads the router served (`RawMem` in a routed port):
+    /// the ones not read in place (`ffx_bridge::route::MemView`), which
+    /// are those over a page's end or of an unmapped page.
     Read,
     /// Their bytes.
     ReadBytes,

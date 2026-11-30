@@ -2631,10 +2631,15 @@ impl Exec {
                 .call(self, args)
             }
             Port::Routed(f) => {
+                // (the arena in place for the port's scalar reads and
+                // writes; the rest still come through the router)
+                let view = Some(self.shared.arena.view());
                 let me: &mut dyn ffx_bridge::route::Router = self;
                 // SAFETY: the executor outlives the guard, and while it is
                 // set the port reaches the executor only through it.
-                let router = unsafe { ffx_bridge::route::enter(std::ptr::NonNull::from(me)) };
+                let router = unsafe {
+                    ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view)
+                };
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args)));
                 drop(router);
                 match r {
@@ -3816,6 +3821,10 @@ impl ffx_bridge::route::Router for Exec {
                 break;
             }
         }
+    }
+
+    fn mem_view(&self) -> Option<ffx_bridge::route::MemView> {
+        Some(self.shared.arena.view())
     }
 }
 

@@ -199,6 +199,18 @@ impl Arena {
         Err(Error::Map(from, size, "arena full".into()))
     }
 
+    /// The arena in place for the ports' memory ([`ffx_bridge::RawMem`]
+    /// under a router that hands this out): its base and its page bitmap.
+    #[must_use]
+    pub fn view(&self) -> ffx_bridge::route::MemView {
+        // SAFETY: the 4 GB reservation and the bitmap of all its pages
+        // (`PAGE_WORDS`) live as long as the arena, which every executor
+        // that hands the view out holds; a page is committed readable and
+        // writable before its bit is set (`Arena::map`) and never
+        // unmapped.
+        unsafe { ffx_bridge::route::MemView::new(self.base, self.pages.as_ptr()) }
+    }
+
     /// Whether `addr..addr + len` lies in mapped regions.
     #[must_use]
     #[inline]
