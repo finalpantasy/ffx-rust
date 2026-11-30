@@ -3848,7 +3848,21 @@ impl ffx_bridge::route::Router for Exec {
     }
 
     fn with_slots(&mut self, args: &Args, run: fn(&Args) -> Ret) -> Option<Ret> {
-        match self.on_game_stack(args, |_, on_stack| run(on_stack)) {
+        // the shim reaches the executor again through the router's
+        // pointer (a call, a memory access): one made here from the borrow
+        // `on_game_stack` lends, so no other `&mut` to the executor is
+        // live under it; the guard restores the entering port's pointer
+        // before `on_game_stack` goes on
+        let on_stack = |e: &mut Self, on_stack: &Args| {
+            let view = Some(e.shared.arena.view());
+            let me: &mut dyn ffx_bridge::route::Router = e;
+            // SAFETY: the executor outlives the guard, and while it is set
+            // the shim reaches the executor only through it.
+            let _router =
+                unsafe { ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view) };
+            run(on_stack)
+        };
+        match self.on_game_stack(args, on_stack) {
             Ok(ret) => Some(ret),
             // no room for the words: the shim does not run, and the call
             // that entered it fails (`Exec::run_port_from_rust`)

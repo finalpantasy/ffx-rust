@@ -381,6 +381,7 @@ mod diff {
     const SLOTS_HALT: u32 = TEXT + 0x4f0;
     const LEAF_AT: u32 = TEXT + 0x500;
     const MEM_CASE: u32 = TEXT + 0x510;
+    const SLOTS_NEST: u32 = TEXT + 0x520;
     /// Where the ports write (the data section).
     const OUT: u32 = DATA + 0x400;
     const TEXT_BUF: u32 = DATA + 0x800;
@@ -548,6 +549,37 @@ mod diff {
         let r = route::cdecl::<u32>(HALTS, &[1, 2, 3]);
         // not reached: the call unwinds
         log(Seen::Hook(SLOTS_HALT, r));
+        Ret::eax(r)
+    }
+
+    /// A slots shim that calls on with its words on the game stack: itself
+    /// (`a.stack[0]` deep), another slots shim and a plain port. Each
+    /// nested call takes and returns the executor's kept buffers under
+    /// this one's; its own words must be where they were after.
+    fn slots_nest(a: &Args) -> Ret {
+        if a.slots == 0
+            && let Some(r) = route::with_slots(a, slots_nest)
+        {
+            return r;
+        }
+        let _d = Deeper::new();
+        let read = |a: &Args| -> Vec<u32> {
+            let mut m = mem();
+            (0u32..)
+                .zip(&a.stack)
+                .map(|(i, _)| m.read(a.slots + 4 * i))
+                .collect()
+        };
+        let before = read(a);
+        let mut r = seen(SLOTS_NEST, a);
+        if a.stack[0] > 0 {
+            let w = [a.stack[0] - 1, a.stack[1].rotate_left(3) ^ r, 5, 6];
+            r ^= route::cdecl::<u32>(SLOTS_NEST, &w);
+        }
+        r ^= route::cdecl::<u32>(SLOTS, &[r, 2, 3]);
+        r ^= route::cdecl::<u32>(PLAIN, &[r, 1]);
+        let kept = before == a.stack && read(a) == before;
+        log(Seen::Hook(SLOTS_NEST, u32::from(kept)));
         Ret::eax(r)
     }
 
@@ -770,6 +802,7 @@ mod diff {
         t.register(SLOTS_THIS, routed("slots_this", Conv::Thiscall, 2, slots_this));
         t.register(SLOTS_HALT, routed("slots_halt", Conv::Cdecl, 2, slots_halt));
         t.register(NEST, routed("nest", Conv::Cdecl, 2, nest));
+        t.register(SLOTS_NEST, routed("slots_nest", Conv::Cdecl, 4, slots_nest));
         t.register(FRAMES, routed("frames", Conv::Cdecl, 2, frames));
         t.register(PANICS, routed("panics", Conv::Cdecl, 0, panics));
         t.register(MEM_CASE, routed("mem_case", Conv::Cdecl, 4, mem_case));
@@ -863,7 +896,7 @@ mod diff {
     /// Runs `f` on both executors; what each returned, what its ports
     /// saw and what it left.
     fn both(pair: &mut [Exec; 2], f: impl Fn(&mut Exec) -> Result<Ret>) -> [Outcome; 2] {
-        let mut run = |e: &mut Exec| {
+        let run = |e: &mut Exec| {
             STUBS.set([import_stub(e, 0), import_stub(e, 1), import_stub(e, 2)]);
             LOG.with(|l| l.borrow_mut().clear());
             DEPTH.set(0);
@@ -945,7 +978,7 @@ mod diff {
     fn imports_match_the_reference() {
         let mut pair = pair();
         for n in [1u32, 5, 0xffff_ffff] {
-            same(&mut pair, "SetLastError", |e| {
+            let _ = same(&mut pair, "SetLastError", |e| {
                 let set = import_stub(e, 0);
                 e.call(set, Conv::Stdcall, &args(0, 0, vec![n]))
             });
@@ -1004,12 +1037,49 @@ mod diff {
     }
 
     #[test]
+    fn a_slots_shim_that_calls_on_keeps_its_words() {
+        let mut pair = pair();
+        // (deeper than the buffers the executor keeps, too)
+        for depth in [0u32, 1, 5, 40] {
+            let esp = pair[0].esp().unwrap();
+            let (r, seen, state) = same(&mut pair, &format!("slots nest {depth}"), |e| {
+                e.call(SLOTS_NEST, Conv::Cdecl, &args(0, 0, vec![depth, 0x1357_9bdf, 5, 6]))
+            });
+            assert!(r.is_ok());
+            let kept: Vec<u32> = seen
+                .iter()
+                .filter_map(|s| match s {
+                    Seen::Hook(SLOTS_NEST, kept) => Some(*kept),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(kept, vec![1; depth as usize + 1], "depth {depth}");
+            assert_eq!(state.esp, esp, "depth {depth}");
+            assert_eq!(pair[0].esp().unwrap(), esp);
+            // the kept buffers: no more than the limit, and each its own
+            let spare = &pair[0].spare_words;
+            assert!(spare.len() <= super::super::SPARE_WORDS);
+            let mut at: Vec<*const u32> = spare
+                .iter()
+                .filter(|v| v.capacity() > 0)
+                .map(|v| v.as_ptr())
+                .collect();
+            let n = at.len();
+            at.sort_unstable();
+            at.dedup();
+            assert_eq!(at.len(), n, "depth {depth}: a buffer kept twice");
+            assert!(n > 0);
+        }
+        assert!(pair.iter().all(|e| e.stopped().is_none()));
+    }
+
+    #[test]
     fn a_call_from_the_game_matches_the_reference() {
         // `slots` given (the words where a caller in the game pushed
         // them): neither path writes them again
         let mut pair = pair();
         for addr in [PLAIN, SLOTS, WRAPPED, CHAINED] {
-            same(&mut pair, "from the game", |e| {
+            let _ = same(&mut pair, "from the game", |e| {
                 let at = e.esp().unwrap() - 0x200;
                 let w = [3u32, 4, 5];
                 assert!(e.arena().write_words(at, &w));
@@ -1182,7 +1252,7 @@ mod diff {
                 assert_eq!(served, u64::from(!(ok && one_page(addr, len))), "read {what}");
                 // (the count is the process's: other tests may add to it)
                 assert!(ok || (bad && old_bad), "read {what}: a bad access each");
-                if ok {
+                if ok && len > 0 {
                     let at = (addr - if addr >= LAST { LAST - LOW_SIZE } else { LOW }) as usize;
                     assert_eq!(new, start[at..at + len], "read {what}: the bytes");
                 } else {
@@ -1202,7 +1272,7 @@ mod diff {
                 assert_eq!(served, u64::from(!(ok && one_page(addr, len))), "write {what}");
                 assert!(ok || (bad && old_bad), "write {what}: a bad access each");
                 let mut want = start.clone();
-                if ok {
+                if ok && len > 0 {
                     let at = (addr - if addr >= LAST { LAST - LOW_SIZE } else { LOW }) as usize;
                     want[at..at + len].copy_from_slice(&bytes(seed, len));
                 }
