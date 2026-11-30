@@ -60,6 +60,7 @@ use ffx_gfx::{DrawKind, Element, StateKind, Subresource};
 
 use crate::com::{E_FAIL, E_INVALIDARG, S_FALSE, S_OK};
 use crate::com_methods::class;
+use crate::gfx::prof::{self, C};
 use crate::gfx::{Backend, Create, Op, SwapChainDesc};
 use crate::platform::GfxWindow;
 
@@ -1028,6 +1029,7 @@ impl Wgpu {
         let Some(dev) = &self.dev else {
             return;
         };
+        prof::add(C::DirectBytes, data.len() as u64);
         dev.queue.write_texture(
             w::TexelCopyTextureInfo {
                 texture,
@@ -1328,6 +1330,7 @@ impl Wgpu {
                 size: bytes.len() as u64,
             });
         } else if let Some(dev) = &self.dev {
+            prof::add(C::DirectBytes, bytes.len() as u64);
             dev.queue.write_buffer(&buffer, start as u64, &bytes);
         }
     }
@@ -1420,7 +1423,9 @@ impl Wgpu {
     /// Marks the textures behind views as used by the command list.
     fn touch_view_texture(&mut self, serial: u64) {
         let epoch = self.epoch;
+        prof::add(C::Touches, 1);
         for o in self.objects.values_mut() {
+            prof::add(C::TouchVisited, 1);
             if let Obj::Tex(t) = o
                 && t.serial == serial
             {
@@ -2270,6 +2275,7 @@ impl Wgpu {
         if self.dev.is_none() {
             return;
         }
+        let _span = prof::span(C::DrawNs, Some(C::DrawAllocs));
         let b = self.bound.clone();
         if b.gs != 0 {
             self.fail("a geometry shader (not drawn)");
@@ -2663,8 +2669,10 @@ impl Wgpu {
         if let Some(k) = &key
             && let Some(bg) = self.bind_groups.get(k)
         {
+            prof::add(C::BindGroupHits, 1);
             return Some(bg.clone());
         }
+        prof::add(C::BindGroupsMade, 1);
         let device = self.device()?.clone();
         let mut entries = Vec::new();
         for &(slot, at, size) in &spec.uniforms {
@@ -2783,15 +2791,24 @@ impl Wgpu {
     fn flush(&mut self) -> Option<w::SubmissionIndex> {
         let dev = self.dev.as_ref()?;
         let (device, queue) = (dev.device.clone(), dev.queue.clone());
+        let _span = prof::span(C::FlushNs, Some(C::FlushAllocs));
+        prof::add(C::Flushes, 1);
+        prof::add(C::UniformBytes, self.uniform.data.len() as u64);
+        prof::add(C::GeometryBytes, self.geometry.data.len() as u64);
+        prof::add(C::UploadBytes, self.upload.data.len() as u64);
+        prof::add(C::Cmds, self.cmds.len() as u64);
+        let t = prof::start();
         self.uniform.upload(&device, &queue, &mut self.serials);
         self.geometry.upload(&device, &queue, &mut self.serials);
         self.upload.upload(&device, &queue, &mut self.serials);
+        prof::end(C::UploadNs, t);
         self.uniform_memo.clear();
         let cmds = std::mem::take(&mut self.cmds);
         self.epoch += 1;
         if cmds.is_empty() {
             return Some(queue.submit([]));
         }
+        let t = prof::start();
         let geometry = self.geometry.buffer.clone();
         let upload = self.upload.buffer.clone();
         let mut enc = device.create_command_encoder(&w::CommandEncoderDescriptor {
@@ -2820,6 +2837,7 @@ impl Wgpu {
                             })
                         })
                         .collect();
+                    prof::add(C::Passes, 1);
                     let rp = enc.begin_render_pass(&w::RenderPassDescriptor {
                         label: None,
                         color_attachments: &colors,
@@ -2842,6 +2860,7 @@ impl Wgpu {
                     });
                     pass = Some((rp.forget_lifetime(), key));
                 }
+                prof::add(C::Draws, 1);
                 let groups = [
                     self.bind_group(&d.linked, 0, &d.binds[0]),
                     self.bind_group(&d.linked, 1, &d.binds[1]),
@@ -3077,7 +3096,12 @@ impl Wgpu {
             }
         }
         drop(pass);
-        Some(queue.submit([enc.finish()]))
+        let buffer = enc.finish();
+        prof::end(C::EncodeNs, t);
+        let t = prof::start();
+        let index = queue.submit([buffer]);
+        prof::end(C::SubmitNs, t);
+        Some(index)
     }
 
     /// Waits for the GPU and reads `extent` of `(mip, layer)` of `texture`
@@ -3641,6 +3665,7 @@ impl Backend for Wgpu {
     }
 
     fn op(&mut self, op: &Op<'_>) {
+        let _span = prof::span(C::OpNs, None);
         let b = &mut self.bound;
         let stage = |s: u8| match s {
             b'v' => Some(0usize),
@@ -3838,8 +3863,11 @@ impl Backend for Wgpu {
         let Some(index) = self.flush() else {
             return S_OK;
         };
+        let t = prof::start();
         self.show();
+        prof::end(C::ShowNs, t);
         self.in_flight.push_back(index);
+        let t = prof::start();
         if self.in_flight.len() > FRAMES_AHEAD
             && let (Some(old), Some(dev)) = (self.in_flight.pop_front(), self.dev.as_ref())
         {
@@ -3848,9 +3876,12 @@ impl Backend for Wgpu {
                 timeout: None,
             });
         }
+        prof::end(C::PollWaitNs, t);
+        let t = prof::start();
         if let Some(dev) = self.dev.as_ref() {
             let _ = dev.device.poll(w::PollType::Poll);
         }
+        prof::end(C::PollNs, t);
         S_OK
     }
 
