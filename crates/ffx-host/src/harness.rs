@@ -30,6 +30,7 @@
 //! | Command | Here |
 //! |---|---|
 //! | `ping`, `stats`, `frame` | the clock's frame; `stats` also counts presents, flips queued and run |
+//! | `pacing start\|stop` | wall-clock counts and intervals between flip returns |
 //! | `wait`, `press`, `key`, `waitfor`, `shotwhen`, `holdfor`, `lockstep`, `call`, `callnext`, `pin`, `loadsave`, `trace`, `events` | as the hook's, at the clock's boundary |
 //! | `devsave <n> [lockstep]` | as the hook's: developer save `n` through the original loader and the archive reader under `debugLoadForViewer` ([`crate::devsave`]) |
 //! | `read`, `readp`, `readabs`, `write`, `writep` | arena memory (a game address is an offset into the arena) |
@@ -1496,6 +1497,14 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
         }
         // host time per update and per flip since the last `timing`
         "timing" => Ok(format!("ok {}", shared.clock.timing())),
+        "pacing" => match words.as_slice() {
+            ["pacing", "start"] => {
+                let mode = shared.clock.pacing.start(shared.clock.is_real())?;
+                Ok(format!("ok clock {mode}"))
+            }
+            ["pacing", "stop"] => Ok(format!("ok {}", shared.clock.pacing.stop()?)),
+            _ => Err("pacing start|stop".into()),
+        },
         // the sampler's window (`crate::sample`, `FFX_HOST_SAMPLE`)
         "sample" => match words.get(1).copied() {
             Some("reset") if crate::sample::reset(shared) => Ok("ok".into()),

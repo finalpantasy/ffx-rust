@@ -611,6 +611,19 @@ Linux headless (null device, virtual clock, a battle's idle 600
 updates): 76 updates a second, the main thread 12-14 ms of CPU an
 update, the render thread 9.1 → 7.1 ms a flip.
 
+**Frame pacing.** With the real clock and lockstep off, warm up the
+scene, send `pacing start`, and keep the game running until you send
+`pacing stop`. The reply records the clock mode at the start,
+completed update and flip counts, and their rates per wall second.
+
+The p50, p95 and p99 summarize the first 8,192 intervals between
+consecutive returns from the original `Renderer_PresentFlip` routine.
+The first flip has no interval. The report counts both retained and
+dropped intervals. You can run `timing` during a pacing window.
+
+Flip returns measure host throughput. Use presentation telemetry to
+measure displayed cadence.
+
 **Timing a run.** The harness's `timing` answers, since the last
 `timing`: updates and flips; the host time an update spends in
 `FFXApplication_animate` and a flip in `Renderer_PresentFlip` (average,
