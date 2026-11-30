@@ -654,6 +654,8 @@ pub struct Wgpu {
     samplers: HashMap<(u32, bool), (Arc<w::Sampler>, u64)>,
     dummies: HashMap<(u8, u8), (Arc<w::TextureView>, u64)>,
     bind_groups: HashMap<BindKey, Arc<w::BindGroup>>,
+    /// The key of the group being looked up ([`Wgpu::bind_group`]).
+    bind_key: BindKey,
     /// Float copies of depth textures read as float textures: texture
     /// serial → (copy, view, serial, stale).
     depth_copies: HashMap<u64, (w::Texture, Arc<w::TextureView>, u64, bool)>,
@@ -674,7 +676,7 @@ pub struct Wgpu {
     trace: Option<Vec<Ev>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 struct BindKey {
     linked: u64,
     group: u8,
@@ -707,6 +709,7 @@ impl Wgpu {
             samplers: HashMap::new(),
             dummies: HashMap::new(),
             bind_groups: HashMap::new(),
+            bind_key: BindKey::default(),
             depth_copies: HashMap::new(),
             depth_to_float: HashMap::new(),
             back_buffer: 0,
@@ -2771,20 +2774,23 @@ impl Wgpu {
         g: usize,
         spec: &BindSpec,
     ) -> Option<Arc<w::BindGroup>> {
-        let uniform = self.uniform.buffer.clone();
-        let key = linked.dynamic.then(|| BindKey {
-            linked: linked.serial,
-            group: g as u8,
-            views: spec.views.iter().map(|v| v.2).collect(),
-            samplers: spec.samplers.iter().map(|s| s.2).collect(),
-            arena: self.uniform.serial,
-        });
-        if let Some(k) = &key
-            && let Some(bg) = self.bind_groups.get(k)
-        {
-            prof::add(C::BindGroupHits, 1);
-            return Some(bg.clone());
+        // the key is built in the one kept for it: no lists per draw
+        if linked.dynamic {
+            let k = &mut self.bind_key;
+            k.linked = linked.serial;
+            k.group = g as u8;
+            k.views.clear();
+            k.views.extend(spec.views.iter().map(|v| v.2));
+            k.samplers.clear();
+            k.samplers.extend(spec.samplers.iter().map(|s| s.2));
+            k.arena = self.uniform.serial;
+            if let Some(bg) = self.bind_groups.get(&self.bind_key) {
+                prof::add(C::BindGroupHits, 1);
+                return Some(bg.clone());
+            }
         }
+        let key = linked.dynamic.then(|| self.bind_key.clone());
+        let uniform = self.uniform.buffer.clone();
         prof::add(C::BindGroupsMade, 1);
         let device = self.device()?.clone();
         let mut entries = Vec::new();
