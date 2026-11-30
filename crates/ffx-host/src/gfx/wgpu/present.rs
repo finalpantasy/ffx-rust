@@ -66,6 +66,34 @@ pub(super) fn backends() -> w::Backends {
         .unwrap_or(w::Backends::PRIMARY)
 }
 
+/// The adapter `FFX_HOST_WGPU_ADAPTER` names among `adapters` (each with
+/// its name and whether it can show on the window's surface; offscreen
+/// every one can): the first whose name holds `wanted`, whatever the
+/// case, and can.
+///
+/// # Errors
+/// When no name matches, or none of the matches can show on the window.
+pub(super) fn pick_adapter(wanted: &str, adapters: &[(String, bool)]) -> Result<usize, String> {
+    let lower = wanted.to_lowercase();
+    let named = |(name, _): &&(String, bool)| name.to_lowercase().contains(&lower);
+    if let Some(i) = adapters.iter().position(|a| named(&a) && a.1) {
+        return Ok(i);
+    }
+    let names: Vec<&str> = adapters
+        .iter()
+        .filter(named)
+        .map(|a| a.0.as_str())
+        .collect();
+    if names.is_empty() {
+        Err(format!("no adapter named like {wanted}"))
+    } else {
+        Err(format!(
+            "the adapter named like {wanted} ({}) cannot present to the window",
+            names.join(", ")
+        ))
+    }
+}
+
 /// The mode `name` names (`FFX_HOST_WGPU_PRESENT`).
 fn parse_mode(name: &str) -> Option<w::PresentMode> {
     match name {
@@ -409,6 +437,36 @@ mod tests {
             (latency(Immediate), latency(Mailbox), latency(Fifo)),
             (1, 2, 2)
         );
+    }
+
+    #[test]
+    fn a_named_adapter_must_show_on_the_window() {
+        let list = |v: &[(&str, bool)]| -> Vec<(String, bool)> {
+            v.iter().map(|&(n, c)| (n.to_string(), c)).collect()
+        };
+        // a match that can't show on the window, then one that can
+        let two = list(&[
+            ("Intel(R) UHD Graphics", true),
+            ("NVIDIA GeForce RTX (headless)", false),
+            ("NVIDIA GeForce RTX", true),
+        ]);
+        assert_eq!(pick_adapter("nvidia", &two), Ok(2));
+        assert_eq!(pick_adapter("UHD", &two), Ok(0));
+        // matches, none of which can
+        let none = list(&[("llvmpipe (LLVM 19)", false), ("Radeon", true)]);
+        let e = pick_adapter("llvmpipe", &none).unwrap_err();
+        assert!(
+            e.contains("llvmpipe (LLVM 19)") && e.contains("cannot present to the window"),
+            "{e}"
+        );
+        // no such name
+        assert_eq!(
+            pick_adapter("arc", &none).unwrap_err(),
+            "no adapter named like arc"
+        );
+        // offscreen every adapter can: the first name match
+        let offscreen = list(&[("Radeon", true), ("llvmpipe A", true), ("llvmpipe B", true)]);
+        assert_eq!(pick_adapter("LLVMPIPE", &offscreen), Ok(1));
     }
 
     #[test]

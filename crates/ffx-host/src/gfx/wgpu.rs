@@ -682,11 +682,16 @@ impl Wgpu {
             }))
             .map_err(|e| format!("no GPU adapter: {e}"))?
         } else {
-            let wanted = wanted_name.to_lowercase();
-            pollster::block_on(instance.enumerate_adapters(backends))
-                .into_iter()
-                .find(|a| a.get_info().name.to_lowercase().contains(&wanted))
-                .ok_or_else(|| format!("no adapter named like {wanted_name}"))?
+            // by name, and able to show on the window when there is one
+            let mut all = pollster::block_on(instance.enumerate_adapters(backends));
+            let listed: Vec<(String, bool)> = all
+                .iter()
+                .map(|a| {
+                    let shows = surface.as_ref().is_none_or(|s| a.is_surface_supported(s));
+                    (a.get_info().name, shows)
+                })
+                .collect();
+            all.swap_remove(present::pick_adapter(&wanted_name, &listed)?)
         };
         let ai = adapter.get_info();
         let want = w::Features::TEXTURE_COMPRESSION_BC
