@@ -42,6 +42,70 @@ pub enum Kind {
     Trap,
 }
 
+/// What a thread's executor counts on its call and memory paths
+/// ([`Spot::count`]; the harness's `calls`): how often each step of a
+/// call from Rust runs, to weigh the path's cost per frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Count {
+    /// Calls a routed port made through `ffx_bridge::route` (the
+    /// executor's `Router::call`).
+    Route,
+    /// `Exec::call` entries (from the router or from the host's Rust).
+    Call,
+    /// ... that reached a `ported!` port.
+    PortRouted,
+    /// ... a hand-written port.
+    PortExec,
+    /// ... a hooked port (a chain).
+    PortChain,
+    /// ... an import's Rust side.
+    Import,
+    /// ... a trap.
+    Trap,
+    /// ... a one-instruction leaf.
+    Leaf,
+    /// Calls whose words were written to the game stack first
+    /// (`Exec::on_game_stack`).
+    OnStack,
+    /// The words so written.
+    StackWords,
+    /// Game memory reads the router served (`RawMem` in a routed port).
+    Read,
+    /// Their bytes.
+    ReadBytes,
+    /// Game memory writes the router served.
+    Write,
+    /// Their bytes.
+    WriteBytes,
+    /// Port frames carved from the game stack (`Router::frame_alloc`).
+    Frame,
+    /// x87 intrinsic calls (`Router::call_x87`).
+    X87,
+}
+
+impl Count {
+    /// Every counter with its name in the harness's `calls` reply.
+    pub const ALL: [(Self, &'static str); 16] = [
+        (Self::Route, "route"),
+        (Self::Call, "call"),
+        (Self::PortRouted, "port_routed"),
+        (Self::PortExec, "port_exec"),
+        (Self::PortChain, "port_chain"),
+        (Self::Import, "import"),
+        (Self::Trap, "trap"),
+        (Self::Leaf, "leaf"),
+        (Self::OnStack, "on_stack"),
+        (Self::StackWords, "stack_words"),
+        (Self::Read, "read"),
+        (Self::ReadBytes, "read_bytes"),
+        (Self::Write, "write"),
+        (Self::WriteBytes, "write_bytes"),
+        (Self::Frame, "frame"),
+        (Self::X87, "x87"),
+    ];
+}
+
 /// One host entry as read back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Frame {
@@ -69,9 +133,26 @@ pub struct Spot {
     /// Inside `emu_start` (after the instance's set-up): only then may
     /// another thread stop its emulator (`TerminateThread`, the watchdog).
     pub emulating: AtomicBool,
+    /// The call and memory path's counters ([`Count`]), written by the
+    /// owning thread alone.
+    counts: [AtomicU64; Count::ALL.len()],
 }
 
 impl Spot {
+    /// Adds `n` to a counter (the owning thread: a load and a store, no
+    /// locked instruction).
+    #[inline]
+    pub fn count(&self, what: Count, n: u64) {
+        let c = &self.counts[what as usize];
+        c.store(c.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed);
+    }
+
+    /// The counters so far, in [`Count::ALL`]'s order (any thread).
+    #[must_use]
+    pub fn counts(&self) -> [u64; Count::ALL.len()] {
+        std::array::from_fn(|i| self.counts[i].load(Ordering::Relaxed))
+    }
+
     /// A thread's spot.
     #[must_use]
     pub fn new(id: u32, stack: (u32, u32)) -> Self {
@@ -82,6 +163,7 @@ impl Spot {
             frames: std::array::from_fn(|_| (AtomicU64::new(0), AtomicU32::new(0))),
             last_esp: AtomicU32::new(0),
             emulating: AtomicBool::new(false),
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 

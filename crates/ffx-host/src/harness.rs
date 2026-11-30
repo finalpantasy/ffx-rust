@@ -1497,6 +1497,9 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
         }
         // host time per update and per flip since the last `timing`
         "timing" => Ok(format!("ok {}", shared.clock.timing())),
+        // each thread's call and memory path counters since its start
+        // (`exec::spot::Count`)
+        "calls" => Ok(format!("ok {}", shared.calls())),
         "pacing" => match words.as_slice() {
             ["pacing", "start"] => {
                 let mode = shared.clock.pacing.start(shared.clock.is_real())?;

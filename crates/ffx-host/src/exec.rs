@@ -28,6 +28,8 @@
 //! (docs/host.md, "Without Unicorn").
 
 mod cpu;
+#[cfg(all(test, not(feature = "dev-unicorn")))]
+mod fastpath_tests;
 pub mod seh;
 pub mod spot;
 
@@ -1035,6 +1037,41 @@ impl Shared {
         self.table.get(at).map(|e| e.name)
     }
 
+    /// Every live thread's call and memory counters ([`spot::Count`]) as
+    /// `name value` pairs for the harness's `calls`: `main.` for the main
+    /// thread's, `t<id>.` for another's, whose `t<id>.start` names its
+    /// outermost host entry (the render thread's is its thread function).
+    #[must_use]
+    pub fn calls(&self) -> String {
+        use std::fmt::Write as _;
+        let spots = self.spots.lock().map(|s| s.clone()).unwrap_or_default();
+        let mut out = format!("threads {}", spots.len());
+        for s in spots {
+            let who = if s.id == MAIN_THREAD {
+                "main".to_string()
+            } else {
+                format!("t{:x}", s.id)
+            };
+            if s.id != MAIN_THREAD {
+                let start = s.frames().0.first().map_or_else(
+                    || "-".to_string(),
+                    |f| match f.kind {
+                        spot::Kind::Port => self
+                            .port_name(f.what)
+                            .map_or_else(|| format!("{:#x}", f.what), str::to_string),
+                        spot::Kind::Import => format!("import{}", f.what),
+                        spot::Kind::Trap => format!("trap{:#x}", f.what),
+                    },
+                );
+                let _ = write!(out, " {who}.start {start}");
+            }
+            for ((_, name), n) in spot::Count::ALL.iter().zip(s.counts()) {
+                let _ = write!(out, " {who}.{name} {n}");
+            }
+        }
+        out
+    }
+
     /// The host entries a thread is in (its spot), innermost first, by
     /// name (ports and traps by `ffx.sym`/the overlay, imports by
     /// `DLL!name`): the caller chain of an unported address, or where a
@@ -1968,6 +2005,7 @@ impl Exec {
         if self.halted() {
             return Err(Error::Stopped);
         }
+        self.spot.count(spot::Count::Call, 1);
         // a port's address first: one lookup for the common case (m5-perf1)
         let (addr, port) = match self.shared.table.get(addr) {
             Some(&e) => (addr, Some(e)),
@@ -1979,6 +2017,7 @@ impl Exec {
         let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
         let r = if let Some(entry) = port {
             *self.stats.ports.entry(addr).or_default() += 1;
+            self.spot.count(port_count(entry.port), 1);
             self.spot.enter(spot::Kind::Port, addr, esp);
             let ret = if args.slots == 0 && matches!(entry.port, Port::Routed(_)) {
                 self.run_port_from_rust(entry, args)
@@ -1998,6 +2037,7 @@ impl Exec {
                 .imports
                 .bound(i)
                 .is_some_and(|b| b.name.ends_with("!RaiseException"));
+            self.spot.count(spot::Count::Import, 1);
             self.spot.enter(
                 spot::Kind::Import,
                 u32::try_from(i).unwrap_or(u32::MAX),
@@ -2018,6 +2058,7 @@ impl Exec {
             self.spot.leave();
             r
         } else if let Some(t) = self.shared.trap(addr) {
+            self.spot.count(spot::Count::Trap, 1);
             self.spot.enter(spot::Kind::Trap, addr, esp);
             let ret = (t.run)(self, t.tag, args);
             self.spot.leave();
@@ -2034,6 +2075,7 @@ impl Exec {
             .flatten()
         {
             self.stats.leaf_calls += 1;
+            self.spot.count(spot::Count::Leaf, 1);
             let first = args.stack.first().copied().unwrap_or(0);
             Ok(crate::leaf::run(&self.mem(), leaf, args.ecx, first))
         } else if let Some(target) = self
@@ -2045,6 +2087,7 @@ impl Exec {
         {
             // `*out = target(a)`: the call, then the store (m5-wp5e)
             self.stats.leaf_calls += 1;
+            self.spot.count(spot::Count::Leaf, 1);
             let a = args.stack.first().copied().unwrap_or(0);
             let out = args.stack.get(1).copied().unwrap_or(0);
             let inner = Args {
@@ -2085,6 +2128,8 @@ impl Exec {
     pub fn call_original(&mut self, addr: u32, conv: Conv, args: &Args) -> Result<Ret> {
         if let Some(entry) = self.shared.table.wrapped_port(addr).copied() {
             *self.stats.ports.entry(addr).or_default() += 1;
+            self.spot.count(spot::Count::Call, 1);
+            self.spot.count(port_count(entry.port), 1);
             let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
             self.spot.enter(spot::Kind::Port, addr, esp);
             let ret = if args.slots == 0 && matches!(entry.port, Port::Routed(_)) {
@@ -2637,6 +2682,8 @@ impl Exec {
         if base < self.stack.0 + 0x1000 {
             return Err(Error::StackOverflow(base));
         }
+        self.spot.count(spot::Count::OnStack, 1);
+        self.spot.count(spot::Count::StackWords, u64::from(words));
         let mut mem = self.mem();
         for (i, &w) in (0u32..).zip(&args.stack) {
             ffx_bridge::Mem::write(&mut mem, base + 4 * i, w);
@@ -3572,6 +3619,15 @@ fn watched(name: &str) -> bool {
     !w.is_empty() && w.iter().any(|n| n == name)
 }
 
+/// Which counter a call to a port of this kind adds to.
+const fn port_count(port: Port) -> spot::Count {
+    match port {
+        Port::Routed(_) => spot::Count::PortRouted,
+        Port::Exec(_) => spot::Count::PortExec,
+        Port::Chain(_) => spot::Count::PortChain,
+    }
+}
+
 /// The payload [`Exec::run_port`] catches: the thread was halted while a
 /// routed port ran.
 pub(crate) struct Halted;
@@ -3594,6 +3650,7 @@ impl ffx_bridge::route::Router for Exec {
         float: ffx_bridge::route::Float,
     ) -> ffx_bridge::route::Raw {
         use ffx_bridge::route::{Float, Raw};
+        self.spot.count(spot::Count::Route, 1);
         // (Exec::call resolves thunks itself; the emulator's check below
         // needs the target)
         #[cfg(feature = "dev-unicorn")]
@@ -3630,6 +3687,7 @@ impl ffx_bridge::route::Router for Exec {
 
     fn call_x87(&mut self, addr: u32, st: &[f64], float: ffx_bridge::route::Float) -> f64 {
         use ffx_bridge::route::Float;
+        self.spot.count(spot::Count::X87, 1);
         // an intrinsic with a Rust side (through its thunk or its slot's
         // stub): no emulator
         let target = self.shared.thunk(addr).unwrap_or(addr);
@@ -3648,10 +3706,14 @@ impl ffx_bridge::route::Router for Exec {
     }
 
     fn read_bytes(&mut self, addr: u32, out: &mut [u8]) {
+        self.spot.count(spot::Count::Read, 1);
+        self.spot.count(spot::Count::ReadBytes, out.len() as u64);
         self.shared.arena.read_bytes(addr, out);
     }
 
     fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+        self.spot.count(spot::Count::Write, 1);
+        self.spot.count(spot::Count::WriteBytes, data.len() as u64);
         self.shared.arena.write_bytes(addr, data);
     }
 
@@ -3676,6 +3738,7 @@ impl ffx_bridge::route::Router for Exec {
         if at < self.stack.0 + 0x1000 || at > esp {
             return 0;
         }
+        self.spot.count(spot::Count::Frame, 1);
         let mut mem = self.mem();
         ffx_bridge::Mem::write_bytes(&mut mem, at, &vec![0; (esp - at) as usize]);
         if self.uc.reg_write(RegisterX86::ESP, u64::from(at)).is_err() {
