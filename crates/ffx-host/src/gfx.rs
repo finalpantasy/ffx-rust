@@ -779,6 +779,13 @@ impl Gfx {
     pub fn new(e: &Exec, config: Config, desc: SwapChainDesc, flags: u32) -> crate::Result<Self> {
         let backend: Box<dyn Backend> = match config.backend {
             Choice::Null => Box::new(Null::default()),
+            // VR runs on the wgpu back end's Vulkan (crate::xr): on Windows,
+            // a run that asked for it gets that instead of the D3D11 device
+            Choice::Default
+                if cfg!(all(windows, feature = "xr")) && crate::xr::requested().is_some() =>
+            {
+                wgpu_backend(crate::platform::get().gfx_window())
+            }
             Choice::Default => crate::platform::get().graphics(),
             Choice::Wgpu => wgpu_backend(crate::platform::get().gfx_window()),
         };

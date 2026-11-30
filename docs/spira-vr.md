@@ -74,6 +74,8 @@ may run before or after.
 `crates/ffx-host/src/xr.rs` (shared state), `crates/ffx-host/src/gfx/wgpu/xr.rs` (the session),
 feature `xr`:
 
+- **The back end:** VR runs on the wgpu back end's Vulkan; on Windows a run that asked for VR gets
+  it instead of the D3D11 device (other back ends report VR unavailable).
 - **The device:** asked for before the boot (`Xr.Request` in the mod's `Load`), the wgpu back end
   makes its Vulkan instance and device through the runtime (`XR_KHR_vulkan_enable2`) with the
   extensions wgpu-hal wants, and wraps them in wgpu (`Instance::from_raw`, `device_from_raw`,
