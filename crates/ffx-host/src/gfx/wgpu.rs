@@ -327,7 +327,7 @@ struct Linked {
     vertex_id: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 struct PipelineKey {
     linked: u64,
     layout: u32,
@@ -665,6 +665,8 @@ pub struct Wgpu {
     samplers: HashMap<(u32, bool), (Arc<w::Sampler>, u64)>,
     dummies: HashMap<(u8, u8), (Arc<w::TextureView>, u64)>,
     bind_groups: HashMap<BindKey, Arc<w::BindGroup>>,
+    /// The key of the pipeline being looked up ([`Wgpu::pipeline`]).
+    pipeline_key: PipelineKey,
     /// The key of the group being looked up ([`Wgpu::bind_group`]).
     bind_key: BindKey,
     /// Float copies of depth textures read as float textures: texture
@@ -720,6 +722,7 @@ impl Wgpu {
             samplers: HashMap::new(),
             dummies: HashMap::new(),
             bind_groups: HashMap::new(),
+            pipeline_key: PipelineKey::default(),
             bind_key: BindKey::default(),
             depth_copies: HashMap::new(),
             depth_to_float: HashMap::new(),
@@ -1890,6 +1893,38 @@ impl Wgpu {
         samples: u32,
         indexed: bool,
     ) -> Option<Arc<w::RenderPipeline>> {
+        // the pipeline made before, by its key: the key is of interned
+        // numbers, built in the one kept for it, and the descriptions
+        // are read only for a pipeline not made yet (below)
+        if let Some(topology) = formats::topology(self.bound.topology) {
+            let b = &self.bound;
+            let strip = matches!(
+                topology,
+                w::PrimitiveTopology::TriangleStrip | w::PrimitiveTopology::LineStrip
+            ) && indexed;
+            let mut key = std::mem::take(&mut self.pipeline_key);
+            key.linked = linked.serial;
+            key.layout = match self.objects.get(&b.layout) {
+                Some(Obj::Layout(_, k)) => *k,
+                _ => 0,
+            };
+            key.strides = strides;
+            key.topology = b.topology;
+            key.strip_index = strip.then_some(b.index.1);
+            key.blend = self.state(b.blend, StateKind::Blend).map_or(0, |s| s.1);
+            key.depth = self.state(b.depth, StateKind::Depth).map_or(0, |s| s.1);
+            key.raster = self.state(b.raster, StateKind::Raster).map_or(0, |s| s.1);
+            key.sample_mask = b.sample_mask;
+            key.colors.clear();
+            key.colors.extend_from_slice(colors);
+            key.depth_format = depth_format;
+            key.samples = samples;
+            let made = self.pipelines.get(&key).cloned();
+            self.pipeline_key = key;
+            if let Some(p) = made {
+                return p;
+            }
+        }
         let b = self.bound.clone();
         let blend = self
             .state(b.blend, StateKind::Blend)
@@ -2132,13 +2167,13 @@ impl Wgpu {
     }
 
     fn sampler(&mut self, id: u32, comparison: bool) -> Option<(Arc<w::Sampler>, u64)> {
-        let (desc, key) = match self.state(id, StateKind::Sampler) {
-            Some((d, k)) => (Some(d.to_vec()), k),
-            None => (None, 0),
-        };
+        let key = self.state(id, StateKind::Sampler).map_or(0, |s| s.1);
         if let Some(s) = self.samplers.get(&(key, comparison)) {
             return Some(s.clone());
         }
+        let desc = self
+            .state(id, StateKind::Sampler)
+            .map(|(d, _)| d.to_vec());
         let device = self.device()?.clone();
         let sd = match &desc {
             Some(d) => {
