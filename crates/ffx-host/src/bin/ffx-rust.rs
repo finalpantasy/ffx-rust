@@ -240,8 +240,8 @@ fn run() -> ExitCode {
     let t = Instant::now();
     let mut table = ffx_host::ports::table();
     // the mods (docs/mods.md): beside this program and in the game
-    // folder; a player's run takes the enabled ones, other runs only
-    // those FFX_MODS names
+    // folder. The Windows launch wrapper passes paths and a budget, so
+    // it marks its child to use the same mod defaults as a direct start.
     let mut mod_roots: Vec<PathBuf> = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("mods")))
@@ -250,7 +250,10 @@ fn run() -> ExitCode {
     if !mod_roots.contains(&game.join("mods")) {
         mod_roots.push(game.join("mods"));
     }
-    let selection = ffx_host::mods::Selection::from_env(player && replay.is_none());
+    let launcher_defaults = std::env::var_os("FFX_LAUNCH_DEFAULT_MODS").is_some_and(|v| v == "1");
+    let selection = ffx_host::mods::Selection::from_env(
+        (player || launcher_defaults) && !harness && replay.is_none(),
+    );
     // mods.toml and the mods' settings beside GameSetting.ini
     let settings = opts.documents.as_deref().map(|d| {
         let sq = ffx_host::files::child(d, "SQUARE ENIX");
