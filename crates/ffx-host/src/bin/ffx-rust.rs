@@ -300,19 +300,6 @@ fn run() -> ExitCode {
         exec.stop_at(s);
     }
     exec.set_budget(budget);
-    // the audio capture: `--audio-wav`, or the harness's `FFX_AUDIO_WAV`
-    // (a Windows path, as `tools/run-game.sh` passes it), with its marks
-    // file beside it (docs/harness.md, "Audio capture")
-    let audio_wav = audio_wav.or_else(|| {
-        std::env::var_os("FFX_AUDIO_WAV")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
-    if let Some(w) = &audio_wav
-        && let Err(e) = exec.shared().audio.capture(w)
-    {
-        eprintln!("audio capture {}: {e}", w.display());
-    }
     if let Some(p) = &replay {
         match std::fs::read_to_string(p) {
             Ok(text) => {
@@ -328,6 +315,19 @@ fn run() -> ExitCode {
             }
         }
     }
+    // the audio capture: `--audio-wav`, or the harness's `FFX_AUDIO_WAV`
+    // (a Windows path, as `tools/run-game.sh` passes it), with its marks
+    // file beside it (docs/harness.md, "Audio capture")
+    let audio_wav = audio_wav.or_else(|| {
+        std::env::var_os("FFX_AUDIO_WAV")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(w) = &audio_wav
+        && let Err(e) = exec.shared().audio.capture(w)
+    {
+        eprintln!("audio capture {}: {e}", w.display());
+    }
     exec.set_lenient(lenient);
     if count && let Err(e) = exec.count_instructions() {
         eprintln!("count: {e}");
@@ -337,6 +337,9 @@ fn run() -> ExitCode {
         Err(e) => format!("error: {e}"),
     };
     exec.join_threads(Duration::from_secs(2));
+    if let Err(e) = exec.shared().audio.finish() {
+        eprintln!("audio capture: {e}");
+    }
     let syms = ffx_host::report::Symbols::read(&sym);
     println!("{}", ffx_host::report::text(&exec, &syms, &outcome));
     print!("{}", ffx_host::gfx::report(&exec));

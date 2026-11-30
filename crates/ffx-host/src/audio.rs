@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -281,7 +281,6 @@ struct State {
     due: Vec<(u32, u32)>,
     /// The feeder mixes ([`feeder`]), not `EventSystem::update`.
     fed: bool,
-    wav: Option<std::fs::File>,
     /// Blocks mixed.
     updates: u64,
     /// The project and group vtables (arena), once made.
@@ -316,8 +315,9 @@ impl State {
 #[derive(Default)]
 pub struct Audio {
     state: Mutex<Option<State>>,
-    /// Where the mix goes (`--audio-wav`), set before the run.
-    pub wav: Mutex<Option<std::path::PathBuf>>,
+    /// The capture file is separate from `state`: finishing it must not
+    /// wait for the mixer, whose lock can span guest work.
+    wav_capture: Mutex<Option<WavCapture>>,
     /// `<wav>.marks` ([`Audio::capture`]): where the harness's
     /// `audiomark`s fall in the WAV.
     marks: Mutex<Option<std::fs::File>>,
@@ -341,19 +341,74 @@ impl Audio {
     /// Call before the run.
     ///
     /// # Errors
-    /// When the marks file can't be made.
+    /// When the WAV or marks file can't be made.
     pub fn capture(&self, wav: &std::path::Path) -> std::io::Result<()> {
-        if let Ok(mut w) = self.wav.lock() {
-            *w = Some(wav.to_owned());
-        }
+        self.finish()?;
+        let writer = WavCapture::create(wav)?;
         let mut name = wav.as_os_str().to_owned();
         name.push(".marks");
         let mut f = std::fs::File::create(std::path::PathBuf::from(name))?;
         f.write_all(marks_header(&wav.display().to_string()).as_bytes())?;
-        if let Ok(mut m) = self.marks.lock() {
-            *m = Some(f);
+        let mut marks = self
+            .marks
+            .lock()
+            .map_err(|_| std::io::Error::other("audio marks lock poisoned"))?;
+        let mut capture = self
+            .wav_capture
+            .lock()
+            .map_err(|_| std::io::Error::other("audio capture writer lock poisoned"))?;
+        *marks = Some(f);
+        *capture = Some(writer);
+        Ok(())
+    }
+
+    /// Finalizes and closes the capture file. Repeated calls are harmless.
+    ///
+    /// This takes only the capture-writer lock, never the mixer-state lock.
+    pub fn finish(&self) -> std::io::Result<()> {
+        let writer = self
+            .wav_capture
+            .lock()
+            .map_err(|_| std::io::Error::other("audio capture writer lock poisoned"))?
+            .take();
+        if let Some(writer) = writer {
+            let path = writer.path.clone();
+            writer
+                .finish()
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         }
         Ok(())
+    }
+
+    /// Serializes a mixed block to the dedicated capture sink. Write
+    /// failures are noted once and leave it available to finalize the PCM
+    /// that did reach disk.
+    fn write_capture(&self, samples: &[f32]) -> bool {
+        let Ok(mut capture) = self.wav_capture.lock() else {
+            crate::log::note("audio capture: WAV writer lock poisoned");
+            return false;
+        };
+        let Some(writer) = capture.as_mut() else {
+            return false;
+        };
+        if writer.write_failed {
+            return true;
+        }
+        if let Err(e) = writer.write_samples(samples) {
+            writer.write_failed = true;
+            if !writer.write_error_logged {
+                crate::log::note(&format!("audio capture {}: {e}", writer.path.display()));
+                writer.write_error_logged = true;
+            }
+        }
+        true
+    }
+
+    fn captures_wav(&self) -> bool {
+        self.wav_capture
+            .lock()
+            .ok()
+            .is_some_and(|capture| capture.is_some())
     }
 
     /// The harness's `audiomark <name>` at `frame` (the main thread held at
@@ -404,14 +459,7 @@ fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
     let mut guard = shared.audio.state.lock().ok()?;
     if guard.is_none() {
         let files = Arc::new(Mutex::new(GameFiles::default()));
-        let wav = shared
-            .audio
-            .wav
-            .lock()
-            .ok()
-            .and_then(|w| w.clone())
-            .and_then(|p| wav_file(&p));
-        let device = start_device(wav.is_some());
+        let device = start_device(shared.audio.captures_wav());
         let fed = device && e.shared().clock.is_real();
         if fed {
             let weak = Arc::downgrade(&shared);
@@ -437,7 +485,6 @@ fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
             reads: 0,
             due: Vec::new(),
             fed,
-            wav,
             updates: 0,
             project_vt: 0,
             group_vt: 0,
@@ -473,25 +520,102 @@ fn mark_reply(frame: u32, blocks: u64, late: u32) -> String {
     )
 }
 
-/// A WAV file in FMOD's writer format: float, 2 channels, 48 kHz, sizes 0.
-fn wav_file(p: &std::path::Path) -> Option<std::fs::File> {
-    let mut f = std::fs::File::create(p).ok()?;
-    let mut h = Vec::new();
-    h.extend_from_slice(b"RIFF");
-    h.extend_from_slice(&0x38u32.to_le_bytes());
-    h.extend_from_slice(b"WAVEfmt ");
-    h.extend_from_slice(&0x28u32.to_le_bytes());
-    h.extend_from_slice(&3u16.to_le_bytes());
-    h.extend_from_slice(&2u16.to_le_bytes());
-    h.extend_from_slice(&48_000u32.to_le_bytes());
-    h.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
-    h.extend_from_slice(&8u16.to_le_bytes());
-    h.extend_from_slice(&32u16.to_le_bytes());
-    h.extend_from_slice(&[0u8; 24]);
-    h.extend_from_slice(b"data");
-    h.extend_from_slice(&0u32.to_le_bytes());
-    f.write_all(&h).ok()?;
-    Some(f)
+const WAV_HEADER_BYTES: u64 = 0x44;
+const WAV_RIFF_OVERHEAD: u64 = WAV_HEADER_BYTES - 8;
+
+struct WavCapture {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    write_failed: bool,
+    write_error_logged: bool,
+}
+
+impl WavCapture {
+    /// Makes an empty FMOD-format float WAV: stereo, 48 kHz, with a
+    /// 40-byte fmt chunk and correctly sized empty RIFF/data chunks.
+    fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        let mut file = std::fs::File::create(path)?;
+        let (riff_size, data_size) = wav_sizes(0)?;
+        let mut h = Vec::new();
+        h.extend_from_slice(b"RIFF");
+        h.extend_from_slice(&riff_size.to_le_bytes());
+        h.extend_from_slice(b"WAVEfmt ");
+        h.extend_from_slice(&0x28u32.to_le_bytes());
+        h.extend_from_slice(&3u16.to_le_bytes());
+        h.extend_from_slice(&2u16.to_le_bytes());
+        h.extend_from_slice(&48_000u32.to_le_bytes());
+        h.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+        h.extend_from_slice(&8u16.to_le_bytes());
+        h.extend_from_slice(&32u16.to_le_bytes());
+        h.extend_from_slice(&[0u8; 24]);
+        h.extend_from_slice(b"data");
+        h.extend_from_slice(&data_size.to_le_bytes());
+        file.write_all(&h)?;
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            write_failed: false,
+            write_error_logged: false,
+        })
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> std::io::Result<()> {
+        let capacity = samples
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(wav_size_error)?;
+        let written = self.file.stream_position()?;
+        let data_bytes = written
+            .checked_sub(WAV_HEADER_BYTES)
+            .ok_or_else(wav_size_error)?;
+        let bytes_to_write = u64::try_from(capacity).map_err(|_| wav_size_error())?;
+        let new_size = data_bytes
+            .checked_add(bytes_to_write)
+            .ok_or_else(wav_size_error)?;
+        let _ = wav_sizes(new_size)?;
+
+        let mut bytes = Vec::with_capacity(capacity);
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        self.file.write_all(&bytes)
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        let file_bytes = self.file.seek(SeekFrom::End(0))?;
+        let data_bytes = file_bytes
+            .checked_sub(WAV_HEADER_BYTES)
+            .ok_or_else(wav_size_error)?;
+        // Stereo float samples form 8-byte frames. A failed write may leave
+        // a partial final frame; discard it before writing the header sizes.
+        let data_bytes = data_bytes - data_bytes % 8;
+        let final_bytes = WAV_HEADER_BYTES
+            .checked_add(data_bytes)
+            .ok_or_else(wav_size_error)?;
+        let (riff_size, data_size) = wav_sizes(data_bytes)?;
+        self.file.set_len(final_bytes)?;
+        self.file.seek(SeekFrom::Start(4))?;
+        self.file.write_all(&riff_size.to_le_bytes())?;
+        self.file.seek(SeekFrom::Start(WAV_HEADER_BYTES - 4))?;
+        self.file.write_all(&data_size.to_le_bytes())?;
+        self.file.flush()
+    }
+}
+
+fn wav_sizes(data_bytes: u64) -> std::io::Result<(u32, u32)> {
+    let data_size = u32::try_from(data_bytes).map_err(|_| wav_size_error())?;
+    let riff_size = data_bytes
+        .checked_add(WAV_RIFF_OVERHEAD)
+        .and_then(|size| u32::try_from(size).ok())
+        .ok_or_else(wav_size_error)?;
+    Ok((riff_size, data_size))
+}
+
+fn wav_size_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "WAV capture exceeds 32-bit RIFF size",
+    )
 }
 
 fn put<T: ffx_bridge::Value>(e: &Exec, p: u32, v: T) {
@@ -688,15 +812,13 @@ fn ok(_: &mut Exec, _: &Args) -> Ret {
 /// With the feeder ([`feeder`]) it mixes nothing: the callbacks and movie
 /// reads of the blocks the feeder mixed since the last one.
 fn event_system_update(e: &mut Exec, _: &Args) -> Ret {
+    let shared = Arc::clone(e.shared());
     let mut fed = false;
     let due = with(e, |s| {
         fed = s.fed;
         if !s.fed {
             let block = mix_block(s);
-            if let Some(f) = s.wav.as_mut() {
-                let bytes: Vec<u8> = block.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = f.write_all(&bytes);
-            } else {
+            if !shared.audio.write_capture(&block) {
                 crate::platform::get().audio_push(&block);
             }
         }
@@ -1409,7 +1531,6 @@ mod tests {
         let wav = dir.join("x.wav");
         let a = Audio::default();
         a.capture(&wav).unwrap();
-        assert_eq!(a.wav.lock().unwrap().as_deref(), Some(wav.as_path()));
         a.blocks.store(3, Ordering::Release);
         assert_eq!(
             a.mark("start", 5, true, 0),
@@ -1426,12 +1547,51 @@ mod tests {
             "mark start frame 5 sample 4800 updates 3 free 0 late 0 turns true"
         );
         assert_eq!(lines[3], "late frame 6");
-        // the WAV itself: FMOD's writer header, 0x44 bytes before the data
-        drop(wav_file(&wav).unwrap());
+        // The empty WAV has FMOD's 0x44-byte header with correct RIFF sizes.
+        a.finish().unwrap();
+        a.finish().unwrap();
         let h = std::fs::read(&wav).unwrap();
         assert_eq!(h.len(), 0x44);
         assert_eq!(&h[0x3c..0x40], b"data");
+        assert_eq!(&h[4..8], &0x3cu32.to_le_bytes());
+        assert_eq!(&h[0x40..0x44], &0u32.to_le_bytes());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capture_finalizes_pcm_after_a_partial_write_failure() {
+        let dir = std::env::temp_dir().join(format!("ffx-host-wav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("x.wav");
+        let a = Audio::default();
+        a.capture(&wav).unwrap();
+        let samples = [0.25f32, -0.5];
+        a.write_capture(&samples);
+        a.write_capture(&[0.75]);
+        // Simulate an I/O failure after half of the last stereo frame.
+        a.wav_capture.lock().unwrap().as_mut().unwrap().write_failed = true;
+        a.write_capture(&[0.5, 0.5]);
+        a.finish().unwrap();
+        a.finish().unwrap();
+
+        let h = std::fs::read(&wav).unwrap();
+        assert_eq!(h.len(), 0x44 + samples.len() * 4);
+        assert_eq!(&h[4..8], &(0x3cu32 + 8).to_le_bytes());
+        assert_eq!(&h[0x40..0x44], &8u32.to_le_bytes());
+        let expected: Vec<_> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(&h[0x44..], expected.as_slice());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wav_sizes_guard_32_bit_riff_overflow() {
+        let max_data = u64::from(u32::MAX) - WAV_RIFF_OVERHEAD;
+        assert_eq!(wav_sizes(0).unwrap(), (0x3c, 0));
+        assert_eq!(
+            wav_sizes(max_data).unwrap(),
+            (u32::MAX, u32::try_from(max_data).unwrap())
+        );
+        assert!(wav_sizes(max_data + 1).is_err());
     }
 
     #[test]
