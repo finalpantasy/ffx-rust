@@ -201,6 +201,15 @@ pub trait Router {
     fn frame_alloc(&mut self, bytes: u32) -> u32;
     /// Releases the frame at `at` and every one allocated after it.
     fn frame_free(&mut self, at: u32);
+    /// Runs `run` on `args` with their stack words on the router's game
+    /// stack and `slots` their address there, as a call from the game
+    /// leaves them: for a shim that takes its caller's argument slots
+    /// (`ported!`'s `; slots`) when Rust calls it (`args.slots` 0).
+    /// `None` from a router without a game stack: the shim then runs on
+    /// `args` as they are.
+    fn with_slots(&mut self, _args: &Args, _run: fn(&Args) -> Ret) -> Option<Ret> {
+        None
+    }
     /// The router's game memory in place, when it has it so ([`MemView`]):
     /// [`crate::RawMem`] then reads and writes what lies in one mapped
     /// page without a call, and comes to [`Router::read_bytes`] and
@@ -383,6 +392,12 @@ pub fn with<R>(f: impl FnOnce(&mut (dyn Router + 'static)) -> R) -> Option<R> {
     // it is set; calls nest, so this borrow ends before the router's own
     // frame resumes.
     Some(f(unsafe { &mut *p.as_ptr() }))
+}
+
+/// [`Router::with_slots`] on this thread's router; `None` without one or
+/// from one without a game stack.
+pub fn with_slots(args: &Args, run: fn(&Args) -> Ret) -> Option<Ret> {
+    with(|r| r.with_slots(args, run)).flatten()
 }
 
 /// The primitive call: `addr` with `stack` words, `ecx`/`edx` as `conv`

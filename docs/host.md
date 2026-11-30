@@ -322,13 +322,19 @@ route calls.
 Two rules make routed ports behave like the hooked game's (found merging
 the table with the multi-threaded boot, 2026-10-29):
 
-- **A call from Rust puts its words on the game stack.** When a port
-  calls another port (`Exec::call` with `Args::slots` 0), the words are
-  written below the current frame first, with a return-address word, and
-  the callee gets their address as its `slots`, as a call from the game
-  would. Without it `Phyre_PhyrePrintf`'s `va_list` (`slots + 8`) read
-  address 8: the loader thread faulted inside `_vsnprintf` and the boot
-  never presented a frame.
+- **A shim that takes its caller's slots finds its words on the game
+  stack.** When Rust calls a port (`Exec::call` with `Args::slots` 0)
+  whose shim takes `slots` (`ported!`'s `; slots`), the shim asks the
+  router for them (`Router::with_slots`, which is `Exec::on_game_stack`):
+  the words are written below the current frame, with a return-address
+  word, and the shim runs with their address as its `slots`, as a call
+  from the game would leave them. Without it `Phyre_PhyrePrintf`'s
+  `va_list` (`slots + 8`) read address 8: the loader thread faulted
+  inside `_vsnprintf` and the boot never presented a frame. The other
+  shims can't see the game stack, so they run on the words as they are
+  (until 2026-11-30 every port called from Rust got its words written
+  there, at every call). An import called from Rust with words still
+  gets them there (`wsprintfW` reads its varargs through `slots`).
 - **A halted thread unwinds its routed ports.** A port can't see a stop:
   its calls just return 0, and a port that polls in a loop spins forever
   after the budget or a failure. Once the thread is halted, the router

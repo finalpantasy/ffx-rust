@@ -1496,6 +1496,10 @@ pub struct Exec {
     /// The ports' stack frames (`StackFrame`) on the game stack: each
     /// frame's address and the `esp` below which it was carved.
     frames: Vec<(u32, u32)>,
+    /// Why [`ffx_bridge::route::Router::with_slots`] could not put a
+    /// shim's words on the game stack (the shim did not run): the error of
+    /// the call that entered it ([`Exec::run_port_from_rust`]).
+    slots_error: Option<Error>,
     /// Word buffers kept from earlier [`Exec::on_game_stack`] calls, for
     /// the copy of the arguments that carries `slots` (no allocation per
     /// call).
@@ -1608,6 +1612,7 @@ impl Exec {
             seh: seh::State::default(),
             scratch: [0; 4],
             frames: Vec::new(),
+            slots_error: None,
             spare_words: Vec::new(),
             #[cfg(test)]
             reference: false,
@@ -2642,6 +2647,13 @@ impl Exec {
                 };
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args)));
                 drop(router);
+                if r.is_err()
+                    && let Some(esp) = esp
+                {
+                    // an unwound shim that had its words on the game
+                    // stack (`with_slots`) left `esp` below them
+                    let _ = self.uc.reg_write(RegisterX86::ESP, esp);
+                }
                 match r {
                     Ok(ret) => ret,
                     Err(p) if p.is::<Halted>() => Ret::VOID,
@@ -2670,13 +2682,25 @@ impl Exec {
         ret
     }
 
-    /// [`Exec::run_port`] for a call from Rust (`args.slots` 0): the words
-    /// are written to the game stack below the current frame first, as a
-    /// caller in the game would have pushed them, so a shim that reads its
-    /// caller's argument slots (a varargs `printf` reads its `va_list`
-    /// there) finds them in the arena.
+    /// [`Exec::run_port`] of a `ported!` port for a call from Rust
+    /// (`args.slots` 0). A shim that reads its caller's argument slots (a
+    /// varargs `printf` reads its `va_list` there) must find the words in
+    /// the arena, as a caller in the game would have pushed them: such a
+    /// shim (`ported!`'s `; slots`) asks for them itself
+    /// ([`ffx_bridge::route::Router::with_slots`], which is
+    /// [`Exec::on_game_stack`]), so the other ports, which can't see the
+    /// game stack, run on the words as they are. Before, every port got
+    /// them written there at every call.
+    ///
+    /// # Errors
+    /// When the words don't fit the game stack (the shim did not run).
     fn run_port_from_rust(&mut self, entry: Entry, args: &Args) -> Result<Ret> {
-        self.on_game_stack(args, |e, a| e.run_port(entry, a))
+        #[cfg(test)]
+        if self.reference {
+            return self.on_game_stack(args, |e, a| e.run_port(entry, a));
+        }
+        let ret = self.run_port(entry, args);
+        self.slots_error.take().map_or(Ok(ret), Err)
     }
 
     /// Runs `run` with `args`' words on the game stack below the current
@@ -3819,6 +3843,18 @@ impl ffx_bridge::route::Router for Exec {
             let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
             if top == at {
                 break;
+            }
+        }
+    }
+
+    fn with_slots(&mut self, args: &Args, run: fn(&Args) -> Ret) -> Option<Ret> {
+        match self.on_game_stack(args, |_, on_stack| run(on_stack)) {
+            Ok(ret) => Some(ret),
+            // no room for the words: the shim does not run, and the call
+            // that entered it fails (`Exec::run_port_from_rust`)
+            Err(e) => {
+                self.slots_error = Some(e);
+                Some(Ret::VOID)
             }
         }
     }
