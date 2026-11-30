@@ -51,7 +51,8 @@ ffx-rust/
   (they apply at once and are saved in `settings.toml`), and whether it
   runs from the next start (`mods.toml`). F8 closes it again. Mods may
   show text in the screen's corners (FPS unlock's fps counter, top right).
-- `FFX_NO_MODS=1` starts the game without any mod. Under the test
+- Both packaged Windows launch paths load enabled mods by default.
+  `FFX_NO_MODS=1` starts the game without any mod. Under the test
   harness and in replays no mod runs unless `FFX_MODS` names it.
 
 ## `mod.toml`
