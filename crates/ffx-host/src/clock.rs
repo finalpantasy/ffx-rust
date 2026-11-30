@@ -210,6 +210,7 @@ pub struct Clock {
     /// ([`Clock::timing`]).
     update_time: Timing,
     flip_time: Timing,
+    pub(crate) pacing: crate::pacing::Pacing,
     /// Host time the main thread spends blocked in waits (events,
     /// semaphores, mutexes, critical sections) and in `Sleep`s, and the
     /// render thread in either ([`Clock::waited`]), since `timing_from`.
@@ -739,6 +740,7 @@ fn animate(e: &mut Exec, args: &Args) -> Ret {
     let t = Instant::now();
     let r = e.call_original(0x0042_f520, Conv::Thiscall, args);
     clock(e).update_time.add(t.elapsed());
+    clock(e).pacing.record(crate::pacing::Event::Update);
     crate::hitch::end(crate::hitch::Kind::Update);
     clock(e).frame.store(frame + 1, Ordering::Release);
     r.unwrap_or(Ret::eax(0))
@@ -770,6 +772,7 @@ fn present_flip(e: &mut Exec, args: &Args) -> Ret {
         e.mem().write(at, saved);
     }
     clock(e).flip_time.add(t.elapsed());
+    clock(e).pacing.record(crate::pacing::Event::FlipReturn);
     crate::hitch::end(crate::hitch::Kind::Flip);
     crate::harness::after_present_flip();
     let c = clock(e);
