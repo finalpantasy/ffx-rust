@@ -234,6 +234,23 @@ impl Files {
     }
 }
 
+/// Whether two paths name one file, for the tests: on Windows the file
+/// system matches names without case, so [`child`] keeps a name as it was
+/// asked for and the path differs from the file's own in case only.
+#[cfg(test)]
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    let names = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    if cfg!(windows) {
+        names(a) == names(b)
+    } else {
+        a == b
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,13 +264,13 @@ mod tests {
         let mut f = Files::new(&root);
         let (p, docs) = f.resolve("C:\\FFX\\data\\movie\\intro.bik").unwrap();
         assert!(!docs);
-        assert_eq!(p, root.join("Data/Movie/Intro.BIK"));
+        assert!(same_file(&p, &root.join("Data/Movie/Intro.BIK")), "{p:?}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"x");
         assert!(f.open("data/MOVIE/intro.bik", false, 3).is_some());
         // a name that doesn't exist keeps its case (a file to be made)
-        assert_eq!(
-            f.resolve("data\\New.txt").unwrap().0,
-            root.join("Data/New.txt")
-        );
+        let new = f.resolve("data\\New.txt").unwrap().0;
+        assert!(same_file(&new, &root.join("Data/New.txt")), "{new:?}");
+        assert_eq!(new.file_name().unwrap(), "New.txt");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
