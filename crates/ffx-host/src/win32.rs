@@ -291,6 +291,10 @@ fn waited(e: &Exec, sleep: bool, t: std::time::Instant) {
 
 fn section_enter(e: &mut Exec, args: &Args) -> Ret {
     let id = e.id;
+    // free, or this thread's already: nothing waited for, nothing to time
+    if e.shared().sync.section_enter_free(a(args, 0), id) {
+        return Ret::VOID;
+    }
     let t = std::time::Instant::now();
     let entered = e.shared().sync.section_enter(a(args, 0), id);
     waited(e, false, t);
