@@ -1,7 +1,7 @@
-//! The OpenXR session of the wgpu back end (`crate::xr`, docs/spira-vr.md,
+//! The `OpenXR` session of the wgpu back end (`crate::xr`, docs/spira-vr.md,
 //! "The host's part").
 //!
-//! **The device.** OpenXR decides the GPU and how the Vulkan instance and
+//! **The device.** `OpenXR` decides the GPU and how the Vulkan instance and
 //! device are made (`XR_KHR_vulkan_enable2`): the runtime creates both with
 //! the extensions wgpu-hal asks for, and wgpu takes them over
 //! ([`open`]). Everything else in the back end is as without VR.
@@ -107,7 +107,7 @@ struct Blit {
     params: w::Buffer,
 }
 
-/// The OpenXR session.
+/// The `OpenXR` session.
 pub(super) struct Xr {
     // dropped in this order: the session's objects before the session,
     // and the session before the instance (field order)
@@ -137,7 +137,7 @@ fn fail(what: &str, e: impl std::fmt::Display) -> String {
     format!("{what}: {e}")
 }
 
-/// Makes the Vulkan instance and device through the OpenXR runtime and
+/// Makes the Vulkan instance and device through the `OpenXR` runtime and
 /// wraps them in wgpu, with `want` features where the GPU has them. Errs
 /// (with the reason) when there is no runtime, no headset or no Vulkan.
 pub(super) fn open(want: w::Features, ui_distance: f32) -> Result<Opened, String> {
@@ -404,7 +404,7 @@ pub(super) fn open(want: w::Features, ui_distance: f32) -> Result<Opened, String
     })
 }
 
-/// The tangents of an OpenXR field of view.
+/// The tangents of an `OpenXR` field of view.
 fn tangents(f: xr::Fovf) -> Tangents {
     Tangents {
         left: f.angle_left.tan(),
@@ -973,7 +973,7 @@ impl Xr {
             match (world, world_quad) {
                 // the UI alone over transparency
                 (_, Some(_)) => {
-                    self.fill(device, queue, false, &[ui_draw(Alpha::Premultiplied)])?
+                    self.fill(device, queue, false, &[ui_draw(Alpha::Premultiplied)])?;
                 }
                 // flat: the game's part of the world under the UI
                 (Some(w), None) => {
@@ -990,14 +990,16 @@ impl Xr {
                     )?;
                 }
                 // no split: the whole frame
-                (None, None) => self.fill(device, queue, false, &[ui_draw(Alpha::Opaque)])?,
+                (None, None) => {
+                    self.fill(device, queue, false, &[ui_draw(Alpha::Opaque)])?;
+                }
             }
             layers_ok.1 = true;
         }
         let forward = crate::xr::forward();
         let origin = crate::xr::origin();
         let world_pose = quad(
-            forward.mul(view.head).normalized(),
+            (forward * view.head).normalized(),
             origin,
             render,
             WORLD_DISTANCE,

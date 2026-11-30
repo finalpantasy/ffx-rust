@@ -529,7 +529,7 @@ impl Arena {
 
 /// The device and what belongs to it.
 struct Dev {
-    /// The OpenXR session (`crate::xr`; dropped before the device).
+    /// The `OpenXR` session (`crate::xr`; dropped before the device).
     #[cfg(feature = "xr")]
     xr: Option<xr::Xr>,
     adapter: w::Adapter,
@@ -3283,7 +3283,7 @@ impl Wgpu {
         true
     }
 
-    /// Whether an OpenXR session shows the frames.
+    /// Whether an `OpenXR` session shows the frames.
     fn xr_running(&self) -> bool {
         #[cfg(feature = "xr")]
         {

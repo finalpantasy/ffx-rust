@@ -357,7 +357,7 @@ pub trait Backend: Send {
     fn query_data(&mut self, id: u32, out: &mut [u8]) -> u32;
     /// `Present(sync, flags)`.
     fn present(&mut self, sync: u32, flags: u32) -> u32;
-    /// VR (`crate::xr`): hands the frame's world and UI to the OpenXR
+    /// VR (`crate::xr`): hands the frame's world and UI to the `OpenXR`
     /// session before [`Backend::present`]. Only the wgpu back end has one.
     fn xr_present(&mut self, _frame: &crate::xr::Frame) {}
     /// The back buffer's size, when the back end has a real one (the mods'
@@ -793,6 +793,16 @@ impl Gfx {
             },
             None => backend,
         };
+        // VR runs on the wgpu back end's Vulkan only (crate::xr)
+        if backend.name() != "wgpu" && crate::xr::status() == crate::xr::Status::Requested {
+            crate::xr::set_status(
+                crate::xr::Status::Unavailable,
+                &format!(
+                    "VR needs the wgpu back end (FFX_HOST_GFX=wgpu), not {}",
+                    backend.name()
+                ),
+            );
+        }
         let mut com = Com::new(e, method)?;
         let device = com.create(e, class::DEVICE);
         let context = com.create(e, class::CONTEXT);

@@ -158,7 +158,7 @@ pub struct Api {
     /// The session's state (`crate::xr::Status` as a number).
     pub xr_status: extern "C" fn() -> i32,
     /// The head's rotation relative to the player's forward, predicted for
-    /// the next frame's display: 4 floats (x, y, z, w; OpenXR's axes) at
+    /// the next frame's display: 4 floats (x, y, z, w; `OpenXR`'s axes) at
     /// `out`.
     pub xr_head: extern "C" fn(out: *mut f32),
     /// The headset's extent (both eyes): 4 tangents (left, right, up,
