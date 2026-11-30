@@ -48,6 +48,8 @@
 )]
 
 mod formats;
+#[cfg(test)]
+mod regress;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
