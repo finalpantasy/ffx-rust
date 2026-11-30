@@ -888,4 +888,34 @@ mod tests {
                 .is_some_and(|d| d.why.starts_with("thread 0xc ended holding"))
         );
     }
+
+    /// Timing only (`--ignored --nocapture`): a free section entered and
+    /// left, by one thread alone and while a second thread does the same
+    /// on another section (the main and the render thread).
+    #[test]
+    #[ignore = "a benchmark: prints the time of an enter and leave"]
+    fn bench_section_enter_and_leave() {
+        const N: u32 = 2_000_000;
+        fn run(o: &Objects, at: u32, me: u32) -> f64 {
+            let t = Instant::now();
+            for _ in 0..N {
+                o.section_enter(at, me);
+                o.section_leave(at, me);
+            }
+            t.elapsed().as_secs_f64() * 1e9 / f64::from(N)
+        }
+        let o = Arc::new(Objects::default());
+        for at in (0x1000..0x4000).step_by(0x18) {
+            o.section_init(at);
+        }
+        let alone = run(&o, 0x1000, 1);
+        let o2 = Arc::clone(&o);
+        let other = std::thread::spawn(move || run(&o2, 0x1018, 2));
+        let with = run(&o, 0x1000, 1);
+        let theirs = other.join().unwrap();
+        println!(
+            "section enter and leave: alone {alone:.1} ns; two threads on two sections \
+             {with:.1} and {theirs:.1} ns"
+        );
+    }
 }
