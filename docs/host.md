@@ -1065,6 +1065,41 @@ sandbox's resolution to the headless window's 1920 x 1080 (else the game's
 `FFX_HOST_GFX_SHOT_EVERY` presents, default 100) saves the back buffer as
 PNG during a run. Results: docs/m6.md, "The wgpu back end".
 
+### Windows headless wgpu boot check
+
+From the repository root in a fresh PowerShell 7 session, use the Windows x64 test
+package with wgpu and SWF support. This runs the boot replay through the
+title with a separate Documents directory. Set the game resolution to
+1920 x 1080 to match the headless swap chain and capture the scene.
+
+```powershell
+$exe = 'C:\path\to\ffx-rust.exe'
+$game = 'C:\path\to\your\Steam\FFX-install'
+$replay = (Resolve-Path 'tools/replays/boot.txt').Path
+$run = Join-Path ([IO.Path]::GetTempPath()) ('ffx-headless-' + [Guid]::NewGuid().ToString('N'))
+$docs = Join-Path $run 'Documents'
+$settings = Join-Path $docs 'Square Enix\FINAL FANTASY X&X-2 HD Remaster'
+$shots = Join-Path $run 'frames'
+New-Item -ItemType Directory -Path $settings, $shots | Out-Null
+@('Language=en', 'Resolution=1920*1080', 'VSync=Off') |
+    Set-Content -LiteralPath (Join-Path $settings 'GameSetting.ini') -Encoding ascii
+
+$env:FFX_HOST_PLATFORM = 'headless'
+$env:FFX_HOST_GFX = 'wgpu'
+$env:FFX_HOST_WGPU_BACKEND = 'dx12'  # Use 'vulkan' for the Vulkan run.
+$env:FFX_HOST_GFX_SHOTS = $shots
+$env:FFX_HOST_GFX_SHOT_EVERY = '60'
+$env:FFX_NO_MODS = '1'
+& $exe --game-dir $game --documents $docs --replay $replay --clock virtual --budget 75 --presents 2500 2>&1 |
+    Tee-Object -FilePath (Join-Path $run 'run.log')
+$run
+```
+
+Check for `outcome: milestone: replay done`, the requested adapter on
+the `gfx wgpu:` line, and captured PNGs in the new run folder. The scene
+and SWF renderers report their adapters separately. The virtual clock
+keeps this replay repeatable. Use a real-clock run for frame timing.
+
 ## The clock
 
 **Real or virtual** (m5-perf2). On the real clock (`Options::real_clock`,
