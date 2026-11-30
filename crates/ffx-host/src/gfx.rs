@@ -334,6 +334,15 @@ pub trait Backend: Send {
     ) -> Option<(u32, u32)> {
         None
     }
+    /// `IDXGIFactory::MakeWindowAssociation(window, flags)` on the back
+    /// end's real swap chain: an `HRESULT`. The game passes
+    /// `DXGI_MWA_NO_ALT_ENTER` (`PRendererD3D11_createDeviceAndSwapChain`);
+    /// without it DXGI's own Alt+Enter switched the swap chain to exclusive
+    /// full screen behind the game's back, and the game froze. Nothing to
+    /// do for a back end without a DXGI swap chain.
+    fn window_association(&mut self, _window: u32, _flags: u32) -> u32 {
+        S_OK
+    }
     /// Makes object `id`: an `HRESULT`.
     fn create(&mut self, id: u32, what: &Create<'_>) -> u32;
     /// The game's last reference to `id` went.
@@ -1941,7 +1950,9 @@ impl Gfx {
                     DXGI_ERROR_NOT_FOUND
                 }
             }
-            ("IDXGIFactory", "MakeWindowAssociation") => S_OK,
+            ("IDXGIFactory", "MakeWindowAssociation") => {
+                self.backend.window_association(a[1], a[2])
+            }
             ("IDXGIFactory", "GetWindowAssociation") => {
                 if a[1] != 0 {
                     mem.write(a[1], self.desc.window());
