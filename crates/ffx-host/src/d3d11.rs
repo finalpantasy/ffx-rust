@@ -45,7 +45,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT, DXGI_USAGE, IDXGISwapChain,
+    DXGI_MWA_FLAGS, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT, DXGI_USAGE, IDXGIFactory,
+    IDXGISwapChain,
 };
 use windows::core::{IUnknown, Interface, PCSTR};
 
@@ -725,6 +726,27 @@ impl Backend for D3d11 {
         self.device = device;
         self.context = context;
         S_OK
+    }
+
+    fn window_association(&mut self, window: u32, flags: u32) -> u32 {
+        let Some(chain) = self.swap_chain.as_ref() else {
+            return S_OK;
+        };
+        // the factory that made the swap chain is the one that watches its
+        // window
+        // SAFETY: our own swap chain.
+        let factory = match unsafe { chain.GetParent::<IDXGIFactory>() } {
+            Ok(f) => f,
+            Err(e) => return hr(&e),
+        };
+        // sign-extended, as 64-bit Windows extends handles
+        #[allow(clippy::cast_possible_wrap)]
+        let window = HWND(window as i32 as isize as *mut _);
+        // SAFETY: the game's window and flags.
+        match unsafe { factory.MakeWindowAssociation(window, DXGI_MWA_FLAGS(flags)) } {
+            Ok(()) => S_OK,
+            Err(e) => hr(&e),
+        }
     }
 
     fn back_buffer(&mut self, id: u32) -> u32 {
