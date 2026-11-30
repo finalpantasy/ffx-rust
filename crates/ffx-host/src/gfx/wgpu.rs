@@ -561,6 +561,17 @@ macro_rules! ev {
     };
 }
 
+/// The bytes buffer `id` has from `from`, at most `len` of them (fewer
+/// past its end, where a reader sees zeros); `None` for no buffer, or one
+/// without a copy on the CPU.
+fn shadow(objects: &HashMap<u32, Obj>, id: u32, from: usize, len: usize) -> Option<&[u8]> {
+    let Some(Obj::Buf(b)) = objects.get(&id) else {
+        return None;
+    };
+    let s = b.shadow.as_ref()?;
+    s.get(from.min(s.len())..(from + len).min(s.len()))
+}
+
 /// A persistent arena buffer, written in full before each submission.
 struct Arena {
     buffer: Option<w::Buffer>,
@@ -2338,6 +2349,7 @@ impl Wgpu {
     }
 
     /// Bytes of buffer `id` from `from`, `len` long (zeros past its end).
+    /// A copy: [`shadow`] is the bytes in place.
     fn shadow_bytes(&self, id: u32, from: usize, len: usize) -> Option<Vec<u8>> {
         let Some(Obj::Buf(b)) = self.objects.get(&id) else {
             return None;
@@ -2354,11 +2366,17 @@ impl Wgpu {
     fn index_bounds(&self, start: u32, count: u32) -> Option<(u32, u32)> {
         let (ib, format, offset) = self.bound.index;
         let size = if format == 42 { 4 } else { 2 };
-        let bytes = self.shadow_bytes(
-            ib,
-            offset as usize + start as usize * size,
-            count as usize * size,
-        )?;
+        let (from, len) = (offset as usize + start as usize * size, count as usize * size);
+        // in place when the buffer has them all; past its end the indices
+        // are zeros (the copy has them)
+        let copy;
+        let bytes = match shadow(&self.objects, ib, from, len)? {
+            b if b.len() == len => b,
+            _ => {
+                copy = self.shadow_bytes(ib, from, len)?;
+                &copy[..]
+            }
+        };
         let restart = if size == 4 { u32::MAX } else { 0xffff };
         let strip = matches!(self.bound.topology, 3 | 5);
         let mut lo = u32::MAX;
@@ -2408,12 +2426,15 @@ impl Wgpu {
         }
         // the targets
         let n = b.rtv.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1);
-        let mut colors = Vec::new();
-        let mut color_formats = Vec::new();
+        let mut colors = Vec::with_capacity(n);
+        let mut color_formats = [None; 8];
         let mut size = None;
         let mut samples = None;
-        let mut attached = Vec::new();
-        for &id in &b.rtv[..n] {
+        // the textures drawn into: the colour targets' and the depth
+        // target's (object, serial)
+        let mut attached = [(0u32, 0u64); 9];
+        let mut attached_n = 0;
+        for (i, &id) in b.rtv[..n].iter().enumerate() {
             match self.view(id).filter(|v| v.class == class::RTV) {
                 Some(v)
                     if v.texture
@@ -2421,15 +2442,13 @@ impl Wgpu {
                         .contains(w::TextureUsages::RENDER_ATTACHMENT) =>
                 {
                     colors.push(Some((v.view.clone(), v.serial)));
-                    color_formats.push(Some(v.format));
+                    color_formats[i] = Some(v.format);
                     size.get_or_insert(v.size);
                     samples.get_or_insert(v.samples);
-                    attached.push((v.tex_id, v.tex_serial));
+                    attached[attached_n] = (v.tex_id, v.tex_serial);
+                    attached_n += 1;
                 }
-                _ => {
-                    colors.push(None);
-                    color_formats.push(None);
-                }
+                _ => colors.push(None),
             }
         }
         let depth = self.view(b.dsv).filter(|v| v.class == class::DSV).map(|v| {
@@ -2460,8 +2479,10 @@ impl Wgpu {
         if let Some(d) = &depth {
             size.get_or_insert(d.4);
             samples.get_or_insert(d.5);
-            attached.push((d.7, d.6));
+            attached[attached_n] = (d.7, d.6);
+            attached_n += 1;
         }
+        let attached = &attached[..attached_n];
         let (Some(size), Some(samples)) = (size, samples) else {
             // nothing to draw into
             return;
@@ -2473,20 +2494,33 @@ impl Wgpu {
         for (s, v) in strides.iter_mut().zip(&b.vertex) {
             *s = v.1;
         }
+        // the layout, read once: the slots it uses and the ones it reads
+        // per instance (bit n: slot n), and whether a buffer it reads is
+        // a dynamic one
+        let (mut slot_mask, mut instance_mask, mut any_dynamic_vertex) = (0u32, 0u32, false);
+        if let Some(Obj::Layout(elements, _)) = self.objects.get(&b.layout) {
+            for e in elements {
+                if (e.slot as usize) < VERTEX_SLOTS {
+                    slot_mask |= 1 << e.slot;
+                    if e.per_instance {
+                        instance_mask |= 1 << e.slot;
+                    }
+                }
+                let id = b.vertex.get(e.slot as usize).map_or(0, |v| v.0);
+                any_dynamic_vertex |=
+                    matches!(self.objects.get(&id), Some(Obj::Buf(buf)) if buf.dynamic());
+            }
+        }
         // only the slots the layout uses count for the pipeline
-        let used: Vec<u32> = match self.objects.get(&b.layout) {
-            Some(Obj::Layout(e, _)) => e.iter().map(|e| e.slot).collect(),
-            _ => Vec::new(),
-        };
         for (i, s) in strides.iter_mut().enumerate() {
-            if !used.contains(&(i as u32)) {
+            if slot_mask & (1 << i) == 0 {
                 *s = 0;
             }
         }
         let Some(pipeline) = self.pipeline(
             &linked,
             strides,
-            &color_formats,
+            &color_formats[..n],
             depth.as_ref().map(|d| d.3),
             samples,
             indexed,
@@ -2499,7 +2533,7 @@ impl Wgpu {
                 d.limits().min_uniform_buffer_offset_alignment as usize
             })
             .max(16);
-        let mut binds = Vec::with_capacity(2);
+        let mut binds: [Option<BindSpec>; 2] = [None, None];
         for g in 0..2 {
             let shader = if g == 0 {
                 Some(&linked.vs)
@@ -2507,17 +2541,25 @@ impl Wgpu {
                 linked.ps.as_ref()
             };
             let Some(shader) = shader else {
-                binds.push(BindSpec {
+                binds[g] = Some(BindSpec {
                     views: Vec::new(),
                     samplers: Vec::new(),
                     uniforms: Vec::new(),
                 });
                 continue;
             };
-            let mut uniforms = Vec::new();
-            let mut sorted = shader.buffers.clone();
-            sorted.sort_by_key(|b| b.0);
-            for &(slot, declared) in &sorted {
+            let mut uniforms = Vec::with_capacity(shader.buffers.len());
+            // by slot (as most shaders declare them: no copy then)
+            let sorted;
+            let buffers = if shader.buffers.is_sorted_by_key(|b| b.0) {
+                &shader.buffers
+            } else {
+                let mut v = shader.buffers.clone();
+                v.sort_by_key(|b| b.0);
+                sorted = v;
+                &sorted
+            };
+            for &(slot, declared) in buffers {
                 let size = u64::from(declared.max(16)).next_multiple_of(16);
                 let (id, first, count) = b.cb[g].get(slot as usize).copied().unwrap_or((0, 0, 0));
                 let version = match self.objects.get(&id) {
@@ -2529,18 +2571,15 @@ impl Wgpu {
                     at
                 } else {
                     let from = first as usize * 16;
-                    let bytes = self
-                        .shadow_bytes(id, from, size as usize)
-                        .unwrap_or_default();
-                    let at = self.uniform.put(&bytes, align, size as usize);
+                    let bytes = shadow(&self.objects, id, from, size as usize).unwrap_or(&[]);
+                    let at = self.uniform.put(bytes, align, size as usize);
                     self.uniform_memo.insert(memo, at);
                     at
                 };
                 uniforms.push((slot, at, size));
             }
-            let mut views = Vec::new();
-            let textures = shader.textures.clone();
-            for t in &textures {
+            let mut views = Vec::with_capacity(shader.textures.len());
+            for t in &shader.textures {
                 let id = b.srv[g].get(t.slot as usize).copied().unwrap_or(0);
                 let chosen = match self.view(id).filter(|v| v.class == class::SRV).cloned() {
                     // read and written by the same draw: Direct3D 11 unbinds it
@@ -2562,15 +2601,15 @@ impl Wgpu {
                 };
                 views.push((t.slot, view, serial));
             }
-            let mut sampler_list = Vec::new();
-            for &(slot, cmp) in &shader.samplers.clone() {
+            let mut sampler_list = Vec::with_capacity(shader.samplers.len());
+            for &(slot, cmp) in &shader.samplers {
                 let id = b.sampler[g].get(slot as usize).copied().unwrap_or(0);
                 let Some((s, serial)) = self.sampler(id, cmp) else {
                     return;
                 };
                 sampler_list.push((slot, s, serial));
             }
-            binds.push(BindSpec {
+            binds[g] = Some(BindSpec {
                 views,
                 samplers: sampler_list,
                 uniforms,
@@ -2583,17 +2622,19 @@ impl Wgpu {
             w::IndexFormat::Uint16
         };
         let index_size: u32 = if b.index.1 == 42 { 4 } else { 2 };
-        let elements: Vec<Element> = match self.objects.get(&b.layout) {
-            Some(Obj::Layout(e, _)) => e.clone(),
-            _ => Vec::new(),
-        };
-        let per_instance = |slot: u32| elements.iter().any(|e| e.slot == slot && e.per_instance);
-        let any_dynamic_vertex = elements.iter().any(|e| {
-            let id = b.vertex.get(e.slot as usize).map_or(0, |v| v.0);
-            matches!(self.objects.get(&id), Some(Obj::Buf(buf)) if buf.dynamic())
-        });
+        let per_instance = |slot: u32| instance_mask & (1 << slot) != 0;
+        // a buffer is copied when it is dynamic or bound at an offset
+        // that is no multiple of 4 (below): only then does the range of
+        // vertices matter, and only then are the indices read for it
+        let copies = any_dynamic_vertex
+            || b.vertex
+                .iter()
+                .enumerate()
+                .any(|(i, v)| slot_mask & (1 << i) != 0 && v.2 % 4 != 0);
         // the vertices the draw reads (lo..=hi), when a buffer is copied
-        let (lo, hi) = if indexed {
+        let (lo, hi) = if indexed && !copies {
+            (0, 0)
+        } else if indexed {
             match self.index_bounds(start, count) {
                 Some((l, h)) => (
                     (i64::from(l) + i64::from(base)).max(0) as u32,
@@ -2609,14 +2650,10 @@ impl Wgpu {
         } else {
             lo
         };
-        let mut vertex = Vec::new();
-        let mut slots: Vec<u32> = elements.iter().map(|e| e.slot).collect();
-        slots.sort_unstable();
-        slots.dedup();
-        for slot in slots {
-            let Some(&(id, stride, offset)) = b.vertex.get(slot as usize) else {
-                continue;
-            };
+        let mut vertex = Vec::with_capacity(slot_mask.count_ones() as usize);
+        // the layout's slots, each once, in order
+        for slot in (0..VERTEX_SLOTS as u32).filter(|s| slot_mask & (1 << s) != 0) {
+            let (id, stride, offset) = b.vertex[slot as usize];
             let Some(Obj::Buf(buf)) = self.objects.get(&id) else {
                 // nothing bound: Direct3D 11 reads zeros
                 let at = self.geometry.put(&[], 4, 256);
@@ -2637,10 +2674,8 @@ impl Wgpu {
                         ((hi.saturating_sub(lo) + 1) * stride) as usize,
                     )
                 };
-                let bytes = self
-                    .shadow_bytes(id, from, len)
-                    .unwrap_or_else(|| vec![0; len]);
-                let at = self.geometry.put(&bytes, 4, bytes.len().max(4));
+                let bytes = shadow(&self.objects, id, from, len).unwrap_or(&[]);
+                let at = self.geometry.put(bytes, 4, len.max(4));
                 vertex.push((slot, Src::Arena(at)));
             } else if let Some(buffer) = buf.buffer.clone() {
                 if u64::from(offset) >= buffer.size() {
@@ -2672,10 +2707,8 @@ impl Wgpu {
                 }
                 Some(Obj::Buf(_)) => {
                     let len = ((start + count) * index_size) as usize;
-                    let bytes = self
-                        .shadow_bytes(ib, ioff as usize, len)
-                        .unwrap_or_else(|| vec![0; len]);
-                    let at = self.geometry.put(&bytes, 4, bytes.len());
+                    let bytes = shadow(&self.objects, ib, ioff as usize, len).unwrap_or(&[]);
+                    let at = self.geometry.put(bytes, 4, len);
                     Some((Src::Arena(at), index_format))
                 }
                 _ => {
@@ -2692,7 +2725,7 @@ impl Wgpu {
         {
             c.3 = true;
         }
-        for &(id, serial) in &attached {
+        for &(id, serial) in attached {
             self.touch_view_texture(id, serial);
         }
         let (_, _, _, scissor_on) =
@@ -2706,10 +2739,10 @@ impl Wgpu {
         } else {
             [0, 0, tw, th]
         };
-        let binds: [BindSpec; 2] = match binds.try_into() {
-            Ok(b) => b,
-            Err(_) => return,
+        let [Some(b0), Some(b1)] = binds else {
+            return;
         };
+        let binds = [b0, b1];
         self.cmds.push(Cmd::Draw(Box::new(DrawCmd {
             pipeline,
             linked,
