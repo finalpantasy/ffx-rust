@@ -228,6 +228,10 @@ struct Shared {
     view: FrameView,
     /// The headset's per-eye extents (union of both eyes).
     eyes: Tangents,
+    /// The controllers as the game's pad ([`pad`]).
+    pad: Pad,
+    /// The game's rumble on the VR pad: left and right motor ([`rumble`]).
+    rumble: [u16; 2],
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
@@ -376,9 +380,314 @@ pub fn view() -> FrameView {
     with(|s| s.view)
 }
 
+/// The VR controllers as the game's pad, the newest state the back end
+/// read (nothing pressed before the session has the focus).
+#[must_use]
+pub fn pad() -> Pad {
+    with(|s| s.pad)
+}
+
+/// The back end's newest pad ([`Pad::map`]).
+pub fn set_pad(p: Pad) {
+    with(|s| s.pad = p);
+}
+
+/// The game's rumble on the VR pad (`XInputSetState`): the left and right
+/// motor's speed.
+#[must_use]
+pub fn rumble() -> [u16; 2] {
+    with(|s| s.rumble)
+}
+
+/// `XInputSetState` on the VR pad.
+pub fn set_rumble(motors: [u16; 2]) {
+    with(|s| s.rumble = motors);
+}
+
+/// The VR controllers' state as the `OpenXR` actions give it
+/// (`crate::gfx::wgpu::xr`, docs/spira-vr.md, "The controllers").
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[allow(clippy::struct_excessive_bools)] // one per button
+pub struct Controllers {
+    /// Right A, right B, left X, left Y.
+    pub a: bool,
+    pub b: bool,
+    pub x: bool,
+    pub y: bool,
+    /// The menu button.
+    pub menu: bool,
+    /// The thumbsticks' clicks: left, right.
+    pub clicks: [bool; 2],
+    /// The triggers, 0..=1: left, right.
+    pub triggers: [f32; 2],
+    /// The squeezes (grips), 0..=1: left, right.
+    pub squeezes: [f32; 2],
+    /// The thumbsticks (x, y), -1..=1, up and right positive: left, right.
+    pub sticks: [[f32; 2]; 2],
+}
+
+/// `XINPUT_GAMEPAD_*` bits.
+pub mod button {
+    pub const DPAD_UP: u16 = 0x0001;
+    pub const DPAD_DOWN: u16 = 0x0002;
+    pub const DPAD_LEFT: u16 = 0x0004;
+    pub const DPAD_RIGHT: u16 = 0x0008;
+    pub const START: u16 = 0x0010;
+    pub const BACK: u16 = 0x0020;
+    pub const LEFT_THUMB: u16 = 0x0040;
+    pub const RIGHT_THUMB: u16 = 0x0080;
+    pub const LEFT_SHOULDER: u16 = 0x0100;
+    pub const RIGHT_SHOULDER: u16 = 0x0200;
+    pub const A: u16 = 0x1000;
+    pub const B: u16 = 0x2000;
+    pub const X: u16 = 0x4000;
+    pub const Y: u16 = 0x8000;
+}
+
+/// A squeeze presses its shoulder above this, and lets go below
+/// [`SQUEEZE_OFF`].
+pub const SQUEEZE_ON: f32 = 0.6;
+/// See [`SQUEEZE_ON`].
+pub const SQUEEZE_OFF: f32 = 0.4;
+/// The left stick presses a D-pad direction past this on its axis, and
+/// lets go below [`DPAD_OFF`] (a full diagonal, 0.71 per axis, presses
+/// none: the walk stays analog).
+pub const DPAD_ON: f32 = 0.75;
+/// See [`DPAD_ON`].
+pub const DPAD_OFF: f32 = 0.6;
+/// A trigger below this reads 0 (the game counts any non-zero trigger as
+/// L2/R2 held); above it the rest of the travel spans 1..=255.
+pub const TRIGGER_DEAD: f32 = 0.05;
+
+/// The VR pad's `XINPUT_STATE`: packet number, buttons, triggers, sticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pad {
+    /// `dwPacketNumber`: advances whenever the rest changes.
+    pub packet: u32,
+    /// `wButtons`.
+    pub buttons: u16,
+    /// `bLeftTrigger`, `bRightTrigger`.
+    pub triggers: [u8; 2],
+    /// `sThumbLX`, `sThumbLY`, `sThumbRX`, `sThumbRY` (up positive).
+    pub sticks: [i16; 4],
+}
+
+impl Pad {
+    /// The 16 bytes of `XINPUT_STATE`.
+    #[must_use]
+    pub fn bytes(&self) -> [u8; 16] {
+        let mut s = [0u8; 16];
+        s[0..4].copy_from_slice(&self.packet.to_le_bytes());
+        s[4..6].copy_from_slice(&self.buttons.to_le_bytes());
+        s[6] = self.triggers[0];
+        s[7] = self.triggers[1];
+        for (i, v) in self.sticks.iter().enumerate() {
+            s[8 + 2 * i..10 + 2 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        s
+    }
+
+    /// An `XINPUT_STATE`'s fields.
+    #[must_use]
+    pub fn from_bytes(s: &[u8; 16]) -> Self {
+        let w = |i: usize| i16::from_le_bytes([s[8 + 2 * i], s[9 + 2 * i]]);
+        Self {
+            packet: u32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+            buttons: u16::from_le_bytes([s[4], s[5]]),
+            triggers: [s[6], s[7]],
+            sticks: [w(0), w(1), w(2), w(3)],
+        }
+    }
+
+    /// The pad the controllers `c` make after `prev` (the thresholds'
+    /// hysteresis looks at what `prev` held; the packet advances when
+    /// anything changed). The table: docs/spira-vr.md, "The controllers".
+    #[must_use]
+    pub fn map(c: &Controllers, prev: &Self) -> Self {
+        use button as b;
+        // pressed past `on`, or still past `off` when it was pressed
+        let held = |v: f32, on: f32, off: f32, bit: u16| -> u16 {
+            let was = prev.buttons & bit != 0;
+            if v > on || (was && v > off) { bit } else { 0 }
+        };
+        let mut buttons = 0;
+        for (on, bit) in [
+            (c.a, b::A),
+            (c.b, b::B),
+            (c.x, b::X),
+            (c.y, b::Y),
+            (c.menu, b::START),
+            (c.clicks[0], b::BACK),
+            (c.clicks[1], b::RIGHT_THUMB),
+        ] {
+            if on {
+                buttons |= bit;
+            }
+        }
+        buttons |= held(c.squeezes[0], SQUEEZE_ON, SQUEEZE_OFF, b::LEFT_SHOULDER);
+        buttons |= held(c.squeezes[1], SQUEEZE_ON, SQUEEZE_OFF, b::RIGHT_SHOULDER);
+        let [lx, ly] = c.sticks[0];
+        buttons |= held(lx, DPAD_ON, DPAD_OFF, b::DPAD_RIGHT);
+        buttons |= held(-lx, DPAD_ON, DPAD_OFF, b::DPAD_LEFT);
+        buttons |= held(ly, DPAD_ON, DPAD_OFF, b::DPAD_UP);
+        buttons |= held(-ly, DPAD_ON, DPAD_OFF, b::DPAD_DOWN);
+        let next = Self {
+            packet: prev.packet,
+            buttons,
+            triggers: c.triggers.map(trigger_byte),
+            sticks: [
+                stick_word(c.sticks[0][0]),
+                stick_word(c.sticks[0][1]),
+                stick_word(c.sticks[1][0]),
+                stick_word(c.sticks[1][1]),
+            ],
+        };
+        if next == *prev {
+            next
+        } else {
+            Self {
+                packet: prev.packet.wrapping_add(1),
+                ..next
+            }
+        }
+    }
+}
+
+/// A trigger's 0..=1 as `XInput`'s 0..=255, 0 below [`TRIGGER_DEAD`].
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 1..=255
+pub fn trigger_byte(v: f32) -> u8 {
+    if v.is_nan() || v < TRIGGER_DEAD {
+        return 0;
+    }
+    let t = ((v.min(1.0) - TRIGGER_DEAD) / (1.0 - TRIGGER_DEAD)).clamp(0.0, 1.0);
+    (1.0 + t * 254.0).round() as u8
+}
+
+/// A stick axis' -1..=1 as `XInput`'s -32768..=32767.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)] // clamped first
+pub fn stick_word(v: f32) -> i16 {
+    if v.is_nan() {
+        return 0;
+    }
+    let v = v.clamp(-1.0, 1.0);
+    if v < 0.0 {
+        (v * 32768.0).round() as i16
+    } else {
+        (v * 32767.0).round() as i16
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_buttons_map_onto_the_xbox_layout() {
+        let c = Controllers {
+            a: true,
+            y: true,
+            menu: true,
+            clicks: [true, true],
+            ..Controllers::default()
+        };
+        let p = Pad::map(&c, &Pad::default());
+        assert_eq!(
+            p.buttons,
+            button::A | button::Y | button::START | button::BACK | button::RIGHT_THUMB
+        );
+        let c = Controllers {
+            b: true,
+            x: true,
+            ..Controllers::default()
+        };
+        assert_eq!(Pad::map(&c, &p).buttons, button::B | button::X);
+    }
+
+    #[test]
+    fn squeezes_press_the_shoulders_with_hysteresis() {
+        let sq = |l, r| Controllers {
+            squeezes: [l, r],
+            ..Controllers::default()
+        };
+        let p = Pad::map(&sq(0.5, 0.7), &Pad::default());
+        assert_eq!(p.buttons, button::RIGHT_SHOULDER);
+        // between the thresholds: the right stays held, the left stays up
+        let p = Pad::map(&sq(0.5, 0.5), &p);
+        assert_eq!(p.buttons, button::RIGHT_SHOULDER);
+        let p = Pad::map(&sq(0.65, 0.39), &p);
+        assert_eq!(p.buttons, button::LEFT_SHOULDER);
+    }
+
+    #[test]
+    fn the_left_stick_also_presses_the_dpad() {
+        let st = |x, y| Controllers {
+            sticks: [[x, y], [0.0, 0.0]],
+            ..Controllers::default()
+        };
+        let p = Pad::map(&st(0.0, 0.8), &Pad::default());
+        assert_eq!(p.buttons, button::DPAD_UP);
+        // still held above the release threshold, let go below it
+        let p = Pad::map(&st(0.0, 0.65), &p);
+        assert_eq!(p.buttons, button::DPAD_UP);
+        let p = Pad::map(&st(-0.9, 0.55), &p);
+        assert_eq!(p.buttons, button::DPAD_LEFT);
+        let p = Pad::map(&st(0.1, -1.0), &p);
+        assert_eq!(p.buttons, button::DPAD_DOWN);
+        // a full diagonal presses no direction (the walk stays analog)
+        let p = Pad::map(&st(0.707, 0.707), &Pad::default());
+        assert_eq!(p.buttons, 0);
+    }
+
+    #[test]
+    fn sticks_and_triggers_take_xinputs_ranges() {
+        let c = Controllers {
+            triggers: [1.0, 0.02],
+            sticks: [[-1.0, 1.0], [0.5, -0.5]],
+            ..Controllers::default()
+        };
+        let p = Pad::map(&c, &Pad::default());
+        assert_eq!(p.triggers, [255, 0]);
+        assert_eq!(p.sticks, [-32768, 32767, 16384, -16384]);
+        assert_eq!(trigger_byte(TRIGGER_DEAD), 1);
+        assert_eq!(trigger_byte(f32::NAN), 0);
+        assert_eq!(stick_word(2.0), 32767);
+        assert_eq!(stick_word(f32::NAN), 0);
+    }
+
+    #[test]
+    fn the_packet_advances_when_the_state_changes() {
+        let idle = Pad::map(&Controllers::default(), &Pad::default());
+        assert_eq!(idle, Pad::default());
+        let c = Controllers {
+            a: true,
+            ..Controllers::default()
+        };
+        let p = Pad::map(&c, &idle);
+        assert_eq!(p.packet, 1);
+        assert_eq!(Pad::map(&c, &p).packet, 1);
+        assert_eq!(Pad::map(&Controllers::default(), &p).packet, 2);
+        let wrap = Pad {
+            packet: u32::MAX,
+            ..Pad::default()
+        };
+        assert_eq!(Pad::map(&c, &wrap).packet, 0);
+    }
+
+    #[test]
+    fn a_pad_is_xinputs_sixteen_bytes() {
+        let p = Pad {
+            packet: 7,
+            buttons: 0x1004,
+            triggers: [255, 128],
+            sticks: [-32768, 32767, 0, -16384],
+        };
+        let b = p.bytes();
+        assert_eq!(&b[0..4], &7u32.to_le_bytes());
+        assert_eq!((b[4], b[5], b[6], b[7]), (0x04, 0x10, 255, 128));
+        assert_eq!(Pad::from_bytes(&b), p);
+    }
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)

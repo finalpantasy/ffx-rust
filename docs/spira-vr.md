@@ -110,6 +110,87 @@ buffer holds the UI alone (premultiplied alpha) and a texture of the layer's the
 desktop window gets both composed again. `FFX_XR=split` runs the split and the desktop picture
 without OpenXR.
 
+### The controllers
+
+While an OpenXR session has the focus, the headset's controllers reach the app only through OpenXR
+actions, and the player may have no gamepad. So while VR is asked for (`crate::xr::status()`
+`Requested`, `Idle` or `Running`) the game gets one more XInput pad, "VR controllers"
+(`crates/ffx-host/src/input.rs`, platform-neutral: the native platform and Windows alike).
+
+**Actions** (`gfx/wgpu/xr.rs`, `Actions`): the action set `gameplay`, attached once with the
+session: `a`, `b`, `x`, `y`, `menu`, both thumbstick clicks (booleans), both triggers and both
+squeezes (floats), both thumbsticks (`vector2f`), and `rumble` (haptic, both hands as subaction
+paths). Before each `xrWaitFrame`, while the session is `FOCUSED`, `xrSyncActions` and the states
+become the pad (`crate::xr::set_pad`), so the game's next update reads them; without the focus the
+pad reads nothing pressed. Suggested bindings (SteamVR maps a suggested profile onto the
+controllers it knows, the Steam Frame's included):
+
+| Action | `oculus/touch_controller` | `valve/index_controller` | `khr/simple_controller` |
+|---|---|---|---|
+| A, B | right `a/click`, `b/click` | right `a/click`, `b/click` | A: right `select/click`, B: left `select/click` |
+| X, Y | left `x/click`, `y/click` | left `a/click`, `b/click` | none |
+| menu | left `menu/click` | left `trackpad/force` (a firm press) | `menu/click`, both hands |
+| stick clicks | `thumbstick/click` | `thumbstick/click` | none |
+| triggers | `trigger/value` | `trigger/value` | none |
+| squeezes | `squeeze/value` | `squeeze/value` | none |
+| sticks | `thumbstick` | `thumbstick` | none |
+| rumble | `output/haptic` | `output/haptic` | `output/haptic` |
+
+The gaps: the Touch has no menu button on the right hand (its `system` is the runtime's); the Index
+has no menu button at all (`system` is reserved), so START is a firm press on the left trackpad,
+and its left hand's A and B are X and Y; the simple controller has two buttons per hand and nothing
+analog (enough for the menus and confirming, not for walking).
+
+**The mapping** (`crate::xr::Pad::map`, a pure function):
+
+| VR controllers | XInput | FFX (`docs/formats/platform.md`, "Pad buttons and axes") |
+|---|---|---|
+| right A, right B | A, B | Cross, Circle |
+| left X, left Y | X, Y | Square, Triangle |
+| left squeeze, right squeeze (on above 0.6, off below 0.4) | LB, RB | L1, R1 |
+| left trigger, right trigger (0 below 0.05, then 1..255) | the triggers | L2, R2 (the game counts any non-zero trigger) |
+| left stick, right stick | the sticks (up positive in both) | the sticks |
+| left stick past 0.75 on an axis (off below 0.6) | the D-pad as well | Up, Right, Down, Left |
+| menu | START | Start |
+| left stick click | BACK | Select |
+| right stick click | RIGHT_THUMB | R3 (no binding: unused) |
+
+The packet number advances whenever the state changes (the game decodes a pad only then).
+
+**The D-pad.** The PS2 code's pad word, which its menus read, takes the directions from the
+D-pad only: `Virtuos_InputManager_updateInput` (`0x00632a30`) ORs the pad's buttons 12-15 (the
+D-pad) into it, and the sticks go beside it. `Pad_UpdateAnalog` (`0x00889570`) does derive
+directions from the left stick past about 7/8 of its travel, but into a second word (work +0x9a,
+the frame's +0x1e and its repeat +0x1c) that only one reader takes (`TkGetControlerRept2Hist`,
+from `0x00871d70`). The Steam Frame's controllers have no D-pad, so the left stick presses the
+D-pad too, past 0.75 on its axis: a full diagonal (0.71 per axis) presses no direction, so walking
+stays analog.
+
+**One pad for the game.** The game reads only its first pad: the mapper attaches pads in list
+order and every read is pad 0's (`Input_KeyDown(button, 0)`, `PInputMapper_getStickAxis` on pad 0,
+`PInputMapper_attachPads` `0x00626aa0`). A second pad would be ignored, so:
+
+- the VR pad is listed after the real controllers (`EnumDevices`; Valve's vendor id 0x28de and a
+  product id of the host's own, 0x7672, which `Input_IsXInputDevice` knows), and takes the XInput
+  index after the real XInput pads (the game numbers them in enumeration order, the first listing
+  decides);
+- XInput pad 0 reads the real pad 0 and the VR controllers merged: the buttons of both, the larger
+  trigger, per stick the one pushed further, with a packet number of its own. A real gamepad and the
+  controllers both work, whichever the player picks up, and a gamepad plugged in later (slot 0 on
+  the platform) works too;
+- the VR pad's own index reads the controllers alone (the game ignores it when it isn't pad 0);
+- once VR is `Unavailable` or `Ended`, pad 0 is the real pad alone again and the VR pad's index
+  answers `ERROR_DEVICE_NOT_CONNECTED`.
+
+The VR pad follows the real devices' rule (`input::real`) but for the platform's devices: none in
+a background harness game, none with `FFX_HOST_INPUT=0`; on the headless platform (no keyboard,
+mouse or gamepad of its own) it is there all the same, the controllers being the player's.
+
+**Rumble.** `XInputSetState` on pad 0 or the VR pad goes to the hands too (`crate::xr::rumble`):
+the left motor to the left hand, the right to the right, amplitude = speed / 65535, 100 ms pulses
+renewed every 50 ms while it stays on, stopped when it goes to 0. (The game's motors are on or off
+in effect: `docs/formats/platform.md`, "Vibration".)
+
 ## Testing without a headset
 
 Monado runs without a headset or a display: its simulated headset and its null compositor

@@ -28,12 +28,18 @@
 //! (`xrWaitFrame`) and locates the head at its predicted display time
 //! ([`crate::xr::set_head`]), the pose the mod turns the next frame's
 //! camera by.
+//!
+//! **The controllers** (docs/spira-vr.md, "The controllers"). The action
+//! set "gameplay" ([`Actions`]) is attached with the session; before each
+//! `xrWaitFrame`, while the session has the focus, `xrSyncActions` and the
+//! states become the game's pad ([`crate::xr::set_pad`]), and the game's
+//! rumble on it goes to the hands' haptics.
 
 use ::wgpu as w;
 use ash::vk::{self, Handle as _};
 use openxr as xr;
 
-use crate::xr::{FrameView, Quat, Status, Tangents};
+use crate::xr::{Controllers, FrameView, Pad, Quat, Status, Tangents};
 
 /// How far the world quad is (metres): far enough that both eyes see it
 /// alike (the world is one picture, not a stereo pair).
@@ -113,6 +119,7 @@ pub(super) struct Xr {
     // and the session before the instance (field order)
     world: Option<Chain>,
     ui: Option<Chain>,
+    actions: Option<Actions>,
     stream: xr::FrameStream<xr::Vulkan>,
     waiter: xr::FrameWaiter,
     space: xr::Space,
@@ -355,6 +362,14 @@ pub(super) fn open(want: w::Features, ui_distance: f32) -> Result<Opened, String
     let head_space = session
         .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
         .map_err(|e| fail("no OpenXR space", e))?;
+    // the controllers: a failure leaves VR without them
+    let actions = match Actions::new(&instance, &session) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            crate::log::note(&format!("xr: no controllers: {e}"));
+            None
+        }
+    };
     let formats = session
         .enumerate_swapchain_formats()
         .map_err(|e| fail("OpenXR's formats", e))?;
@@ -385,6 +400,7 @@ pub(super) fn open(want: w::Features, ui_distance: f32) -> Result<Opened, String
         xr: Xr {
             world: None,
             ui: None,
+            actions,
             stream,
             waiter,
             space,
@@ -672,7 +688,325 @@ fn crop(game: Tangents, render: Tangents) -> [f32; 4] {
     ]
 }
 
+/// The two hands' paths.
+const HANDS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
+/// How long one haptic pulse lasts; the game's rumble renews it while it
+/// stays on (every [`RUMBLE_RENEW`]).
+const RUMBLE_PULSE: std::time::Duration = std::time::Duration::from_millis(100);
+/// See [`RUMBLE_PULSE`].
+const RUMBLE_RENEW: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What a binding drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Input {
+    A,
+    B,
+    X,
+    Y,
+    Menu,
+    /// A thumbstick's click (left 0, right 1).
+    Click(usize),
+    Trigger(usize),
+    Squeeze(usize),
+    Stick(usize),
+    Haptic(usize),
+}
+
+/// The suggested bindings per interaction profile, full paths
+/// (docs/spira-vr.md, "The controllers": each profile's gaps).
+fn profiles() -> [(&'static str, Vec<(Input, String)>); 3] {
+    use Input as I;
+    let hand = |h: usize, leaf: &str| format!("{}/{leaf}", HANDS[h]);
+    // what the Touch and the Index have alike, on both hands
+    let common = |list: &mut Vec<(Input, String)>| {
+        for h in 0..2 {
+            list.extend([
+                (I::Click(h), hand(h, "input/thumbstick/click")),
+                (I::Trigger(h), hand(h, "input/trigger/value")),
+                (I::Squeeze(h), hand(h, "input/squeeze/value")),
+                (I::Stick(h), hand(h, "input/thumbstick")),
+                (I::Haptic(h), hand(h, "output/haptic")),
+            ]);
+        }
+    };
+    let mut touch = vec![
+        (I::A, hand(1, "input/a/click")),
+        (I::B, hand(1, "input/b/click")),
+        (I::X, hand(0, "input/x/click")),
+        (I::Y, hand(0, "input/y/click")),
+        (I::Menu, hand(0, "input/menu/click")),
+    ];
+    common(&mut touch);
+    let mut index = vec![
+        (I::A, hand(1, "input/a/click")),
+        (I::B, hand(1, "input/b/click")),
+        (I::X, hand(0, "input/a/click")),
+        (I::Y, hand(0, "input/b/click")),
+        // no menu button (system is the runtime's): a firm press on the
+        // left trackpad
+        (I::Menu, hand(0, "input/trackpad/force")),
+    ];
+    common(&mut index);
+    let simple = vec![
+        (I::A, hand(1, "input/select/click")),
+        (I::B, hand(0, "input/select/click")),
+        (I::Menu, hand(0, "input/menu/click")),
+        (I::Menu, hand(1, "input/menu/click")),
+        (I::Haptic(0), hand(0, "output/haptic")),
+        (I::Haptic(1), hand(1, "output/haptic")),
+    ];
+    [
+        ("/interaction_profiles/oculus/touch_controller", touch),
+        ("/interaction_profiles/valve/index_controller", index),
+        ("/interaction_profiles/khr/simple_controller", simple),
+    ]
+}
+
+/// The action set "gameplay": the controllers as the game's pad.
+struct Actions {
+    set: xr::ActionSet,
+    a: xr::Action<bool>,
+    b: xr::Action<bool>,
+    x: xr::Action<bool>,
+    y: xr::Action<bool>,
+    menu: xr::Action<bool>,
+    clicks: [xr::Action<bool>; 2],
+    triggers: [xr::Action<f32>; 2],
+    squeezes: [xr::Action<f32>; 2],
+    sticks: [xr::Action<xr::Vector2f>; 2],
+    /// One haptic action with both hands as subaction paths.
+    haptic: xr::Action<xr::Haptic>,
+    hands: [xr::Path; 2],
+    /// The newest pad (the hysteresis and the packet number go on from it).
+    pad: Pad,
+    /// When each hand's pulse was last (re)applied, `None` while still.
+    pulsed: [Option<(std::time::Instant, u16)>; 2],
+    /// Frames synced, sync failures (for the log).
+    synced: u64,
+    failures: u64,
+}
+
+impl Actions {
+    /// Makes the action set, suggests the bindings and attaches it to the
+    /// session (once: an attached set can't change).
+    fn new(instance: &xr::Instance, session: &xr::Session<xr::Vulkan>) -> Result<Self, String> {
+        let path = |p: &str| {
+            instance
+                .string_to_path(p)
+                .map_err(|e| fail(&format!("the path {p}"), e))
+        };
+        let hands = [path(HANDS[0])?, path(HANDS[1])?];
+        let set = instance
+            .create_action_set("gameplay", "Gameplay", 0)
+            .map_err(|e| fail("no action set", e))?;
+        let flag = |name: &str, label: &str| {
+            set.create_action::<bool>(name, label, &[])
+                .map_err(|e| fail(&format!("the action {name}"), e))
+        };
+        let value = |name: &str, label: &str| {
+            set.create_action::<f32>(name, label, &[])
+                .map_err(|e| fail(&format!("the action {name}"), e))
+        };
+        let stick = |name: &str, label: &str| {
+            set.create_action::<xr::Vector2f>(name, label, &[])
+                .map_err(|e| fail(&format!("the action {name}"), e))
+        };
+        let a = Self {
+            a: flag("a", "A")?,
+            b: flag("b", "B")?,
+            x: flag("x", "X")?,
+            y: flag("y", "Y")?,
+            menu: flag("menu", "Menu")?,
+            clicks: [
+                flag("left_stick_click", "Left stick click")?,
+                flag("right_stick_click", "Right stick click")?,
+            ],
+            triggers: [
+                value("left_trigger", "Left trigger")?,
+                value("right_trigger", "Right trigger")?,
+            ],
+            squeezes: [
+                value("left_squeeze", "Left grip")?,
+                value("right_squeeze", "Right grip")?,
+            ],
+            sticks: [
+                stick("left_stick", "Left stick")?,
+                stick("right_stick", "Right stick")?,
+            ],
+            haptic: set
+                .create_action::<xr::Haptic>("rumble", "Rumble", &hands)
+                .map_err(|e| fail("the action rumble", e))?,
+            hands,
+            set,
+            pad: Pad::default(),
+            pulsed: [None; 2],
+            synced: 0,
+            failures: 0,
+        };
+        let mut suggested = 0;
+        for (profile, list) in profiles() {
+            let mut paths = Vec::with_capacity(list.len());
+            for (input, full) in &list {
+                paths.push((*input, path(full)?));
+            }
+            let bindings: Vec<xr::Binding<'_>> = paths
+                .iter()
+                .map(|(input, p)| a.binding(*input, *p))
+                .collect();
+            match path(profile).and_then(|pp| {
+                instance
+                    .suggest_interaction_profile_bindings(pp, &bindings)
+                    .map_err(|e| fail(profile, e))
+            }) {
+                Ok(()) => suggested += 1,
+                Err(e) => crate::log::note(&format!("xr: bindings: {e}")),
+            }
+        }
+        if suggested == 0 {
+            return Err("no interaction profile took the bindings".into());
+        }
+        session
+            .attach_action_sets(&[&a.set])
+            .map_err(|e| fail("xrAttachSessionActionSets", e))?;
+        crate::log::note(&format!(
+            "xr: action set gameplay attached ({suggested} of 3 profiles' bindings)"
+        ));
+        Ok(a)
+    }
+
+    /// The binding of `input` to `path`.
+    fn binding(&self, input: Input, path: xr::Path) -> xr::Binding<'_> {
+        match input {
+            Input::A => xr::Binding::new(&self.a, path),
+            Input::B => xr::Binding::new(&self.b, path),
+            Input::X => xr::Binding::new(&self.x, path),
+            Input::Y => xr::Binding::new(&self.y, path),
+            Input::Menu => xr::Binding::new(&self.menu, path),
+            Input::Click(h) => xr::Binding::new(&self.clicks[h], path),
+            Input::Trigger(h) => xr::Binding::new(&self.triggers[h], path),
+            Input::Squeeze(h) => xr::Binding::new(&self.squeezes[h], path),
+            Input::Stick(h) => xr::Binding::new(&self.sticks[h], path),
+            Input::Haptic(_) => xr::Binding::new(&self.haptic, path),
+        }
+    }
+
+    /// The controllers' state now (after `xrSyncActions`); an input that
+    /// can't be read reads as at rest.
+    fn read(&self, session: &xr::Session<xr::Vulkan>) -> Result<Controllers, String> {
+        let flag = |a: &xr::Action<bool>| {
+            a.state(session, xr::Path::NULL)
+                .map(|s| s.is_active && s.current_state)
+                .map_err(|e| fail("xrGetActionStateBoolean", e))
+        };
+        let value = |a: &xr::Action<f32>| {
+            a.state(session, xr::Path::NULL)
+                .map(|s| if s.is_active { s.current_state } else { 0.0 })
+                .map_err(|e| fail("xrGetActionStateFloat", e))
+        };
+        let stick = |a: &xr::Action<xr::Vector2f>| {
+            a.state(session, xr::Path::NULL)
+                .map(|s| {
+                    if s.is_active {
+                        [s.current_state.x, s.current_state.y]
+                    } else {
+                        [0.0; 2]
+                    }
+                })
+                .map_err(|e| fail("xrGetActionStateVector2f", e))
+        };
+        Ok(Controllers {
+            a: flag(&self.a)?,
+            b: flag(&self.b)?,
+            x: flag(&self.x)?,
+            y: flag(&self.y)?,
+            menu: flag(&self.menu)?,
+            clicks: [flag(&self.clicks[0])?, flag(&self.clicks[1])?],
+            triggers: [value(&self.triggers[0])?, value(&self.triggers[1])?],
+            squeezes: [value(&self.squeezes[0])?, value(&self.squeezes[1])?],
+            sticks: [stick(&self.sticks[0])?, stick(&self.sticks[1])?],
+        })
+    }
+
+    /// One frame's input: with the focus, `xrSyncActions` and the states
+    /// as the game's pad, and the game's rumble on the hands; without it,
+    /// nothing pressed and the hands still.
+    fn update(&mut self, session: &xr::Session<xr::Vulkan>, focused: bool) {
+        let c = if focused {
+            match session
+                .sync_actions(&[xr::ActiveActionSet::new(&self.set)])
+                .map_err(|e| fail("xrSyncActions", e))
+                .and_then(|()| self.read(session))
+            {
+                Ok(c) => {
+                    self.synced += 1;
+                    if self.synced == 1 {
+                        crate::log::note(&format!(
+                            "xr: controllers synced and read (first frame with the focus): {c:?}"
+                        ));
+                    }
+                    c
+                }
+                Err(e) => {
+                    self.failures += 1;
+                    if self.failures.is_power_of_two() {
+                        crate::log::note(&format!("xr: controllers ({}x): {e}", self.failures));
+                    }
+                    Controllers::default()
+                }
+            }
+        } else {
+            Controllers::default()
+        };
+        self.pad = Pad::map(&c, &self.pad);
+        crate::xr::set_pad(self.pad);
+        let motors = if focused { crate::xr::rumble() } else { [0; 2] };
+        self.rumble(session, motors);
+    }
+
+    /// The game's motors (left, right) on the hands (left, right):
+    /// renewed pulses while on, stopped when it goes to 0.
+    fn rumble(&mut self, session: &xr::Session<xr::Vulkan>, motors: [u16; 2]) {
+        let now = std::time::Instant::now();
+        for hand in 0..2 {
+            let speed = motors[hand];
+            let path = self.hands[hand];
+            if speed == 0 {
+                if self.pulsed[hand].take().is_some() {
+                    let _ = self.haptic.stop_feedback(session, path);
+                }
+                continue;
+            }
+            let due = self.pulsed[hand]
+                .is_none_or(|(at, was)| was != speed || now.duration_since(at) >= RUMBLE_RENEW);
+            if !due {
+                continue;
+            }
+            let pulse = xr::HapticVibration::new()
+                .amplitude(f32::from(speed) / 65535.0)
+                .duration(xr::Duration::from_nanos(
+                    i64::try_from(RUMBLE_PULSE.as_nanos()).unwrap_or(i64::MAX),
+                ))
+                .frequency(xr::FREQUENCY_UNSPECIFIED);
+            if let Err(e) = self.haptic.apply_feedback(session, path, &pulse) {
+                self.failures += 1;
+                if self.failures.is_power_of_two() {
+                    crate::log::note(&format!("xr: haptics ({}x): {e}", self.failures));
+                }
+            }
+            self.pulsed[hand] = Some((now, speed));
+        }
+    }
+}
+
 impl Xr {
+    /// The controllers for the game's next update (before `xrWaitFrame`).
+    fn input(&mut self) {
+        let focused = self.running && self.state == xr::SessionState::FOCUSED;
+        if let Some(a) = self.actions.as_mut() {
+            a.update(&self.session, focused);
+        }
+    }
+
     /// Handles the runtime's events: the session's state, a recentre, the
     /// end.
     fn poll(&mut self) {
@@ -861,8 +1195,10 @@ impl Xr {
             .map_err(|e| fail("the swapchain image's release", e))
     }
 
-    /// Waits for the next frame and locates the head for it.
+    /// Waits for the next frame and locates the head for it (the
+    /// controllers first: the game's next update reads them).
     fn wait(&mut self) -> Result<(), String> {
+        self.input();
         let state = self.waiter.wait().map_err(|e| fail("xrWaitFrame", e))?;
         let period = state.predicted_display_period.as_nanos();
         if period > 0 {
@@ -914,6 +1250,8 @@ impl Xr {
     ) {
         self.poll();
         if !self.running {
+            // nothing pressed, the hands still
+            self.input();
             return;
         }
         if let Err(e) = self.frame(device, queue, world, ui, view) {
