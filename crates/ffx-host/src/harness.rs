@@ -1508,6 +1508,22 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             ["pacing", "stop"] => Ok(format!("ok {}", shared.clock.pacing.stop()?)),
             _ => Err("pacing start|stop".into()),
         },
+        // where the wall time between two flips goes (`crate::perf`)
+        "frametime" => match words.as_slice() {
+            ["frametime", "start"] => {
+                crate::perf::start(shared.clock.frame(), shared.clock.flips())?;
+                Ok("ok".into())
+            }
+            ["frametime", "stop"] => Ok(format!(
+                "ok {}",
+                crate::perf::stop(shared.clock.frame(), shared.clock.flips(), |port| {
+                    shared
+                        .port_name(port)
+                        .map_or_else(|| format!("{port:#010x}"), ToString::to_string)
+                })?
+            )),
+            _ => Err("frametime start|stop".into()),
+        },
         // the sampler's window (`crate::sample`, `FFX_HOST_SAMPLE`)
         "sample" => match words.get(1).copied() {
             Some("reset") if crate::sample::reset(shared) => Ok("ok".into()),

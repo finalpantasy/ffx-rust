@@ -11,10 +11,17 @@
 //! leave and reset, a third of the headless boot's CPU in futex calls). Waits also wake
 //! every [`SLICE`] to see whether the run is ending
 //! ([`Objects::stopping`]), so no host thread outlives the run blocked.
+//!
+//! A critical section that is free is entered, and one nobody waits for
+//! is left, without that lock ([`Sections`]): the render thread enters
+//! and leaves a few sections around every Direct3D call, the main thread
+//! others all through its update, and through the one lock each of those
+//! was a locked map lookup both threads queued for. Only a thread that
+//! has to block takes the lock, and a leave takes it only to wake one.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::exec::MAIN_THREAD;
@@ -97,25 +104,214 @@ impl Obj {
     }
 }
 
-/// A critical section: its owner's thread id (0: free) and recursion
-/// count.
-#[derive(Debug, Clone, Copy, Default)]
-struct Section {
-    owner: u32,
-    count: u32,
+/// A critical section: its owner's thread id (0: free), the owner's
+/// recursion count, and how many threads are blocked entering it.
+#[derive(Debug, Default)]
+struct SectionSlot {
+    /// The game address of the `CRITICAL_SECTION` (0: a slot never used,
+    /// [`GONE`]: a deleted section's). Written under the lock only.
+    at: AtomicU32,
+    owner: AtomicU32,
+    /// The owner's alone to read and write.
+    count: AtomicU32,
+    /// Blocked `EnterCriticalSection`s ([`Objects::section_wait`]).
+    waiters: AtomicU32,
+}
+
+/// The address of a deleted section's slot: no section's (it is not a
+/// multiple of four), and free for the next new one.
+const GONE: u32 = u32::MAX;
+
+impl SectionSlot {
+    /// `me` takes the section if it is free or `me`'s already.
+    fn try_enter(&self, me: u32) -> bool {
+        if self.owner.load(Ordering::Relaxed) == me {
+            self.count
+                .store(self.count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            return true;
+        }
+        if self
+            .owner
+            .compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.count.store(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// `me` leaves the section once; whether that freed it with a thread
+    /// blocked on it, which the caller then wakes
+    /// ([`Objects::wake_sections`]).
+    ///
+    /// The blocked thread counts itself in `waiters` and then tries the
+    /// section; this frees the section and then reads `waiters`. Both
+    /// pairs are sequentially consistent, so either that try sees the
+    /// section free or this sees the waiter.
+    fn leave(&self, me: u32) -> bool {
+        if self.owner.load(Ordering::Relaxed) != me {
+            return false;
+        }
+        let count = self.count.load(Ordering::Relaxed);
+        if count == 0 {
+            return false;
+        }
+        self.count.store(count - 1, Ordering::Relaxed);
+        if count > 1 {
+            return false;
+        }
+        self.owner.store(0, Ordering::SeqCst);
+        self.waiters.load(Ordering::SeqCst) != 0
+    }
+
+    /// As new: free (a section initialised again, or deleted). Whether a
+    /// thread is blocked on it.
+    fn reset(&self) -> bool {
+        self.count.store(0, Ordering::Relaxed);
+        self.owner.store(0, Ordering::SeqCst);
+        self.waiters.load(Ordering::SeqCst) != 0
+    }
+}
+
+/// How many sections [`Sections`] holds by default: the game has a few
+/// hundred alive at a time.
+const SECTION_SLOTS: usize = 1 << 14;
+
+/// The critical sections by the game address of their `CRITICAL_SECTION`:
+/// an open-addressed table that is read without the lock. A slot gets its
+/// address under the lock and keeps it until the section is deleted
+/// ([`GONE`]); a slot once used is never empty again, so a probe that
+/// reaches an empty slot has seen every slot the address could be in.
+///
+/// As in the original, a section deleted while another thread enters or
+/// leaves it is the game's error: here that thread may find the slot the
+/// next new section got.
+struct Sections {
+    slots: Box<[SectionSlot]>,
+    /// `32 - log2(slots.len())`.
+    shift: u32,
+    /// Slots that ever had an address (it only grows; under the lock).
+    used: AtomicUsize,
+}
+
+impl std::fmt::Debug for Sections {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sections")
+            .field("slots", &self.slots.len())
+            .field("used", &self.used)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Sections {
+    fn default() -> Self {
+        Self::new(SECTION_SLOTS)
+    }
+}
+
+impl Sections {
+    /// A table of `slots` slots (a power of two, at least two).
+    fn new(slots: usize) -> Self {
+        assert!(slots.is_power_of_two() && slots >= 2);
+        Self {
+            slots: (0..slots).map(|_| SectionSlot::default()).collect(),
+            shift: 32 - slots.trailing_zeros(),
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    /// Where the probe for `at` starts.
+    fn start(&self, at: u32) -> usize {
+        (at.wrapping_mul(0x9e37_79b1) >> self.shift) as usize
+    }
+
+    /// The section at `at`, if the table has it. Without the lock.
+    fn find(&self, at: u32) -> Option<&SectionSlot> {
+        if at == 0 || at == GONE {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = self.start(at);
+        for _ in 0..self.slots.len() {
+            let slot = &self.slots[i];
+            match slot.at.load(Ordering::Acquire) {
+                a if a == at => return Some(slot),
+                0 => return None,
+                _ => i = (i + 1) & mask,
+            }
+        }
+        None
+    }
+
+    /// The section at `at`, added if the table does not have it; `None`
+    /// when it has no room (the caller keeps the section itself:
+    /// [`Inner::spilled`]). Under the lock.
+    fn claim(&self, at: u32) -> Option<&SectionSlot> {
+        if at == 0 || at == GONE {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = self.start(at);
+        let mut free = None;
+        for _ in 0..self.slots.len() {
+            let slot = &self.slots[i];
+            match slot.at.load(Ordering::Acquire) {
+                a if a == at => return Some(slot),
+                0 => {
+                    // a slot never used, while one in four stays empty
+                    // (every probe ends at an empty slot)
+                    if free.is_none()
+                        && self.used.load(Ordering::Relaxed) < self.slots.len() / 4 * 3
+                    {
+                        self.used.fetch_add(1, Ordering::Relaxed);
+                        free = Some(slot);
+                    }
+                    break;
+                }
+                GONE => {
+                    if free.is_none() {
+                        free = Some(slot);
+                    }
+                }
+                _ => {}
+            }
+            i = (i + 1) & mask;
+        }
+        let slot = free?;
+        slot.reset();
+        slot.at.store(at, Ordering::Release);
+        Some(slot)
+    }
+}
+
+/// A section: the table's, or one the table had no room for.
+enum Sec<'a> {
+    Slot(&'a SectionSlot),
+    Spilled(Arc<SectionSlot>),
+}
+
+impl std::ops::Deref for Sec<'_> {
+    type Target = SectionSlot;
+
+    fn deref(&self) -> &SectionSlot {
+        match self {
+            Self::Slot(s) => s,
+            Self::Spilled(s) => s,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct Inner {
     objects: HashMap<u32, Obj>,
-    /// Critical sections by the game address of their `CRITICAL_SECTION`.
-    sections: HashMap<u32, Section>,
+    /// The critical sections [`Sections`] had no room for, by the game
+    /// address of their `CRITICAL_SECTION` (and the one at address 0).
+    spilled: HashMap<u32, Arc<SectionSlot>>,
     /// Threads `TerminateThread` ended, by game thread id: the exit code.
     killed: HashMap<u32, u32>,
     /// Blocked waits per object handle ([`Objects::wait`]).
     waiting: HashMap<u32, u32>,
-    /// Blocked `EnterCriticalSection`s per section.
-    section_waiting: HashMap<u32, u32>,
     /// The thread that last signalled each event or semaphore
     /// (`SetEvent`, `ReleaseSemaphore`): the one a waiter waits for.
     signaller: HashMap<u32, u32>,
@@ -186,8 +382,16 @@ impl Inner {
         })
     }
 
+    /// The owner of the section at `at` (0: free), if there is one.
+    fn section_owner(&self, sections: &Sections, at: u32) -> Option<u32> {
+        sections
+            .find(at)
+            .or_else(|| self.spilled.get(&at).map(|s| &**s))
+            .map(|s| s.owner.load(Ordering::SeqCst))
+    }
+
     /// What thread `id` waits for, in words.
-    fn blocked_text(&self, id: u32) -> Option<String> {
+    fn blocked_text(&self, sections: &Sections, id: u32) -> Option<String> {
         Some(match self.blocked.get(&id)? {
             Blocked::Objects(h) => {
                 let list: Vec<String> = h
@@ -208,13 +412,12 @@ impl Inner {
                     .collect();
                 format!("waits for {}", list.join(", "))
             }
-            Blocked::Section(at) => match self.sections.get(at) {
-                Some(s) if s.owner != 0 => format!(
-                    "waits for critical section {at:#010x}, held by thread {:#x}{}",
-                    s.owner,
-                    if self.killed.contains_key(&s.owner) {
+            Blocked::Section(at) => match self.section_owner(sections, *at) {
+                Some(owner) if owner != 0 => format!(
+                    "waits for critical section {at:#010x}, held by thread {owner:#x}{}",
+                    if self.killed.contains_key(&owner) {
                         " (terminated)"
-                    } else if self.ended.contains(&s.owner) {
+                    } else if self.ended.contains(&owner) {
                         " (ended)"
                     } else {
                         ""
@@ -247,6 +450,7 @@ fn note_wait(map: &mut HashMap<u32, u32>, key: u32, on: bool) {
 pub struct Objects {
     inner: Mutex<Inner>,
     changed: Condvar,
+    sections: Sections,
     stopping: AtomicBool,
     /// Some thread was terminated ([`Objects::killed`]'s fast path).
     any_killed: AtomicBool,
@@ -320,7 +524,7 @@ impl Objects {
     /// is not in a wait or a critical section).
     #[must_use]
     pub fn blocked(&self, id: u32) -> Option<String> {
-        self.lock().blocked_text(id)
+        self.lock().blocked_text(&self.sections, id)
     }
 
     /// The thread holding the critical section game thread `id` waits
@@ -329,7 +533,7 @@ impl Objects {
     pub fn section_holder(&self, id: u32) -> Option<u32> {
         let inner = self.lock();
         match inner.blocked.get(&id)? {
-            Blocked::Section(at) => inner.sections.get(at).map(|s| s.owner).filter(|&o| o != 0),
+            Blocked::Section(at) => inner.section_owner(&self.sections, *at).filter(|&o| o != 0),
             Blocked::Objects(_) => None,
         }
     }
@@ -555,36 +759,100 @@ impl Objects {
         }
     }
 
+    /// The section at `at`, new if there is none. Under the lock.
+    fn section(&self, g: &mut Inner, at: u32) -> Sec<'_> {
+        if let Some(s) = g.spilled.get(&at) {
+            return Sec::Spilled(Arc::clone(s));
+        }
+        match self.sections.claim(at) {
+            Some(s) => Sec::Slot(s),
+            None => {
+                let s = Arc::new(SectionSlot {
+                    at: AtomicU32::new(at),
+                    ..SectionSlot::default()
+                });
+                g.spilled.insert(at, Arc::clone(&s));
+                Sec::Spilled(s)
+            }
+        }
+    }
+
+    /// Wakes the threads blocked on a section that was just freed. Taking
+    /// the lock first lets a thread that counted itself as waiting, and
+    /// then found the section still held, get to its wait: it holds the
+    /// lock from the one to the other ([`Objects::section_wait`]).
+    #[cold]
+    fn wake_sections(&self) {
+        drop(self.lock());
+        self.changed.notify_all();
+    }
+
     /// `InitializeCriticalSection*`.
     pub fn section_init(&self, at: u32) {
-        self.lock().sections.insert(at, Section::default());
+        let mut g = self.lock();
+        let wake = self.section(&mut g, at).reset();
+        drop(g);
+        if wake {
+            self.changed.notify_all();
+        }
     }
 
     /// `DeleteCriticalSection`.
     pub fn section_delete(&self, at: u32) {
-        self.lock().sections.remove(&at);
+        let mut g = self.lock();
+        let s = match g.spilled.remove(&at) {
+            Some(s) => Sec::Spilled(s),
+            None => match self.sections.find(at) {
+                Some(s) => Sec::Slot(s),
+                None => return,
+            },
+        };
+        // a thread blocked on it sees the address gone and starts over
+        s.at.store(GONE, Ordering::Release);
+        let wake = s.reset();
+        drop(g);
+        if wake {
+            self.changed.notify_all();
+        }
+    }
+
+    /// `EnterCriticalSection` by `me` when it does not block (the section
+    /// is free, or `me`'s already): whether `me` has it now. Without the
+    /// lock; false also for a section not seen before.
+    #[must_use]
+    pub fn section_enter_free(&self, at: u32, me: u32) -> bool {
+        self.sections.find(at).is_some_and(|s| s.try_enter(me))
     }
 
     /// `EnterCriticalSection` by `me` (blocks); false when the run ended
     /// before it got the section, or (the main thread) when its owner
     /// stopped on a failure, so it is never left ([`Objects::take_dead`]).
     pub fn section_enter(&self, at: u32, me: u32) -> bool {
+        self.section_enter_free(at, me) || self.section_wait(at, me)
+    }
+
+    /// [`Objects::section_enter`] of a section that is held, or new.
+    #[cold]
+    fn section_wait(&self, at: u32, me: u32) -> bool {
         let mut g = self.lock();
+        let mut s = self.section(&mut g, at);
+        // counted before the try: a leave from here on sees this thread
+        // and wakes it ([`SectionSlot::leave`])
+        s.waiters.fetch_add(1, Ordering::SeqCst);
         let mut noted = false;
-        loop {
-            let s = g.sections.entry(at).or_default();
-            if s.owner == 0 || s.owner == me {
-                s.owner = me;
-                s.count += 1;
-                if noted {
-                    g.blocked.remove(&me);
-                }
-                return true;
+        let entered = loop {
+            if s.at.load(Ordering::Acquire) != at {
+                // deleted while this thread waited: a new section now
+                s.waiters.fetch_sub(1, Ordering::SeqCst);
+                s = self.section(&mut g, at);
+                s.waiters.fetch_add(1, Ordering::SeqCst);
             }
-            let owner = s.owner;
+            if s.try_enter(me) {
+                break true;
+            }
+            let owner = s.owner.load(Ordering::SeqCst);
             if self.stopping() || g.killed.contains_key(&me) {
-                g.blocked.remove(&me);
-                return false;
+                break false;
             }
             if me == MAIN_THREAD
                 && self.any_failed.load(Ordering::Acquire)
@@ -599,13 +867,15 @@ impl Objects {
                     ),
                     eip: f.eip,
                 });
-                g.blocked.remove(&me);
-                return false;
+                break false;
             }
             // a terminated thread never leaves what it holds (it unwinds
             // at its next call, `LeaveCriticalSection` included), nor one
             // that ended without leaving it
-            if me == MAIN_THREAD && (g.ended.contains(&owner) || g.killed.contains_key(&owner)) {
+            if me == MAIN_THREAD
+                && owner != 0
+                && (g.ended.contains(&owner) || g.killed.contains_key(&owner))
+            {
                 let how = if g.killed.contains_key(&owner) {
                     "was terminated (TerminateThread)"
                 } else {
@@ -619,51 +889,40 @@ impl Objects {
                     ),
                     eip: at,
                 });
-                g.blocked.remove(&me);
-                return false;
+                break false;
             }
             if !noted {
                 g.blocked.insert(me, Blocked::Section(at));
                 noted = true;
             }
-            note_wait(&mut g.section_waiting, at, true);
             g = self
                 .changed
                 .wait_timeout(g, SLICE)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
-            note_wait(&mut g.section_waiting, at, false);
-        }
+        };
+        s.waiters.fetch_sub(1, Ordering::SeqCst);
+        g.blocked.remove(&me);
+        entered
     }
 
     /// `TryEnterCriticalSection` by `me`.
     pub fn section_try(&self, at: u32, me: u32) -> bool {
-        let mut g = self.lock();
-        let s = g.sections.entry(at).or_default();
-        if s.owner == 0 || s.owner == me {
-            s.owner = me;
-            s.count += 1;
-            true
-        } else {
-            false
+        if self.section_enter_free(at, me) {
+            return true;
         }
+        let mut g = self.lock();
+        self.section(&mut g, at).try_enter(me)
     }
 
     /// `LeaveCriticalSection` by `me`.
     pub fn section_leave(&self, at: u32, me: u32) {
-        let mut g = self.lock();
-        if let Some(s) = g.sections.get_mut(&at)
-            && s.owner == me
-            && s.count > 0
-        {
-            s.count -= 1;
-            if s.count == 0 {
-                s.owner = 0;
-                if g.section_waiting.contains_key(&at) {
-                    drop(g);
-                    self.changed.notify_all();
-                }
-            }
+        let wake = match self.sections.find(at) {
+            Some(s) => s.leave(me),
+            None => self.lock().spilled.get(&at).is_some_and(|s| s.leave(me)),
+        };
+        if wake {
+            self.wake_sections();
         }
     }
 }
@@ -886,6 +1145,167 @@ mod tests {
         assert!(
             o.take_dead()
                 .is_some_and(|d| d.why.starts_with("thread 0xc ended holding"))
+        );
+    }
+
+    /// Many threads in and out of a few sections, each adding to a count
+    /// its section guards: no addition is lost, and every thread ends.
+    #[test]
+    fn critical_sections_exclude_under_contention() {
+        const THREADS: u32 = 8;
+        const ROUNDS: u32 = 20_000;
+        let o = Arc::new(Objects::default());
+        let counts: Arc<Vec<AtomicU32>> = Arc::new((0..3).map(|_| AtomicU32::new(0)).collect());
+        let threads: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (o, counts) = (Arc::clone(&o), Arc::clone(&counts));
+                std::thread::spawn(move || {
+                    let me = 0x2000 + t;
+                    for round in 0..ROUNDS {
+                        let i = (round + t) % 3;
+                        let at = 0x5000 + 0x18 * i;
+                        let count = &counts[i as usize];
+                        assert!(o.section_enter(at, me));
+                        // entered again by its owner, as the game does
+                        assert!(o.section_enter(at, me));
+                        // not one atomic step: a second thread in here
+                        // loses an addition
+                        let n = count.load(Ordering::Relaxed);
+                        std::hint::spin_loop();
+                        count.store(n + 1, Ordering::Relaxed);
+                        o.section_leave(at, me);
+                        o.section_leave(at, me);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let total: u32 = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+        assert_eq!(total, THREADS * ROUNDS);
+        // all left: free for anyone
+        assert!(o.section_try(0x5000, 1));
+    }
+
+    #[test]
+    fn a_leave_wakes_the_thread_blocked_on_the_section() {
+        let o = Arc::new(Objects::default());
+        // a wake lost would show as a wait's whole slice
+        let mut slow = 0;
+        for round in 0..200u32 {
+            let at = 0x6000 + 0x18 * (round % 4);
+            assert!(o.section_enter(at, 1));
+            let o2 = Arc::clone(&o);
+            let t = std::thread::spawn(move || {
+                let entered = o2.section_enter(at, 2);
+                o2.section_leave(at, 2);
+                entered
+            });
+            // sometimes before the other thread blocks, sometimes after
+            if round % 2 == 0 {
+                while o.blocked(2).is_none() {
+                    std::thread::yield_now();
+                }
+            }
+            let left = Instant::now();
+            o.section_leave(at, 1);
+            assert!(t.join().unwrap());
+            if left.elapsed() >= SLICE - Duration::from_millis(5) {
+                slow += 1;
+            }
+        }
+        // a busy machine may hold a thread up for a slice once or twice;
+        // lost wakes would do it in most rounds
+        assert!(slow <= 4, "{slow} of 200 leaves woke nobody");
+    }
+
+    #[test]
+    fn a_deleted_sections_slot_serves_the_next_new_section() {
+        let o = Objects {
+            sections: Sections::new(4),
+            ..Objects::default()
+        };
+        // three of the four slots get an address, the rest spill
+        for at in [0x100, 0x118, 0x130, 0x148, 0x160] {
+            o.section_init(at);
+            assert!(o.section_enter(at, 7));
+            assert!(!o.section_try(at, 8));
+        }
+        assert_eq!(o.sections.used.load(Ordering::Relaxed), 3);
+        assert_eq!(o.lock().spilled.len(), 2);
+        assert!(o.sections.find(0x148).is_none() && o.sections.find(0x130).is_some());
+        // a spilled section leaves and is deleted like any other
+        o.section_leave(0x148, 7);
+        assert!(o.section_try(0x148, 8));
+        o.section_delete(0x148);
+        assert_eq!(o.lock().spilled.len(), 1);
+        // a deleted one is free again under its address, as a new section
+        o.section_delete(0x118);
+        assert!(o.sections.find(0x118).is_none());
+        assert!(o.section_try(0x118, 8));
+        o.section_delete(0x118);
+        // and its slot serves another address; the others are still held
+        assert!(o.section_enter(0x200, 9));
+        assert!(o.sections.find(0x200).is_some());
+        assert_eq!(o.sections.used.load(Ordering::Relaxed), 3);
+        for at in [0x100, 0x130, 0x160] {
+            assert!(!o.section_try(at, 8), "{at:#x}");
+            o.section_leave(at, 7);
+            assert!(o.section_try(at, 8), "{at:#x}");
+        }
+        // address 0 is a section too (never the table's)
+        assert!(o.section_enter(0, 7));
+        assert!(!o.section_try(0, 8));
+        o.section_leave(0, 7);
+        assert!(o.section_try(0, 8));
+        // a leave by a thread that does not hold it changes nothing
+        o.section_leave(0x200, 8);
+        assert!(!o.section_try(0x200, 8));
+    }
+
+    #[test]
+    fn a_thread_blocked_on_a_section_that_is_deleted_enters_the_new_one() {
+        let o = Arc::new(Objects::default());
+        assert!(o.section_enter(0x700, 1));
+        let o2 = Arc::clone(&o);
+        let t = std::thread::spawn(move || o2.section_enter(0x700, 2));
+        while o.blocked(2).is_none() {
+            std::thread::yield_now();
+        }
+        o.section_delete(0x700);
+        assert!(t.join().unwrap());
+        assert!(!o.section_try(0x700, 1), "thread 2 holds the new section");
+        assert!(o.blocked(2).is_none());
+    }
+
+    /// Timing only (`--ignored --nocapture`): a free section entered and
+    /// left, by one thread alone and while a second thread does the same
+    /// on another section (the main and the render thread).
+    #[test]
+    #[ignore = "a benchmark: prints the time of an enter and leave"]
+    fn bench_section_enter_and_leave() {
+        const N: u32 = 2_000_000;
+        fn run(o: &Objects, at: u32, me: u32) -> f64 {
+            let t = Instant::now();
+            for _ in 0..N {
+                o.section_enter(at, me);
+                o.section_leave(at, me);
+            }
+            t.elapsed().as_secs_f64() * 1e9 / f64::from(N)
+        }
+        let o = Arc::new(Objects::default());
+        for at in (0x1000..0x4000).step_by(0x18) {
+            o.section_init(at);
+        }
+        let alone = run(&o, 0x1000, 1);
+        let o2 = Arc::clone(&o);
+        let other = std::thread::spawn(move || run(&o2, 0x1018, 2));
+        let with = run(&o, 0x1000, 1);
+        let theirs = other.join().unwrap();
+        println!(
+            "section enter and leave: alone {alone:.1} ns; two threads on two sections \
+             {with:.1} and {theirs:.1} ns"
         );
     }
 }

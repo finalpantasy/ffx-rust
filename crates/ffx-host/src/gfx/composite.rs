@@ -54,7 +54,7 @@ pub(super) struct Objects {
 
 /// `D3D11_BLEND_DESC`: no alpha to coverage, one target: `ONE`,
 /// `INV_SRC_ALPHA`, `ADD` for colour and alpha, all channels written.
-fn blend_desc() -> Vec<u8> {
+pub(super) fn blend_desc() -> Vec<u8> {
     let mut words = vec![0u32, 0];
     // BlendEnable, Src ONE (2), Dest INV_SRC_ALPHA (6), ADD (1), the same
     // for alpha, write mask 0xf
@@ -66,7 +66,7 @@ fn blend_desc() -> Vec<u8> {
 
 /// `D3D11_RASTERIZER_DESC`: solid (3), no culling (1), depth clip on,
 /// no scissor, no multisampling.
-fn raster_desc() -> Vec<u8> {
+pub(super) fn raster_desc() -> Vec<u8> {
     [3u32, 1, 0, 0, 0, 0, 1, 0, 0, 0]
         .iter()
         .flat_map(|w| w.to_le_bytes())
@@ -203,7 +203,7 @@ impl Gfx {
 
 /// `composite.hlsl`'s `vs_main`, `vs_4_0`.
 #[rustfmt::skip]
-const VS_DXBC: [u8; 688] = [
+pub(super) const VS_DXBC: [u8; 688] = [
     0x44, 0x58, 0x42, 0x43, 0x1e, 0x60, 0x01, 0x06, 0x64, 0xab, 0xba, 0x51,
     0xbf, 0x64, 0x19, 0x10, 0x38, 0x3a, 0x4d, 0x2b, 0x01, 0x00, 0x00, 0x00,
     0xb0, 0x02, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00,
@@ -266,7 +266,7 @@ const VS_DXBC: [u8; 688] = [
 
 /// `composite.hlsl`'s `ps_main`, `ps_4_0`.
 #[rustfmt::skip]
-const PS_DXBC: [u8; 656] = [
+pub(super) const PS_DXBC: [u8; 656] = [
     0x44, 0x58, 0x42, 0x43, 0x37, 0x93, 0xff, 0xd1, 0x0f, 0xd1, 0x2c, 0xd4,
     0x97, 0x17, 0xa7, 0xba, 0xc8, 0x55, 0xd0, 0x37, 0x01, 0x00, 0x00, 0x00,
     0x90, 0x02, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00,

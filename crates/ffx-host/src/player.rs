@@ -342,11 +342,17 @@ mod tests {
         assert_eq!(steam_install(&root), None);
         let game = apps.join("common/FINAL FANTASY FFX&FFX-2 HD Remaster");
         game_at(&game);
-        assert_eq!(steam_install(&root), Some(game.clone()));
-        assert_eq!(
-            find_game(None, None, None, std::slice::from_ref(&root)),
-            Some(game)
-        );
+        // (Windows finds `SteamApps` as `steamapps`: the same folder)
+        let same = |found: Option<PathBuf>| {
+            found.is_some_and(|p| crate::files::same_file(&p, &game) && p.join("FFX.exe").is_file())
+        };
+        assert!(same(steam_install(&root)), "{:?}", steam_install(&root));
+        assert!(same(find_game(
+            None,
+            None,
+            None,
+            std::slice::from_ref(&root)
+        )));
         let _ = std::fs::remove_dir_all(&t);
     }
 

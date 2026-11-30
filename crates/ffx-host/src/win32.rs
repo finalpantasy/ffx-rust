@@ -182,7 +182,7 @@ fn wait_single(e: &mut Exec, args: &Args) -> Ret {
     let id = e.id;
     let t = std::time::Instant::now();
     let r = e.shared().sync.wait(id, &[a(args, 0)], false, a(args, 1));
-    waited(e, false, t);
+    waited(e, "WaitForSingleObject", a(args, 0), false, t);
     end_if_dead(e, r);
     Ret::eax(r)
 }
@@ -212,7 +212,7 @@ fn wait_multiple(e: &mut Exec, args: &Args) -> Ret {
         .shared()
         .sync
         .wait(id, &handles, a(args, 2) != 0, a(args, 3));
-    waited(e, false, t);
+    waited(e, "WaitForMultipleObjects", handles[0], false, t);
     end_if_dead(e, r);
     Ret::eax(r)
 }
@@ -233,7 +233,7 @@ fn sleep(e: &mut Exec, args: &Args) -> Ret {
     }
     let t = std::time::Instant::now();
     real_sleep(e, args);
-    waited(e, true, t);
+    waited(e, "Sleep", a(args, 0), true, t);
     crate::clock::woke(e);
     Ret::VOID
 }
@@ -282,18 +282,30 @@ fn section_init(e: &mut Exec, args: &Args) -> Ret {
     Ret::eax(1)
 }
 
-/// The time a game thread was blocked since `t` (the harness's `timing`).
-fn waited(e: &Exec, sleep: bool, t: std::time::Instant) {
-    e.shared()
-        .clock
-        .waited(e.id, e.is_main(), sleep, t.elapsed());
+/// The time a game thread was blocked since `t` (the harness's `timing`,
+/// and `frametime` with the import, its object and the calling port).
+fn waited(e: &Exec, import: &'static str, object: u32, sleep: bool, t: std::time::Instant) {
+    let d = t.elapsed();
+    e.shared().clock.waited(e.id, e.is_main(), sleep, d);
+    if crate::perf::on() {
+        // the import is the innermost host entry; the one before it called
+        let port = crate::exec::spot::innermost(2)
+            .get(1)
+            .filter(|(k, _)| *k == crate::exec::spot::Kind::Port)
+            .map_or(0, |&(_, what)| what);
+        crate::perf::blocked(import, object, port, sleep, t, d);
+    }
 }
 
 fn section_enter(e: &mut Exec, args: &Args) -> Ret {
     let id = e.id;
+    // free, or this thread's already: nothing waited for, nothing to time
+    if e.shared().sync.section_enter_free(a(args, 0), id) {
+        return Ret::VOID;
+    }
     let t = std::time::Instant::now();
     let entered = e.shared().sync.section_enter(a(args, 0), id);
-    waited(e, false, t);
+    waited(e, "EnterCriticalSection", a(args, 0), false, t);
     if !entered {
         let why = match e.shared().sync.take_dead() {
             Some(f) => Stop::Failed(f.why, f.eip),
