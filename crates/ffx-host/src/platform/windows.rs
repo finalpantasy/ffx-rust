@@ -29,7 +29,9 @@
 //!   `SHGetFolderPathW(CSIDL_PERSONAL)`, `MessageBoxW`.
 //! - **The process end**: `TerminateProcess`.
 //! - **Graphics.** The real D3D11 device ([`crate::d3d11`]), its swap chain
-//!   on the real window.
+//!   on the real window; for the wgpu back end (`FFX_HOST_GFX=wgpu`:
+//!   Direct3D 12 or Vulkan) the same window as a [`super::GfxWindow`]
+//!   ([`gfx_window`]).
 //! - **Timers.** `timeBeginPeriod`/`timeEndPeriod` forward, so `Sleep`
 //!   has the 1 ms granularity the game asks for, not Windows' default
 //!   15.6 ms.
@@ -54,6 +56,7 @@ use super::{DeviceCall, DeviceInfo, Message, Platform, Point, Property, Rect, Wi
 /// too.
 #[path = "../../../ffx-hook/src/rust_audio_out.rs"]
 mod audio_out;
+pub(crate) mod gfx_window;
 mod input;
 /// The documents folder and the message box: `ffx-launch`'s, the same
 /// file, compiled here too.
@@ -170,6 +173,12 @@ fn game_icon(size: i32) -> wm::HICON {
 /// The real window procedure of every game window: queues what the game
 /// must see, answers the rest as Windows does.
 unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
+    // the graphics back end's work for this thread (registered messages
+    // start at 0xC000)
+    if msg >= 0xc000 && msg == gfx_window::message() {
+        gfx_window::run_pending();
+        return 0;
+    }
     match msg {
         WM_SIZE | WM_ACTIVATE | WM_CLOSE => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 32-bit words
@@ -183,6 +192,30 @@ unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     }
     // SAFETY: the arguments Windows gave us.
     unsafe { wm::DefWindowProcA(h, msg, w, l) }
+}
+
+/// `FFX_HOST_DPI_AWARE=1`: makes the process per-monitor DPI aware before
+/// its first window, so on a scaled display the window, its client area
+/// and the screen are in the display's own pixels (a 3840 x 2160 window is
+/// 3840 x 2160 of them). Without it, as before, the program declares
+/// nothing and Windows scales its windows by the display's factor.
+fn dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !std::env::var("FFX_HOST_DPI_AWARE").is_ok_and(|v| v == "1") {
+            return;
+        }
+        // SAFETY: a plain call.
+        let ok =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        crate::log::note(&format!(
+            "windows platform: FFX_HOST_DPI_AWARE=1: per-monitor DPI awareness {}",
+            if ok == 0 { "refused" } else { "set" }
+        ));
+    });
 }
 
 /// The real structure of a game message.
@@ -223,6 +256,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn register_class(&self, style: u32, name: &[u8]) -> u16 {
+        dpi_awareness();
         // SAFETY: plain calls with locals that outlive them.
         unsafe {
             let real = wm::WNDCLASSA {
@@ -265,6 +299,7 @@ impl Platform for WindowsPlatform {
                 std::ptr::null(),
             )
         };
+        gfx_window::created(real);
         hwnd_u32(real)
     }
 
@@ -419,6 +454,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn destroy_window(&self, window: u32) -> i32 {
+        gfx_window::destroyed(hwnd(window));
         // SAFETY: the game's window.
         unsafe { wm::DestroyWindow(hwnd(window)) }
     }
@@ -526,6 +562,10 @@ impl Platform for WindowsPlatform {
 
     fn graphics(&self) -> Box<dyn crate::gfx::Backend> {
         Box::new(crate::d3d11::D3d11::default())
+    }
+
+    fn gfx_window(&self) -> Option<std::sync::Arc<dyn super::GfxWindow>> {
+        gfx_window::game()
     }
 
     fn input_devices(&self) -> bool {
