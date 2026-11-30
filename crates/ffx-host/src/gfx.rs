@@ -357,6 +357,9 @@ pub trait Backend: Send {
     fn query_data(&mut self, id: u32, out: &mut [u8]) -> u32;
     /// `Present(sync, flags)`.
     fn present(&mut self, sync: u32, flags: u32) -> u32;
+    /// VR (`crate::xr`): hands the frame's world and UI to the OpenXR
+    /// session before [`Backend::present`]. Only the wgpu back end has one.
+    fn xr_present(&mut self, _frame: &crate::xr::Frame) {}
     /// The back buffer's size, when the back end has a real one (the mods'
     /// overlay lays itself out on it).
     fn back_buffer_size(&self) -> Option<(u32, u32)> {

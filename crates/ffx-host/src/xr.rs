@@ -1,0 +1,390 @@
+//! VR through OpenXR (docs/spira-vr.md): what the game thread, the mods'
+//! API and the graphics layer share.
+//!
+//! A mod asks for VR ([`request`]) before the device exists; the wgpu back
+//! end then makes its Vulkan device through the OpenXR runtime and runs the
+//! session (`crate::gfx::wgpu::xr`). Each frame:
+//!
+//! - the mod turns the game's camera by [`head`] and widens its field of
+//!   view, and tells the host both views ([`set_view`]);
+//! - the graphics layer splits the frame into the world and the UI (the
+//!   split, [`split_on`]): it copies the world aside where the UI starts and
+//!   lets the UI draw onto a transparent target, so the back buffer holds the
+//!   UI alone;
+//! - at `Present` the back end hands both to the runtime ([`Frame`]): the
+//!   world as a quad far away in the direction it was drawn, the UI as a quad
+//!   in front of the player. The runtime keeps both in place as the head
+//!   moves, at the headset's rate.
+//!
+//! `FFX_XR=split` runs the split and the desktop picture without OpenXR (a
+//! check of the split on any machine).
+
+use std::sync::Mutex;
+
+/// What a mod asks for ([`request`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Request {
+    /// The UI quad's distance in metres.
+    pub ui_distance: f32,
+}
+
+impl Default for Request {
+    fn default() -> Self {
+        Self { ui_distance: 2.0 }
+    }
+}
+
+/// A view's extent: the tangents of its half-angles, left, right, up and
+/// down (left and down negative), as OpenXR's `XrFovf` gives them after
+/// `tan`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Tangents {
+    /// Left edge (negative).
+    pub left: f32,
+    /// Right edge.
+    pub right: f32,
+    /// Top edge.
+    pub up: f32,
+    /// Bottom edge (negative).
+    pub down: f32,
+}
+
+impl Tangents {
+    /// Symmetric tangents for a vertical field of view `fovy` (radians) and
+    /// an aspect ratio (width / height).
+    #[must_use]
+    pub fn from_fovy(fovy: f32, aspect: f32) -> Self {
+        let v = (fovy * 0.5).tan();
+        let h = v * aspect;
+        Self {
+            left: -h,
+            right: h,
+            up: v,
+            down: -v,
+        }
+    }
+
+    /// Whether every edge is finite and the extent isn't empty.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        [self.left, self.right, self.up, self.down]
+            .iter()
+            .all(|t| t.is_finite())
+            && self.right > self.left
+            && self.up > self.down
+    }
+}
+
+/// A rotation as a unit quaternion (x, y, z, w), OpenXR's axes: x right,
+/// y up, the view along -z.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quat(pub [f32; 4]);
+
+impl Default for Quat {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Quat {
+    /// No rotation.
+    pub const IDENTITY: Self = Self([0.0, 0.0, 0.0, 1.0]);
+
+    /// `self` then `other` applied in `self`'s frame (`self * other`).
+    #[must_use]
+    pub fn mul(self, other: Self) -> Self {
+        let [ax, ay, az, aw] = self.0;
+        let [bx, by, bz, bw] = other.0;
+        Self([
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ])
+    }
+
+    /// The inverse of a unit quaternion.
+    #[must_use]
+    pub fn conjugate(self) -> Self {
+        let [x, y, z, w] = self.0;
+        Self([-x, -y, -z, w])
+    }
+
+    /// `v` rotated.
+    #[must_use]
+    pub fn rotate(self, v: [f32; 3]) -> [f32; 3] {
+        let q = self
+            .mul(Quat([v[0], v[1], v[2], 0.0]))
+            .mul(self.conjugate());
+        [q.0[0], q.0[1], q.0[2]]
+    }
+
+    /// The rotation about the vertical axis (y) only: the heading of the
+    /// view direction, without its pitch and roll. Identity when the view
+    /// points straight up or down.
+    #[must_use]
+    pub fn yaw_only(self) -> Self {
+        let f = self.rotate([0.0, 0.0, -1.0]);
+        let (x, z) = (f[0], f[2]);
+        let len = (x * x + z * z).sqrt();
+        if len < 1e-4 {
+            return Self::IDENTITY;
+        }
+        // heading: the angle from -z towards -x (counter-clockwise from above)
+        let yaw = (-x).atan2(-z);
+        let (s, c) = (yaw * 0.5).sin_cos();
+        Self([0.0, s, 0.0, c])
+    }
+
+    /// Normalised; identity for a zero or non-finite quaternion.
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        let n = self.0.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !n.is_finite() || n < 1e-6 {
+            return Self::IDENTITY;
+        }
+        Self(self.0.map(|v| v / n))
+    }
+}
+
+/// The views of the frame being drawn ([`set_view`]).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FrameView {
+    /// The game's own extent: where its UI and its markers are placed.
+    pub game: Tangents,
+    /// The extent the world is drawn with (the game's, widened).
+    pub render: Tangents,
+    /// The head's rotation the world was drawn with, relative to the
+    /// player's forward ([`head`] when the mod asked).
+    pub head: Quat,
+    /// Draw the whole frame on the UI quad, opaque (a pre-rendered room,
+    /// a movie, the mod's head look off).
+    pub flat: bool,
+}
+
+/// The frame handed to the back end at `Present` (`Backend::xr_present`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    /// The layer's copy of the world (a texture id of the layer's own),
+    /// `None` when the split saw no world this frame (the whole frame is
+    /// on the back buffer then and goes onto the UI quad, opaque).
+    pub world: Option<u32>,
+    /// The back buffer (the UI over transparency when `world` is set).
+    pub ui: u32,
+    /// The views (`set_view`).
+    pub view: FrameView,
+}
+
+/// The session's state, as the mods see it ([`status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(i32)]
+pub enum Status {
+    /// Nobody asked.
+    #[default]
+    Off = 0,
+    /// Asked; the device isn't made yet.
+    Requested = 1,
+    /// The session runs and the headset shows the game.
+    Running = 2,
+    /// The session runs but the headset shows something else (the
+    /// runtime's menu, the headset is off).
+    Idle = 3,
+    /// No runtime, no headset, or the back end can't (D3D11): the game
+    /// stays on the desktop.
+    Unavailable = 4,
+    /// The runtime ended the session (the player quit VR).
+    Ended = 5,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    request: Option<Request>,
+    status: Status,
+    /// Why it's unavailable or ended.
+    reason: String,
+    /// The head's rotation in the reference space, predicted for the next
+    /// frame's display.
+    head: Quat,
+    /// The player's forward (yaw only) in the reference space.
+    forward: Quat,
+    /// A recentre is due at the next head pose.
+    recenter: bool,
+    /// The headset's refresh rate (Hz), 0 unknown.
+    refresh: f32,
+    /// This frame's views.
+    view: FrameView,
+    /// The headset's per-eye extents (union of both eyes).
+    eyes: Tangents,
+}
+
+static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+
+fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
+    let mut g = SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(g.get_or_insert_with(Shared::default))
+}
+
+/// Asks for VR (a mod, before the boot). False when the device already
+/// exists (too late; the next start).
+pub fn request(r: Request) -> bool {
+    with(|s| {
+        if s.status != Status::Off && s.status != Status::Requested {
+            return false;
+        }
+        s.request = Some(r);
+        s.status = Status::Requested;
+        true
+    })
+}
+
+/// What was asked for, if anything.
+#[must_use]
+pub fn requested() -> Option<Request> {
+    with(|s| s.request)
+}
+
+/// The session's state.
+#[must_use]
+pub fn status() -> Status {
+    with(|s| s.status)
+}
+
+/// Why VR is unavailable or ended (empty otherwise).
+#[must_use]
+pub fn reason() -> String {
+    with(|s| s.reason.clone())
+}
+
+/// The back end's word on the session.
+pub fn set_status(status: Status, reason: &str) {
+    let changed = with(|s| {
+        let changed = s.status != status;
+        s.status = status;
+        s.reason = reason.to_owned();
+        changed
+    });
+    if changed {
+        let why = if reason.is_empty() {
+            String::new()
+        } else {
+            format!(": {reason}")
+        };
+        crate::log::note(&format!("xr: {status:?}{why}"));
+    }
+}
+
+/// Whether the graphics layer splits the world from the UI: the session
+/// runs (or idles), or `FFX_XR=split`.
+#[must_use]
+pub fn split_on() -> bool {
+    matches!(status(), Status::Running | Status::Idle) || split_forced()
+}
+
+/// `FFX_XR=split`: the split and the desktop picture without OpenXR.
+#[must_use]
+pub fn split_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| std::env::var("FFX_XR").is_ok_and(|v| v == "split"))
+}
+
+/// The head's rotation relative to the player's forward, predicted for the
+/// next frame's display (identity without a session).
+#[must_use]
+pub fn head() -> Quat {
+    with(|s| s.forward.conjugate().mul(s.head).normalized())
+}
+
+/// The back end's newest head pose (in the reference space); a pending
+/// recentre takes its heading as the new forward.
+pub fn set_head(q: Quat) {
+    with(|s| {
+        s.head = q.normalized();
+        if s.recenter {
+            s.forward = s.head.yaw_only();
+            s.recenter = false;
+            crate::log::note("xr: recentred");
+        }
+    });
+}
+
+/// The player's forward becomes where the head looks now (its heading).
+pub fn recenter() {
+    with(|s| s.recenter = true);
+}
+
+/// The player's forward, in the reference space.
+#[must_use]
+pub fn forward() -> Quat {
+    with(|s| s.forward)
+}
+
+/// The headset's refresh rate (Hz, 0 unknown).
+#[must_use]
+pub fn refresh_hz() -> f32 {
+    with(|s| s.refresh)
+}
+
+/// The back end's word on the refresh rate.
+pub fn set_refresh_hz(hz: f32) {
+    with(|s| s.refresh = hz);
+}
+
+/// The union of both eyes' extents (zero before the session).
+#[must_use]
+pub fn eyes() -> Tangents {
+    with(|s| s.eyes)
+}
+
+/// The back end's word on the eyes' extents.
+pub fn set_eyes(t: Tangents) {
+    with(|s| s.eyes = t);
+}
+
+/// The mod's views for the frame being drawn.
+pub fn set_view(v: FrameView) {
+    with(|s| s.view = v);
+}
+
+/// The views for the frame being drawn.
+#[must_use]
+pub fn view() -> FrameView {
+    with(|s| s.view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    #[test]
+    fn yaw_only_keeps_the_heading_and_drops_pitch() {
+        // 90 degrees left (about +y), then 30 degrees up (about +x)
+        let (s, c) = (std::f32::consts::FRAC_PI_4).sin_cos();
+        let left = Quat([0.0, s, 0.0, c]);
+        let (s, c) = (std::f32::consts::PI / 12.0).sin_cos();
+        let up = Quat([s, 0.0, 0.0, c]);
+        let q = left.mul(up);
+        let f = q.yaw_only().rotate([0.0, 0.0, -1.0]);
+        assert!(close(f, [-1.0, 0.0, 0.0]), "{f:?}");
+    }
+
+    #[test]
+    fn rotate_and_conjugate_undo_each_other() {
+        let q = Quat([0.1, 0.7, -0.2, 0.68]).normalized();
+        let v = [0.3, -0.5, 0.8];
+        assert!(close(q.conjugate().rotate(q.rotate(v)), v));
+    }
+
+    #[test]
+    fn tangents_from_a_field_of_view() {
+        let t = Tangents::from_fovy(std::f32::consts::FRAC_PI_2, 2.0);
+        assert!((t.up - 1.0).abs() < 1e-6 && (t.right - 2.0).abs() < 1e-6);
+        assert!(t.is_valid());
+        assert!(!Tangents::default().is_valid());
+    }
+}
