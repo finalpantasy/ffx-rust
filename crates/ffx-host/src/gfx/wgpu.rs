@@ -2783,6 +2783,13 @@ impl Wgpu {
     fn flush(&mut self) -> Option<w::SubmissionIndex> {
         let dev = self.dev.as_ref()?;
         let (device, queue) = (dev.device.clone(), dev.queue.clone());
+        let encode = crate::perf::span(crate::perf::Kind::GfxEncode);
+        if crate::perf::on() {
+            let bytes = self.uniform.data.len() + self.geometry.data.len() + self.upload.data.len();
+            crate::perf::count(crate::perf::Count::ArenaBytes, bytes as u64);
+            crate::perf::count(crate::perf::Count::Commands, self.cmds.len() as u64);
+            crate::perf::count(crate::perf::Count::Submits, 1);
+        }
         self.uniform.upload(&device, &queue, &mut self.serials);
         self.geometry.upload(&device, &queue, &mut self.serials);
         self.upload.upload(&device, &queue, &mut self.serials);
@@ -2790,8 +2797,11 @@ impl Wgpu {
         let cmds = std::mem::take(&mut self.cmds);
         self.epoch += 1;
         if cmds.is_empty() {
+            drop(encode);
+            let _span = crate::perf::span(crate::perf::Kind::GfxSubmit);
             return Some(queue.submit([]));
         }
+        let (mut draws, mut passes) = (0u64, 0u64);
         let geometry = self.geometry.buffer.clone();
         let upload = self.upload.buffer.clone();
         let mut enc = device.create_command_encoder(&w::CommandEncoderDescriptor {
@@ -2800,8 +2810,10 @@ impl Wgpu {
         let mut pass: Option<(w::RenderPass<'static>, (Vec<u64>, u64))> = None;
         for cmd in cmds {
             if let Cmd::Draw(d) = &cmd {
+                draws += 1;
                 let key = d.targets.key();
                 if pass.as_ref().is_none_or(|p| p.1 != key) {
+                    passes += 1;
                     // the previous pass ends before the next begins
                     drop(pass.take());
                     let colors: Vec<Option<w::RenderPassColorAttachment>> = d
@@ -3077,7 +3089,12 @@ impl Wgpu {
             }
         }
         drop(pass);
-        Some(queue.submit([enc.finish()]))
+        let buffer = enc.finish();
+        crate::perf::count(crate::perf::Count::Draws, draws);
+        crate::perf::count(crate::perf::Count::Passes, passes);
+        drop(encode);
+        let _span = crate::perf::span(crate::perf::Kind::GfxSubmit);
+        Some(queue.submit([buffer]))
     }
 
     /// Waits for the GPU and reads `extent` of `(mip, layer)` of `texture`
@@ -3641,6 +3658,19 @@ impl Backend for Wgpu {
     }
 
     fn op(&mut self, op: &Op<'_>) {
+        // the state setters only store a word or two: no span of their own
+        let _span = match op {
+            Op::Draw(..) => Some(crate::perf::span(crate::perf::Kind::GfxDraw)),
+            Op::ClearTarget(..)
+            | Op::ClearDepth(..)
+            | Op::Copy(..)
+            | Op::Resolve(..)
+            | Op::CopyRegion(..)
+            | Op::Update(..)
+            | Op::Unmapped(..)
+            | Op::Flush => Some(crate::perf::span(crate::perf::Kind::GfxOp)),
+            _ => None,
+        };
         let b = &mut self.bound;
         let stage = |s: u8| match s {
             b'v' => Some(0usize),
@@ -3768,6 +3798,7 @@ impl Backend for Wgpu {
     }
 
     fn read(&mut self, id: u32, sub: u32, row: u32, out: &mut [u8]) -> bool {
+        let _span = crate::perf::span(crate::perf::Kind::GfxRead);
         match self.objects.get(&id) {
             Some(Obj::Buf(b)) => {
                 if let Some(s) = &b.shadow
@@ -3838,17 +3869,22 @@ impl Backend for Wgpu {
         let Some(index) = self.flush() else {
             return S_OK;
         };
-        self.show();
+        {
+            let _span = crate::perf::span(crate::perf::Kind::GfxShow);
+            self.show();
+        }
         self.in_flight.push_back(index);
         if self.in_flight.len() > FRAMES_AHEAD
             && let (Some(old), Some(dev)) = (self.in_flight.pop_front(), self.dev.as_ref())
         {
+            let _span = crate::perf::span(crate::perf::Kind::GfxPollWait);
             let _ = dev.device.poll(w::PollType::Wait {
                 submission_index: Some(old),
                 timeout: None,
             });
         }
         if let Some(dev) = self.dev.as_ref() {
+            let _span = crate::perf::span(crate::perf::Kind::GfxPoll);
             let _ = dev.device.poll(w::PollType::Poll);
         }
         S_OK

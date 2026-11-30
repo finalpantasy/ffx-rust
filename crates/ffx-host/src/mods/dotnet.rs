@@ -296,6 +296,7 @@ extern "C" fn api_next(frame: *mut CallFrame) {
     // hook's call on this thread.
     let e = unsafe { &mut *f.exec.cast::<Exec>() };
     let next = f.next;
+    let _span = crate::perf::span(crate::perf::Kind::ModNext);
     if let Some(ret) = guarded(|| next.call(e, &args)) {
         put_ret(f, ret);
     }
@@ -326,10 +327,12 @@ extern "C" fn api_call(
         2 => ffx_bridge::route::Float::F64,
         _ => ffx_bridge::route::Float::None,
     };
+    let span = crate::perf::span(crate::perf::Kind::ModCall);
     let Some(r) = guarded(|| ffx_bridge::route::call(addr, conv_of(conv), ecx, edx, stack, float))
     else {
         return -2;
     };
+    drop(span);
     if !out.is_null() {
         // SAFETY: the SDK's out-structure.
         unsafe {
@@ -540,7 +543,9 @@ pub fn run_hook(e: &mut Exec, id: u32, args: &Args, next: Next) -> Ret {
     // thread, nested), as a routed port does.
     let me: &mut dyn ffx_bridge::route::Router = unsafe { &mut *exec };
     let router = unsafe { ffx_bridge::route::enter(NonNull::from(me)) };
+    let span = crate::perf::span(crate::perf::Kind::ModHook);
     dispatch(id, &raw mut frame);
+    drop(span);
     drop(router);
     if let Some(p) = CAUGHT.with(|c| c.borrow_mut().take()) {
         std::panic::resume_unwind(p);
