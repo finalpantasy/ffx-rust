@@ -35,14 +35,19 @@ fn view_extent(kind: ViewKind, tex: &TextureDesc, desc: Option<[u32; 6]>) -> Opt
             ViewKind::ShaderResource => return None,
         },
     };
-    let (w, h, levels) = (tex[0], tex[1], tex[2].max(1));
-    if w == 0 || h == 0 || mip >= levels {
+    let (w, h) = (tex[0], tex[1]);
+    if w == 0 || h == 0 {
         return None;
     }
-    Some((
-        w.checked_shr(mip).unwrap_or(0).max(1),
-        h.checked_shr(mip).unwrap_or(0).max(1),
-    ))
+    let levels = if tex[2] == 0 {
+        w.max(h).ilog2() + 1
+    } else {
+        tex[2]
+    };
+    if mip >= levels {
+        return None;
+    }
+    Some((w.checked_shr(mip)?.max(1), h.checked_shr(mip)?.max(1)))
 }
 
 fn apply(objects: &mut HashMap<Id, Object>, msg: &Msg) {
@@ -122,7 +127,7 @@ fn report_frame(
         mut bad_viewport,
     ) = (BTreeMap::<Group, usize>::new(), 0, 0, 0, 0, 0);
     let mut matched = None;
-    for (index, cmd) in f.cmds.iter().enumerate() {
+    for cmd in &f.cmds {
         let Cmd::Draw(d) = cmd else { continue };
         draws += 1;
         let live = nonempty(d);
@@ -164,7 +169,7 @@ fn report_frame(
                 })
             })
         {
-            matched.get_or_insert(index + 1);
+            matched.get_or_insert(draws);
         }
     }
     println!(
@@ -330,7 +335,14 @@ mod tests {
             None
         );
 
-        let right_viewport = frame(draw([0.0, 0.0, 3840.0, 2160.0, 0.0, 1.0]));
+        let mut right_viewport = frame(draw([0.0, 0.0, 3840.0, 2160.0, 0.0, 1.0]));
+        right_viewport.cmds.insert(
+            0,
+            Cmd::ClearTarget {
+                view: 101,
+                color: [0.0; 4],
+            },
+        );
         assert_eq!(
             report_frame("test", &right_viewport, &o, Some((3840, 2160))),
             Some(1)
@@ -354,5 +366,19 @@ mod tests {
             None
         );
         assert_eq!(report_frame("test", &f, &o, Some((3840, 2160))), None);
+    }
+
+    #[test]
+    fn texture_view_resolves_implicit_mips_and_rejects_overshift() {
+        let mut tex = [3840, 2160, 0, 1, 28, 1, 0, 0, 0, 0, 0];
+        assert_eq!(
+            view_extent(ViewKind::RenderTarget, &tex, Some([28, 4, 1, 0, 0, 0])),
+            Some((1920, 1080))
+        );
+        tex[2] = u32::MAX;
+        assert_eq!(
+            view_extent(ViewKind::RenderTarget, &tex, Some([28, 4, 32, 0, 0, 0])),
+            None
+        );
     }
 }
