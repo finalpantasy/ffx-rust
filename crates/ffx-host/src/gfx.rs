@@ -1605,6 +1605,15 @@ impl Gfx {
                 crate::log::note(&format!("gfx shot {}: {err}", path.display()));
             }
         }
+        if crate::xr::split_on() {
+            // TEMPORARY until the world/UI split: the whole frame on the UI quad
+            let frame = crate::xr::Frame {
+                world: None,
+                ui: self.back_buffer,
+                view: crate::xr::view(),
+            };
+            self.backend.xr_present(&frame);
+        }
         let hr = self.backend.present(a[1], a[2]);
         let f = self.frame();
         self.gate_present(e, &f);

@@ -48,6 +48,8 @@
 )]
 
 mod formats;
+#[cfg(feature = "xr")]
+mod xr;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -75,6 +77,21 @@ const CB_SLOTS: usize = 14;
 const FRAMES_AHEAD: usize = 2;
 /// Bind groups kept before the cache starts over.
 const BIND_GROUP_CACHE: usize = 8192;
+
+/// The features the back end uses where the GPU has them.
+fn wanted_features() -> w::Features {
+    w::Features::TEXTURE_COMPRESSION_BC
+        | w::Features::DEPTH32FLOAT_STENCIL8
+        | w::Features::FLOAT32_FILTERABLE
+        | w::Features::FLOAT32_BLENDABLE
+        | w::Features::DEPTH_CLIP_CONTROL
+        | w::Features::POLYGON_MODE_LINE
+        | w::Features::ADDRESS_MODE_CLAMP_TO_BORDER
+        | w::Features::ADDRESS_MODE_CLAMP_TO_ZERO
+        | w::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        | w::Features::RG11B10UFLOAT_RENDERABLE
+        | w::Features::TEXTURE_FORMAT_16BIT_NORM
+}
 
 /// A window handle for wgpu, from the platform's.
 struct Handle(Arc<dyn GfxWindow>);
@@ -512,6 +529,9 @@ impl Arena {
 
 /// The device and what belongs to it.
 struct Dev {
+    /// The OpenXR session (`crate::xr`; dropped before the device).
+    #[cfg(feature = "xr")]
+    xr: Option<xr::Xr>,
     adapter: w::Adapter,
     device: w::Device,
     queue: w::Queue,
@@ -664,7 +684,28 @@ impl Wgpu {
         if let Some(win) = &self.window {
             idesc = idesc.with_display_handle(Box::new(Handle(win.clone())));
         }
-        let instance = w::Instance::new(idesc);
+        // VR: the OpenXR runtime makes the Vulkan instance and device
+        // (`xr::open`); without a runtime or a headset, the desktop
+        let mut opened = None;
+        if let Some(r) = crate::xr::requested() {
+            #[cfg(feature = "xr")]
+            match xr::open(wanted_features(), r.ui_distance) {
+                Ok(o) => opened = Some(o),
+                Err(e) => crate::xr::set_status(crate::xr::Status::Unavailable, &e),
+            }
+            #[cfg(not(feature = "xr"))]
+            {
+                let _ = r;
+                crate::xr::set_status(
+                    crate::xr::Status::Unavailable,
+                    "this build has no VR (feature xr)",
+                );
+            }
+        }
+        let instance = match &opened {
+            Some(o) => o.instance.clone(),
+            None => w::Instance::new(idesc),
+        };
         let surface = match &self.window {
             Some(win) => {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -690,7 +731,9 @@ impl Wgpu {
             None => None,
         };
         let wanted_name = std::env::var("FFX_HOST_WGPU_ADAPTER").unwrap_or_default();
-        let adapter = if wanted_name.is_empty() {
+        let adapter = if let Some(o) = &opened {
+            o.adapter.clone()
+        } else if wanted_name.is_empty() {
             pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
                 power_preference: w::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
@@ -706,18 +749,7 @@ impl Wgpu {
                 .ok_or_else(|| format!("no adapter named like {wanted_name}"))?
         };
         let ai = adapter.get_info();
-        let want = w::Features::TEXTURE_COMPRESSION_BC
-            | w::Features::DEPTH32FLOAT_STENCIL8
-            | w::Features::FLOAT32_FILTERABLE
-            | w::Features::FLOAT32_BLENDABLE
-            | w::Features::DEPTH_CLIP_CONTROL
-            | w::Features::POLYGON_MODE_LINE
-            | w::Features::ADDRESS_MODE_CLAMP_TO_BORDER
-            | w::Features::ADDRESS_MODE_CLAMP_TO_ZERO
-            | w::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
-            | w::Features::RG11B10UFLOAT_RENDERABLE
-            | w::Features::TEXTURE_FORMAT_16BIT_NORM;
-        let features = adapter.features() & want;
+        let features = adapter.features() & wanted_features();
         for (f, what) in [
             (w::Features::TEXTURE_COMPRESSION_BC, "BC textures"),
             (
@@ -729,13 +761,23 @@ impl Wgpu {
                 self.fail(format!("the adapter lacks {what}"));
             }
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
-            label: Some("ffx-rust"),
-            required_features: features,
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU device: {e}"))?;
+        let (device, queue, xr) = match opened {
+            Some(o) => {
+                crate::xr::set_status(crate::xr::Status::Idle, "waiting for the headset");
+                (o.device, o.queue, Some(o.xr))
+            }
+            None => {
+                let (device, queue) =
+                    pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+                        label: Some("ffx-rust"),
+                        required_features: features,
+                        required_limits: adapter.limits(),
+                        ..Default::default()
+                    }))
+                    .map_err(|e| format!("no GPU device: {e}"))?;
+                (device, queue, None)
+            }
+        };
         let errors = self.errors.clone();
         device.on_uncaptured_error(Arc::new(move |e: w::Error| {
             if let Ok(mut v) = errors.lock()
@@ -753,7 +795,11 @@ impl Wgpu {
             desc.height(),
             desc.format()
         ));
+        #[cfg(not(feature = "xr"))]
+        let _ = xr;
         self.dev = Some(Dev {
+            #[cfg(feature = "xr")]
+            xr,
             adapter,
             device,
             queue,
@@ -3237,6 +3283,19 @@ impl Wgpu {
         true
     }
 
+    /// Whether an OpenXR session shows the frames.
+    fn xr_running(&self) -> bool {
+        #[cfg(feature = "xr")]
+        {
+            self.dev
+                .as_ref()
+                .and_then(|d| d.xr.as_ref())
+                .is_some_and(xr::Xr::running)
+        }
+        #[cfg(not(feature = "xr"))]
+        false
+    }
+
     /// Shows the back buffer on the window.
     fn show(&mut self) {
         if !self.configure() {
@@ -3820,8 +3879,37 @@ impl Backend for Wgpu {
         S_OK
     }
 
+    fn xr_present(&mut self, frame: &crate::xr::Frame) {
+        #[cfg(feature = "xr")]
+        {
+            if self.dev.as_ref().is_none_or(|d| d.xr.is_none()) {
+                return;
+            }
+            // the frame's commands go first: the swapchains copy its results
+            self.flush();
+            let tex = |id: u32| match self.objects.get(&id) {
+                Some(Obj::Tex(t)) => Some(t.texture.clone()),
+                _ => None,
+            };
+            let world = frame.world.and_then(tex);
+            let Some(ui) = tex(frame.ui) else {
+                return;
+            };
+            let Some(dev) = self.dev.as_mut() else {
+                return;
+            };
+            let (device, queue) = (dev.device.clone(), dev.queue.clone());
+            if let Some(x) = dev.xr.as_mut() {
+                x.present(&device, &queue, world.as_ref(), &ui, frame.view);
+            }
+        }
+        #[cfg(not(feature = "xr"))]
+        let _ = frame;
+    }
+
     fn present(&mut self, sync: u32, _flags: u32) -> u32 {
-        self.sync = sync;
+        // in VR the headset paces the frames (xrWaitFrame), not the window
+        self.sync = if self.xr_running() { 0 } else { sync };
         let Some(index) = self.flush() else {
             return S_OK;
         };

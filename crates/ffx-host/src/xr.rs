@@ -207,8 +207,13 @@ struct Shared {
     head: Quat,
     /// The player's forward (yaw only) in the reference space.
     forward: Quat,
+    /// Where the head was at the last recentre (the UI quad is placed from
+    /// there).
+    origin: [f32; 3],
     /// A recentre is due at the next head pose.
     recenter: bool,
+    /// A forward was taken (the first head pose takes one).
+    centred: bool,
     /// The headset's refresh rate (Hz), 0 unknown.
     refresh: f32,
     /// This frame's views.
@@ -296,14 +301,17 @@ pub fn head() -> Quat {
     with(|s| s.forward.conjugate().mul(s.head).normalized())
 }
 
-/// The back end's newest head pose (in the reference space); a pending
-/// recentre takes its heading as the new forward.
-pub fn set_head(q: Quat) {
+/// The back end's newest head pose (rotation and position in the reference
+/// space); a pending recentre takes its heading as the new forward and its
+/// position as the UI's origin.
+pub fn set_head(q: Quat, position: [f32; 3]) {
     with(|s| {
         s.head = q.normalized();
-        if s.recenter {
+        if s.recenter || !s.centred {
             s.forward = s.head.yaw_only();
+            s.origin = position;
             s.recenter = false;
+            s.centred = true;
             crate::log::note("xr: recentred");
         }
     });
@@ -318,6 +326,12 @@ pub fn recenter() {
 #[must_use]
 pub fn forward() -> Quat {
     with(|s| s.forward)
+}
+
+/// Where the head was at the last recentre, in the reference space.
+#[must_use]
+pub fn origin() -> [f32; 3] {
+    with(|s| s.origin)
 }
 
 /// The headset's refresh rate (Hz, 0 unknown).
