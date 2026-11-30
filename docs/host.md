@@ -532,6 +532,22 @@ in the kernel. The cause was the executor, not the ports (m5-perf1,
   That was a third of the CPU, in `futex` calls. Now a change wakes the
   waiters only when some wait is on the object that changed: `waiting`
   and `section_waiting` count them, and a reset wakes no one.
+- **A critical section took the one lock.** `EnterCriticalSection` and
+  `LeaveCriticalSection` locked the mutex all sync objects share, on
+  every call from every game thread. A section's owner, recursion count
+  and waiter count are now atomics in a slot of a fixed table
+  (`sync::Sections`, 16,384 slots keyed by the section's address). A free
+  section, or one the thread already owns, is entered with one compare
+  and swap; a leave with no waiter is two stores. A thread that must wait
+  adds itself to the slot's waiter count before it tries again under the
+  lock, and a leave that frees the section reads that count after it
+  cleared the owner, so one of the two always sees the other. A deleted
+  section leaves a tombstone that the next section hashing to the slot
+  reuses; when the table is three quarters full, new sections go to a map
+  under the lock. `bench_section_enter_and_leave` (ignored by default)
+  times it: 9.3 ns an enter and leave alone (29.3 ns before), 9.5 and
+  9.6 ns with two threads on two sections (180.6 and 180.4 ns before,
+  when the two met at the lock).
 - **The draw recording without a recording.** Each draw copied every
   bound constant buffer into a `Cmd::Draw`, and each unmap copied and
   compared the whole buffer for `UpdateBuffer` (the game's 12 MB vertex
@@ -1731,8 +1747,9 @@ heap (behind a lock), the files, the synchronisation objects.
   reset), semaphores, mutexes, thread handles, `WaitForSingleObject(Ex)`,
   `WaitForMultipleObjects`, and critical sections keyed by the game
   address of their `CRITICAL_SECTION` (owner and recursion count, so
-  `TryEnterCriticalSection` and recursion behave). `Interlocked*` are host
-  atomics on the arena word. `Sleep` really sleeps.
+  `TryEnterCriticalSection` and recursion behave; a section that is free
+  or the thread's own is entered and left on atomics, without the lock:
+  "Speed"). `Interlocked*` are host atomics on the arena word. `Sleep` really sleeps.
 - Regions mapped at run time (`VirtualAlloc`, another thread's stack) are
   mapped into each thread's emulator before it next runs (the arena keeps
   a generation counter).
