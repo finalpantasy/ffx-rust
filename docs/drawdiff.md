@@ -36,6 +36,19 @@ a capture's items with their keys, or every field and constant of item `n`.
 drawdiff hashes, `capture::ring_window`), one record a line, to see what
 a `resource vbN: ring ... | ring ...` difference is made of.
 
+To inspect internal render sizes in one capture:
+
+```bash
+cargo run -p ffx-gfx --example target_sizes -- capture.ffxgfx --expect 3840x2160
+```
+
+The report shows the recorded backbuffer size and groups draws by
+their bound color targets, depth target, and viewport. The optional
+`--expect` check requires a nonempty draw with matching attachments and
+viewport. Hash-mode captures retain the descriptors. Use a GPU readback
+to verify the physical backbuffer and check the backend log for skipped
+draws.
+
 ## Design
 
 `crates/ffx-drawdiff/src/`:
