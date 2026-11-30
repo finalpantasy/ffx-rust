@@ -510,7 +510,17 @@ impl Drop for Span {
     }
 }
 
-/// A span of `kind` that its caller timed ended just now after `d`.
+/// The part of a block of `d` ns from `t` that lies at or after `floor`
+/// (the window's start): where it starts and how long it is. A wait the
+/// window opened in counts from the window's start only, as a span does.
+#[must_use]
+pub fn clamped(floor: u64, t: u64, d: u64) -> (u64, u64) {
+    let cut = floor.saturating_sub(t).min(d);
+    (t + cut, d - cut)
+}
+
+/// A span of `kind` that its caller timed ended just now after `d` (of
+/// which the caller counts only what lies in the window: [`clamped`]).
 #[inline]
 pub fn closed(kind: Kind, d: Duration) {
     if !on() {
@@ -537,6 +547,13 @@ pub fn blocked(import: &'static str, object: u32, port: u32, sleep: bool, t: Ins
     if !on() {
         return;
     }
+    let floor = FLOOR.load(Ordering::Relaxed);
+    let (from, dn) = clamped(
+        floor,
+        ns(t),
+        u64::try_from(d.as_nanos()).unwrap_or(u64::MAX),
+    );
+    let d = Duration::from_nanos(dn);
     closed(if sleep { Kind::Sleep } else { Kind::Wait }, d);
     let role = role();
     if role == Role::Other {
@@ -549,7 +566,6 @@ pub fn blocked(import: &'static str, object: u32, port: u32, sleep: bool, t: Ins
     let Some(w) = w.as_mut() else {
         return;
     };
-    let dn = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     let key = if short {
         (role, "short", 0, 0)
     } else {
@@ -558,10 +574,10 @@ pub fn blocked(import: &'static str, object: u32, port: u32, sleep: bool, t: Ins
     let o = w.owners.entry(key).or_default();
     o.0 += 1;
     o.1 += dn;
-    if short || t < w.start {
+    // (a window opened since `floor` was read starts later: no edge)
+    let Some(from) = from.checked_sub(ns(w.start)).filter(|_| !short) else {
         return;
-    }
-    let from = u64::try_from(t.duration_since(w.start).as_nanos()).unwrap_or(u64::MAX);
+    };
     let (begin, end) = if sleep {
         (Edge::SleepBegin, Edge::SleepEnd)
     } else {
@@ -748,6 +764,17 @@ pub fn stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_the_window_opens_in_counts_from_the_window_start() {
+        // the window starts at 100: a wait 84..101 counts 1 from 100
+        assert_eq!(clamped(100, 84, 17), (100, 1));
+        // one that ended before it counts nothing
+        assert_eq!(clamped(100, 50, 20), (70, 0));
+        // one inside it counts whole
+        assert_eq!(clamped(100, 120, 30), (120, 30));
+        assert_eq!(clamped(100, 100, 5), (100, 5));
+    }
 
     #[test]
     fn nested_spans_count_each_nanosecond_once() {
