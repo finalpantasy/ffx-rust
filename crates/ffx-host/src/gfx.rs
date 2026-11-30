@@ -42,6 +42,7 @@ use crate::table::{Args, Ret};
 mod composite;
 pub mod gate;
 pub mod overlay;
+pub(crate) mod prof;
 pub mod trace;
 #[cfg(feature = "gfx-wgpu")]
 pub mod wgpu;
@@ -557,6 +558,253 @@ fn watch_discards() -> bool {
     *ON.get_or_init(|| std::env::var("FFX_HOST_UNMAP_ALL").map_or(true, |v| v != "1"))
 }
 
+/// An immediate-context method, as [`Gfx::context_call`] runs it: the
+/// stage (`b'v'`, `b'p'`, ...) for the per-stage setters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    InputLayout,
+    VertexBuffers,
+    IndexBuffer,
+    Topology,
+    Shader(u8),
+    /// The stage, and whether the method takes the ranges (`...1`).
+    ConstantBuffers(u8, bool),
+    ShaderResources(u8),
+    Samplers(u8),
+    Targets,
+    Blend,
+    Depth,
+    Raster,
+    Viewports,
+    Scissors,
+    Draw(ffx_gfx::DrawKind),
+    ClearTarget,
+    ClearDepth,
+    CopyResource,
+    CopyRegion,
+    Update,
+    Map,
+    Unmap,
+    Begin,
+    End,
+    GetData,
+    GenerateMips,
+    Resolve,
+    ClearState,
+    Flush,
+    GetTargets,
+    /// Answers 0.
+    Zero,
+    /// Does nothing.
+    Nothing,
+    /// Not handled: listed.
+    Unhandled,
+}
+
+impl Ctx {
+    /// The method `name` of `ID3D11DeviceContext` (or `...1`).
+    fn of(name: &str) -> Self {
+        use ffx_gfx::DrawKind as K;
+        let stage = name.as_bytes().first().map_or(0, u8::to_ascii_lowercase);
+        match name {
+            "IASetInputLayout" => Self::InputLayout,
+            "IASetVertexBuffers" => Self::VertexBuffers,
+            "IASetIndexBuffer" => Self::IndexBuffer,
+            "IASetPrimitiveTopology" => Self::Topology,
+            "VSSetShader" | "PSSetShader" | "GSSetShader" | "HSSetShader" | "DSSetShader"
+            | "CSSetShader" => Self::Shader(stage),
+            "VSSetConstantBuffers"
+            | "PSSetConstantBuffers"
+            | "GSSetConstantBuffers"
+            | "HSSetConstantBuffers"
+            | "DSSetConstantBuffers"
+            | "CSSetConstantBuffers"
+            | "VSSetConstantBuffers1"
+            | "PSSetConstantBuffers1"
+            | "GSSetConstantBuffers1"
+            | "HSSetConstantBuffers1"
+            | "DSSetConstantBuffers1"
+            | "CSSetConstantBuffers1" => Self::ConstantBuffers(stage, name.ends_with('1')),
+            "VSSetShaderResources"
+            | "PSSetShaderResources"
+            | "GSSetShaderResources"
+            | "HSSetShaderResources"
+            | "DSSetShaderResources"
+            | "CSSetShaderResources" => Self::ShaderResources(stage),
+            "VSSetSamplers" | "PSSetSamplers" | "GSSetSamplers" | "HSSetSamplers"
+            | "DSSetSamplers" | "CSSetSamplers" => Self::Samplers(stage),
+            "OMSetRenderTargets" | "OMSetRenderTargetsAndUnorderedAccessViews" => Self::Targets,
+            "OMSetBlendState" => Self::Blend,
+            "OMSetDepthStencilState" => Self::Depth,
+            "RSSetState" => Self::Raster,
+            "RSSetViewports" => Self::Viewports,
+            "RSSetScissorRects" => Self::Scissors,
+            "Draw" => Self::Draw(K::Plain),
+            "DrawIndexed" => Self::Draw(K::Indexed),
+            "DrawInstanced" => Self::Draw(K::Instanced),
+            "DrawIndexedInstanced" => Self::Draw(K::IndexedInstanced),
+            "ClearRenderTargetView" => Self::ClearTarget,
+            "ClearDepthStencilView" => Self::ClearDepth,
+            "CopyResource" => Self::CopyResource,
+            "CopySubresourceRegion" | "CopySubresourceRegion1" => Self::CopyRegion,
+            "UpdateSubresource" | "UpdateSubresource1" => Self::Update,
+            "Map" => Self::Map,
+            "Unmap" => Self::Unmap,
+            "Begin" => Self::Begin,
+            "End" => Self::End,
+            "GetData" => Self::GetData,
+            "GenerateMips" => Self::GenerateMips,
+            "ResolveSubresource" => Self::Resolve,
+            "ClearState" => Self::ClearState,
+            "Flush" => Self::Flush,
+            "OMGetRenderTargets" => Self::GetTargets,
+            "GetType" | "GetContextFlags" | "GetResourceMinLOD" => Self::Zero,
+            "SetPredication"
+            | "SetResourceMinLOD"
+            | "DiscardResource"
+            | "DiscardView"
+            | "SOSetTargets"
+            | "Dispatch"
+            | "DispatchIndirect"
+            | "CSSetUnorderedAccessViews" => Self::Nothing,
+            _ => Self::Unhandled,
+        }
+    }
+}
+
+/// How [`method`] runs a vtable slot: found once per slot ([`routes`]), so
+/// a call compares no names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// `IDirectInput8A::EnumDevices`: outside the layer's lock.
+    EnumDevices,
+    /// `IDirectInputDevice8A::EnumObjects`: outside the lock too.
+    EnumObjects,
+    AddRef,
+    Release,
+    /// An immediate-context method.
+    Context(Ctx),
+    /// By the interface's and the method's names ([`Gfx::call`]): the
+    /// creations, DXGI, `DirectInput`, `Present`.
+    Named,
+}
+
+impl Route {
+    /// As [`Gfx::call`]'s arms come: `IUnknown`'s, then the context's (no
+    /// arm before them takes a context method: the one that matches any
+    /// interface is `GetDesc`, which the context has none of).
+    fn of(iface: &str, name: &str) -> Self {
+        match (iface, name) {
+            ("IDirectInput8A", "EnumDevices") => Self::EnumDevices,
+            ("IDirectInputDevice8A", "EnumObjects") => Self::EnumObjects,
+            ("IUnknown", "AddRef") => Self::AddRef,
+            ("IUnknown", "Release") => Self::Release,
+            ("ID3D11DeviceContext" | "ID3D11DeviceContext1", m) if m != "GetDesc" => {
+                Self::Context(Ctx::of(m))
+            }
+            _ => Self::Named,
+        }
+    }
+}
+
+/// Every vtable slot's route and counter.
+struct Routes {
+    /// Each class's first slot in `slots`.
+    base: Vec<usize>,
+    /// Per slot: the route, and its `Interface::Method` in `names`.
+    slots: Vec<(Route, u16)>,
+    /// Every `Interface::Method`, sorted (a name many classes share is
+    /// here once: `IUnknown::AddRef`).
+    names: Vec<String>,
+}
+
+fn routes() -> &'static Routes {
+    static ROUTES: std::sync::OnceLock<Routes> = std::sync::OnceLock::new();
+    ROUTES.get_or_init(|| {
+        let mut names: Vec<String> = CLASSES
+            .iter()
+            .flat_map(|c| c.2.iter().map(|m| format!("{}::{}", m.0, m.1)))
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut base = Vec::with_capacity(CLASSES.len());
+        let mut slots = Vec::new();
+        for c in CLASSES {
+            base.push(slots.len());
+            for m in c.2 {
+                let name = format!("{}::{}", m.0, m.1);
+                let i = names.binary_search(&name).unwrap_or(0);
+                slots.push((Route::of(m.0, m.1), u16::try_from(i).unwrap_or(0)));
+            }
+        }
+        Routes { base, slots, names }
+    })
+}
+
+/// Calls per method (`Interface::Method`): `counts["IDXGISwapChain::Present"]`.
+#[derive(Debug, Clone)]
+pub struct Counts(Vec<u64>);
+
+impl Counts {
+    fn new() -> Self {
+        Self(vec![0; routes().names.len()])
+    }
+
+    /// The methods called so far with their counts, by name.
+    #[must_use]
+    pub fn by_name(&self) -> BTreeMap<String, u64> {
+        routes()
+            .names
+            .iter()
+            .zip(&self.0)
+            .filter(|(_, n)| **n > 0)
+            .map(|(m, n)| (m.clone(), *n))
+            .collect()
+    }
+}
+
+impl std::ops::Index<&str> for Counts {
+    type Output = u64;
+
+    /// The calls of `Interface::Method` (0 for one never called).
+    ///
+    /// # Panics
+    /// When no interface has the method.
+    fn index(&self, name: &str) -> &u64 {
+        let i = routes()
+            .names
+            .binary_search_by(|n| n.as_str().cmp(name))
+            .unwrap_or_else(|_| panic!("no method {name}"));
+        &self.0[i]
+    }
+}
+
+/// Up to `N` words of the game's (a setter's array), without the heap.
+struct Words<const N: usize> {
+    w: [u32; N],
+    n: usize,
+}
+
+impl<const N: usize> Words<N> {
+    /// Reads `n` words from `at` (none when `at` is 0), `N` at most.
+    fn read(mem: &impl ffx_bridge::Mem, at: u32, n: u32) -> Self {
+        let mut w = [0u32; N];
+        let n = if at == 0 { 0 } else { (n as usize).min(N) };
+        for (i, x) in w[..n].iter_mut().enumerate() {
+            *x = mem.read(at + 4 * i as u32);
+        }
+        Self { w, n }
+    }
+}
+
+impl<const N: usize> std::ops::Deref for Words<N> {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        &self.w[..self.n]
+    }
+}
+
 /// The layer: the objects, the bound state, the stream and the log.
 pub struct Gfx {
     com: Com,
@@ -587,7 +835,7 @@ pub struct Gfx {
     stream: Vec<u8>,
     log: Vec<String>,
     /// Calls per method (`Interface::Method`).
-    pub counts: BTreeMap<String, u64>,
+    pub counts: Counts,
     /// Methods the layer doesn't handle, as first called.
     pub unhandled: BTreeSet<String>,
     /// Draws, clears and copies per frame, the frame being made last.
@@ -819,7 +1067,7 @@ impl Gfx {
             presents: 0,
             stream: Vec::new(),
             log: Vec::new(),
-            counts: BTreeMap::new(),
+            counts: Counts::new(),
             unhandled: BTreeSet::new(),
             frame_sizes: vec![(0, 0, 0)],
             composite: composite::Objects::default(),
@@ -1523,21 +1771,24 @@ impl Gfx {
     fn update(&mut self, e: &Exec, a: &[u32]) {
         let mem = e.mem();
         let (id, sub, bx, src, pitch, depth) = (a[1], a[2], read_box(&mem, a[3]), a[4], a[5], a[6]);
-        let Some(r) = self.resources.get(&id).cloned() else {
+        let Some(r) = self.resources.get(&id) else {
             return;
         };
         if r.dims == 0 {
-            let (lo, hi) = bx.map_or((0, r.size), |b| (b[0], b[3].min(r.size)));
+            // a buffer (most updates): its size and copy are all it needs
+            let (size, copy) = (r.size, r.copy);
+            let (lo, hi) = bx.map_or((0, size), |b| (b[0], b[3].min(size)));
             let n = hi.saturating_sub(lo);
             let data = bytes(&mem, src, n);
             self.backend
                 .op(&Op::Update(id, sub, bx, &data, pitch, depth));
-            if r.copy != 0 {
-                e.mem().write_bytes(r.copy + lo, &data);
+            if copy != 0 {
+                e.mem().write_bytes(copy + lo, &data);
             }
             self.buffer_changed(e, id);
             return;
         }
+        let r = r.clone();
         let Some(&(off, row, slice, _)) = r.subs.get(sub as usize) else {
             return;
         };
@@ -1589,6 +1840,8 @@ impl Gfx {
     }
 
     fn present(&mut self, e: &mut Exec, a: &[u32]) -> u32 {
+        let _span = prof::span(prof::C::PresentNs, None);
+        prof::present(&|| self.counts.by_name());
         // the mods' overlay is part of the frame shown (off under the harness)
         self.draw_overlay();
         let backend = &mut self.backend;
@@ -1724,6 +1977,27 @@ impl Gfx {
         Ok(())
     }
 
+    /// `IUnknown::Release`: the new count; at 0 the back end's object goes,
+    /// a view lets go of its resource, and the stream says so.
+    fn release(&mut self, this: u32) -> u32 {
+        let n = self.com.release(this);
+        if n == 0 {
+            self.backend.release(this);
+            crate::input::release(this);
+            if let Some(v) = self.views.get(&this) {
+                let r = v.resource;
+                self.com.release(r);
+            }
+            if self.resources.contains_key(&this)
+                || self.views.contains_key(&this)
+                || self.descs.contains_key(&this)
+            {
+                self.emit(&Msg::Release { id: this });
+            }
+        }
+        n
+    }
+
     /// One method call: what it returns.
     #[allow(clippy::too_many_lines)] // one arm per method
     fn call(
@@ -1744,25 +2018,9 @@ impl Gfx {
         let mut mem = e.mem();
         let hr = match (iface, name) {
             ("IUnknown", "QueryInterface") => self.query_interface(e, this, class, a[1], a[2]),
+            // (`method` runs these two itself: `Route`)
             ("IUnknown", "AddRef") => self.com.add_ref(this),
-            ("IUnknown", "Release") => {
-                let n = self.com.release(this);
-                if n == 0 {
-                    self.backend.release(this);
-                    crate::input::release(this);
-                    if let Some(v) = self.views.get(&this) {
-                        let r = v.resource;
-                        self.com.release(r);
-                    }
-                    if self.resources.contains_key(&this)
-                        || self.views.contains_key(&this)
-                        || self.descs.contains_key(&this)
-                    {
-                        self.emit(&Msg::Release { id: this });
-                    }
-                }
-                n
-            }
+            ("IUnknown", "Release") => self.release(this),
             // ID3D11DeviceChild
             ("ID3D11DeviceChild", "GetDevice") => {
                 let d = self.device;
@@ -1856,9 +2114,10 @@ impl Gfx {
                 self.hand_out(e, c, a[1]);
                 return None;
             }
-            // ID3D11DeviceContext
-            ("ID3D11DeviceContext", m) => return self.context_call(e, m, a),
-            ("ID3D11DeviceContext1", m) => return self.context_call(e, m, a),
+            // ID3D11DeviceContext (`method` runs these itself: `Route`)
+            ("ID3D11DeviceContext" | "ID3D11DeviceContext1", m) => {
+                return self.context_call(e, Ctx::of(m), m, a);
+            }
             // IDXGISwapChain
             ("IDXGIObject", "GetParent") => {
                 let p = match class {
@@ -2085,18 +2344,17 @@ impl Gfx {
 
     /// One immediate-context call.
     #[allow(clippy::too_many_lines)] // one arm per method
-    fn context_call(&mut self, e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
+    fn context_call(&mut self, e: &mut Exec, what: Ctx, name: &str, a: &[u32]) -> Option<u32> {
         let mem = e.mem();
-        let stage = name.as_bytes()[0].to_ascii_lowercase();
-        let list = |at: u32, n: u32| words(&mem, at, n);
-        match name {
-            "IASetInputLayout" => {
+        match what {
+            Ctx::InputLayout => {
                 self.bound.layout = a[1];
                 self.backend.op(&Op::InputLayout(a[1]));
             }
-            "IASetVertexBuffers" => {
+            Ctx::VertexBuffers => {
                 let (start, n) = (a[1], a[2].min(32));
-                let (b, s, o) = (list(a[3], n), list(a[4], n), list(a[5], n));
+                let list = |at: u32| Words::<32>::read(&mem, at, n);
+                let (b, s, o) = (list(a[3]), list(a[4]), list(a[5]));
                 for i in 0..n as usize {
                     if let Some(slot) = self.bound.vertex.get_mut(start as usize + i) {
                         *slot = (
@@ -2108,16 +2366,15 @@ impl Gfx {
                 }
                 self.backend.op(&Op::VertexBuffers(start, &b, &s, &o));
             }
-            "IASetIndexBuffer" => {
+            Ctx::IndexBuffer => {
                 self.bound.index = (a[1], a[2], a[3]);
                 self.backend.op(&Op::IndexBuffer(a[1], a[2], a[3]));
             }
-            "IASetPrimitiveTopology" => {
+            Ctx::Topology => {
                 self.bound.topology = a[1];
                 self.backend.op(&Op::Topology(a[1]));
             }
-            "VSSetShader" | "PSSetShader" | "GSSetShader" | "HSSetShader" | "DSSetShader"
-            | "CSSetShader" => {
+            Ctx::Shader(stage) => {
                 match stage {
                     b'v' => self.bound.vs = a[1],
                     b'p' => self.bound.ps = a[1],
@@ -2126,21 +2383,11 @@ impl Gfx {
                 }
                 self.backend.op(&Op::Shader(stage, a[1]));
             }
-            "VSSetConstantBuffers"
-            | "PSSetConstantBuffers"
-            | "GSSetConstantBuffers"
-            | "HSSetConstantBuffers"
-            | "DSSetConstantBuffers"
-            | "CSSetConstantBuffers"
-            | "VSSetConstantBuffers1"
-            | "PSSetConstantBuffers1"
-            | "GSSetConstantBuffers1"
-            | "HSSetConstantBuffers1"
-            | "DSSetConstantBuffers1"
-            | "CSSetConstantBuffers1" => {
+            Ctx::ConstantBuffers(stage, with_ranges) => {
                 let (start, n) = (a[1], a[2].min(14));
-                let b = list(a[3], n);
-                let ranges = name.ends_with('1').then(|| (list(a[4], n), list(a[5], n)));
+                let list = |at: u32| Words::<14>::read(&mem, at, n);
+                let b = list(a[3]);
+                let ranges = with_ranges.then(|| (list(a[4]), list(a[5])));
                 let target = match stage {
                     b'v' => Some(&mut self.bound.vs_cb),
                     b'p' => Some(&mut self.bound.ps_cb),
@@ -2159,17 +2406,12 @@ impl Gfx {
                         }
                     }
                 }
-                let r = ranges.as_ref().map(|(f, c)| (f.as_slice(), c.as_slice()));
+                let r = ranges.as_ref().map(|(f, c)| (&**f, &**c));
                 self.backend.op(&Op::ConstantBuffers(stage, start, &b, r));
             }
-            "VSSetShaderResources"
-            | "PSSetShaderResources"
-            | "GSSetShaderResources"
-            | "HSSetShaderResources"
-            | "DSSetShaderResources"
-            | "CSSetShaderResources" => {
+            Ctx::ShaderResources(stage) => {
                 let (start, n) = (a[1], a[2].min(128));
-                let v = list(a[3], n);
+                let v = Words::<128>::read(&mem, a[3], n);
                 let target = match stage {
                     b'v' => Some(&mut self.bound.vs_srv),
                     b'p' => Some(&mut self.bound.ps_srv),
@@ -2184,10 +2426,9 @@ impl Gfx {
                 }
                 self.backend.op(&Op::Resources(stage, start, &v));
             }
-            "VSSetSamplers" | "PSSetSamplers" | "GSSetSamplers" | "HSSetSamplers"
-            | "DSSetSamplers" | "CSSetSamplers" => {
+            Ctx::Samplers(stage) => {
                 let (start, n) = (a[1], a[2].min(16));
-                let v = list(a[3], n);
+                let v = Words::<16>::read(&mem, a[3], n);
                 let target = match stage {
                     b'v' => Some(&mut self.bound.vs_sampler),
                     b'p' => Some(&mut self.bound.ps_sampler),
@@ -2202,17 +2443,17 @@ impl Gfx {
                 }
                 self.backend.op(&Op::Samplers(stage, start, &v));
             }
-            "OMSetRenderTargets" | "OMSetRenderTargetsAndUnorderedAccessViews" => {
+            Ctx::Targets => {
                 // D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL: the UAVs only
                 if a[1] != u32::MAX {
-                    let v = list(a[2], a[1].min(8));
+                    let v = Words::<8>::read(&mem, a[2], a[1].min(8));
                     self.bound.rtv = [0; 8];
                     self.bound.rtv[..v.len()].copy_from_slice(&v);
                     self.bound.dsv = a[3];
                     self.backend.op(&Op::Targets(&v, a[3]));
                 }
             }
-            "OMSetBlendState" => {
+            Ctx::Blend => {
                 let factor = if a[2] == 0 {
                     [1.0; 4]
                 } else {
@@ -2223,37 +2464,40 @@ impl Gfx {
                 self.bound.sample_mask = a[3];
                 self.backend.op(&Op::Blend(a[1], factor, a[3]));
             }
-            "OMSetDepthStencilState" => {
+            Ctx::Depth => {
                 self.bound.depth = a[1];
                 self.bound.stencil_ref = a[2];
                 self.backend.op(&Op::Depth(a[1], a[2]));
             }
-            "RSSetState" => {
+            Ctx::Raster => {
                 self.bound.raster = a[1];
                 self.backend.op(&Op::Raster(a[1]));
             }
-            "RSSetViewports" => {
-                let v: Vec<[f32; 6]> = (0..a[1].min(16)).map(|i| mem.read(a[2] + 24 * i)).collect();
+            Ctx::Viewports => {
+                let n = a[1].min(16) as usize;
+                let mut v = [[0f32; 6]; 16];
+                for (i, x) in v[..n].iter_mut().enumerate() {
+                    *x = mem.read(a[2] + 24 * i as u32);
+                }
+                let v = &v[..n];
                 if let Some(first) = v.first() {
                     self.bound.viewport = *first;
                 }
-                self.backend.op(&Op::Viewports(&v));
+                self.backend.op(&Op::Viewports(v));
             }
-            "RSSetScissorRects" => {
-                let v: Vec<[i32; 4]> = (0..a[1].min(16)).map(|i| mem.read(a[2] + 16 * i)).collect();
+            Ctx::Scissors => {
+                let n = a[1].min(16) as usize;
+                let mut v = [[0i32; 4]; 16];
+                for (i, x) in v[..n].iter_mut().enumerate() {
+                    *x = mem.read(a[2] + 16 * i as u32);
+                }
+                let v = &v[..n];
                 if let Some(first) = v.first() {
                     self.bound.scissor = *first;
                 }
-                self.backend.op(&Op::Scissors(&v));
+                self.backend.op(&Op::Scissors(v));
             }
-            "Draw" | "DrawIndexed" | "DrawInstanced" | "DrawIndexedInstanced" => {
-                use ffx_gfx::DrawKind as K;
-                let kind = match name {
-                    "Draw" => K::Plain,
-                    "DrawIndexed" => K::Indexed,
-                    "DrawInstanced" => K::Instanced,
-                    _ => K::IndexedInstanced,
-                };
+            Ctx::Draw(kind) => {
                 let mut p = [0u32; 5];
                 for (i, w) in a[1..].iter().take(5).enumerate() {
                     p[i] = *w;
@@ -2261,7 +2505,7 @@ impl Gfx {
                 self.draw(e, kind, p);
                 self.backend.op(&Op::Draw(kind, p));
             }
-            "ClearRenderTargetView" => {
+            Ctx::ClearTarget => {
                 let color = if a[2] == 0 {
                     [0.0; 4]
                 } else {
@@ -2271,7 +2515,7 @@ impl Gfx {
                 self.count_clear();
                 self.backend.op(&Op::ClearTarget(a[1], color));
             }
-            "ClearDepthStencilView" => {
+            Ctx::ClearDepth => {
                 let stencil = u8::try_from(a[4] & 0xff).unwrap_or(0);
                 self.cmds.push(Cmd::ClearDepth {
                     view: a[1],
@@ -2283,12 +2527,12 @@ impl Gfx {
                 self.backend
                     .op(&Op::ClearDepth(a[1], a[2], f(a[3]), stencil));
             }
-            "CopyResource" => {
+            Ctx::CopyResource => {
                 self.copy_contents(e, a[1], a[2]);
                 self.texture_copied(a[1], a[2]);
                 self.backend.op(&Op::Copy(a[1], a[2]));
             }
-            "CopySubresourceRegion" | "CopySubresourceRegion1" => {
+            Ctx::CopyRegion => {
                 let bx = read_box(&mem, a[8]);
                 self.region_copied(a[1], a[6]);
                 self.backend.op(&Op::CopyRegion(
@@ -2296,12 +2540,12 @@ impl Gfx {
                     bx,
                 ));
             }
-            "UpdateSubresource" | "UpdateSubresource1" => self.update(e, a),
-            "Map" => return Some(self.map(e, a)),
-            "Unmap" => self.unmap(e, a),
-            "Begin" => self.backend.op(&Op::Begin(a[1])),
-            "End" => self.backend.op(&Op::End(a[1])),
-            "GetData" => {
+            Ctx::Update => self.update(e, a),
+            Ctx::Map => return Some(self.map(e, a)),
+            Ctx::Unmap => self.unmap(e, a),
+            Ctx::Begin => self.backend.op(&Op::Begin(a[1])),
+            Ctx::End => self.backend.op(&Op::End(a[1])),
+            Ctx::GetData => {
                 // (query, data, size, flags)
                 let mut out = vec![0u8; a[3].min(64) as usize];
                 let hr = self.backend.query_data(a[1], &mut out);
@@ -2310,18 +2554,18 @@ impl Gfx {
                 }
                 return Some(hr);
             }
-            "GenerateMips" => self.backend.op(&Op::GenerateMips(a[1])),
-            "ResolveSubresource" => {
+            Ctx::GenerateMips => self.backend.op(&Op::GenerateMips(a[1])),
+            Ctx::Resolve => {
                 self.region_copied(a[1], a[3]);
                 self.backend
                     .op(&Op::Resolve([a[1], a[2], a[3], a[4], a[5]]));
             }
-            "ClearState" => {
+            Ctx::ClearState => {
                 self.bound = Bound::default();
                 self.backend.op(&Op::ClearState);
             }
-            "Flush" => self.backend.op(&Op::Flush),
-            "OMGetRenderTargets" => {
+            Ctx::Flush => self.backend.op(&Op::Flush),
+            Ctx::GetTargets => {
                 // (num, views, depth): the bound views, each with a
                 // reference, as the API hands them out
                 // (`IggyPlayer_tickDraw_00a3d9f0` asks when its device
@@ -2344,22 +2588,12 @@ impl Gfx {
                     e.mem().write(depth, bound.1);
                 }
             }
-            "GetType" | "GetContextFlags" => return Some(0),
-            "SetPredication"
-            | "SetResourceMinLOD"
-            | "DiscardResource"
-            | "DiscardView"
-            | "SOSetTargets"
-            | "Dispatch"
-            | "DispatchIndirect"
-            | "CSSetUnorderedAccessViews" => {}
-            "GetResourceMinLOD" => return Some(0),
-            m if m.contains("Get") => {
-                // a getter the layer doesn't answer yet: listed
-                self.unhandled.insert(format!("ID3D11DeviceContext::{m}"));
-            }
-            m => {
-                self.unhandled.insert(format!("ID3D11DeviceContext::{m}"));
+            Ctx::Zero => return Some(0),
+            Ctx::Nothing => {}
+            Ctx::Unhandled => {
+                // a method the layer doesn't answer yet (the getters
+                // among them): listed
+                self.unhandled.insert(format!("ID3D11DeviceContext::{name}"));
             }
         }
         None
@@ -2447,34 +2681,44 @@ fn adapter_desc(mem: &mut impl ffx_bridge::Mem, at: u32, one: bool) {
 /// Every COM method's trap ([`crate::com::Com::new`]): runs the call on
 /// the layer, logs it, and returns as the method's declaration says.
 pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
-    let Some((class, _, &(iface, name, _, returns))) = com::method(tag) else {
+    let Some((class, slot, &(iface, name, _, returns))) = com::method(tag) else {
         return Ret::eax(E_NOTIMPL);
     };
-    if (iface, name) == ("IDirectInput8A", "EnumDevices") {
+    let routes = routes();
+    let (route, counter) = routes.slots[routes.base[class] + slot];
+    match route {
         // calls back into the game, which creates the devices: outside
         // the layer's lock
-        return crate::stand_ins::dinput_enum_devices(e, args);
-    }
-    if (iface, name) == ("IDirectInputDevice8A", "EnumObjects") {
+        Route::EnumDevices => return crate::stand_ins::dinput_enum_devices(e, args),
         // the real device's objects to the game's callback, outside the
         // lock too
-        return crate::input::enum_objects(e, args);
+        Route::EnumObjects => return crate::input::enum_objects(e, args),
+        _ => {}
     }
-    let _span = crate::perf::span(crate::perf::Kind::D3d11);
+    let _perf = crate::perf::span(crate::perf::Kind::D3d11);
     crate::perf::count(crate::perf::Count::Methods, 1);
+    let _span = prof::span(prof::C::MethodNs, Some(prof::C::MethodAllocs));
+    prof::add(prof::C::Methods, 1);
     let shared = Arc::clone(e.shared());
     let mut slot = shared.gfx.lock();
     let Some(g) = slot.as_mut() else {
         return Ret::eax(E_NOTIMPL);
     };
-    let key = format!("{iface}::{name}");
-    *g.counts.entry(key).or_default() += 1;
-    let a: Vec<u32> = {
-        let mut v = args.stack.clone();
-        v.resize(v.len().max(12), 0);
-        v
+    g.counts.0[usize::from(counter)] += 1;
+    // the stack words, with zeros up to 12 (the longest method reads 10)
+    let mut padded = [0u32; 12];
+    let a: &[u32] = if args.stack.len() >= padded.len() {
+        &args.stack
+    } else {
+        padded[..args.stack.len()].copy_from_slice(&args.stack);
+        &padded
     };
-    let r = g.call(e, class, iface, name, &a);
+    let r = match route {
+        Route::AddRef => Some(g.com.add_ref(a[0])),
+        Route::Release => Some(g.release(a[0])),
+        Route::Context(c) => g.context_call(e, c, name, a),
+        _ => g.call(e, class, iface, name, a),
+    };
     if g.log.len() < LOG_LINES {
         let shown = &args.stack[1..];
         let line = match r {
@@ -2614,13 +2858,14 @@ pub fn report(exec: &Exec) -> String {
         return "gfx: no device\n".into();
     };
     let mut out = String::new();
-    let calls: u64 = g.counts.values().sum();
+    let counts = g.counts.by_name();
+    let calls: u64 = counts.values().sum();
     let _ = writeln!(
         out,
         "gfx: {} back end, {} presents, {calls} calls, {} methods",
         g.backend_name(),
         g.presents,
-        g.counts.len()
+        counts.len()
     );
     for (i, (d, c, k)) in g.frame_sizes.iter().enumerate() {
         if d + c + k > 0 {
@@ -2631,7 +2876,7 @@ pub fn report(exec: &Exec) -> String {
         }
     }
     let _ = writeln!(out, "gfx calls:");
-    for (m, n) in &g.counts {
+    for (m, n) in &counts {
         let _ = writeln!(out, "  {n:>8}  {m}");
     }
     let _ = writeln!(out, "gfx unhandled: {:?}", g.unhandled);
