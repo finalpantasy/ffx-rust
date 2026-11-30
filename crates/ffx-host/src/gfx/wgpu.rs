@@ -4364,6 +4364,68 @@ mod tests {
     }
 
     #[test]
+    fn stale_back_buffer_view_does_not_touch_replacement() {
+        let Some(mut g) = device() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        g.swap_desc[0] = 4;
+        g.swap_desc[1] = 2;
+        assert_eq!(g.back_buffer(1), S_OK);
+        assert_eq!(
+            g.create(
+                2,
+                &Create::View {
+                    class: class::RTV,
+                    resource: 1,
+                    desc: None,
+                },
+            ),
+            S_OK
+        );
+        let old_serial = g.view(2).expect("the old back-buffer view").tex_serial;
+
+        assert_eq!(g.resize_buffers(1, 2, 1, 0), Some((2, 1)));
+        assert_eq!(g.back_buffer(1), S_OK);
+        assert_eq!(g.back_buffer_size(), Some((2, 1)));
+        assert_eq!(
+            g.create(
+                3,
+                &Create::View {
+                    class: class::RTV,
+                    resource: 1,
+                    desc: None,
+                },
+            ),
+            S_OK
+        );
+        let new_serial = g
+            .view(3)
+            .expect("the replacement back-buffer view")
+            .tex_serial;
+        assert_eq!(
+            g.view(2).expect("the retained old view").tex_serial,
+            old_serial
+        );
+        assert_ne!(old_serial, new_serial);
+        assert_eq!(texture_epoch(&g, 1), 0);
+
+        g.op(&Op::ClearTarget(2, [0.0; 4]));
+        assert_eq!(
+            texture_epoch(&g, 1),
+            0,
+            "the stale view must not touch the replacement texture"
+        );
+        g.op(&Op::ClearTarget(3, [0.0; 4]));
+        assert_eq!(
+            texture_epoch(&g, 1),
+            g.epoch,
+            "the replacement view must touch the replacement texture"
+        );
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    #[test]
     fn offscreen_back_buffer_keeps_a_supplied_dimension() {
         let Some(mut g) = device() else {
             eprintln!("no wgpu adapter: skipped");

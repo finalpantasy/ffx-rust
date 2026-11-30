@@ -3011,4 +3011,151 @@ mod tests {
         );
         assert_eq!(d.window(), 0x10010);
     }
+
+    /// The routes' table against the dispatch by name it replaced, slot
+    /// by slot. Before the table, `method` compared the names for the two
+    /// `DirectInput` enumerations, `Gfx::call` matched (interface, method)
+    /// arm by arm, and its context arm handed the method's name to
+    /// `context_call`, which matched it again. The expectations here are
+    /// written out from those arms, not taken from `Route::of` or
+    /// `Ctx::of`.
+    #[test]
+    fn every_slot_routes_as_its_names_did() {
+        use ffx_gfx::DrawKind as K;
+        // `context_call`'s arms, in their order
+        let mut by_name: Vec<(String, Ctx)> = [
+            ("IASetInputLayout", Ctx::InputLayout),
+            ("IASetVertexBuffers", Ctx::VertexBuffers),
+            ("IASetIndexBuffer", Ctx::IndexBuffer),
+            ("IASetPrimitiveTopology", Ctx::Topology),
+            ("OMSetRenderTargets", Ctx::Targets),
+            ("OMSetRenderTargetsAndUnorderedAccessViews", Ctx::Targets),
+            ("OMSetBlendState", Ctx::Blend),
+            ("OMSetDepthStencilState", Ctx::Depth),
+            ("RSSetState", Ctx::Raster),
+            ("RSSetViewports", Ctx::Viewports),
+            ("RSSetScissorRects", Ctx::Scissors),
+            ("Draw", Ctx::Draw(K::Plain)),
+            ("DrawIndexed", Ctx::Draw(K::Indexed)),
+            ("DrawInstanced", Ctx::Draw(K::Instanced)),
+            ("DrawIndexedInstanced", Ctx::Draw(K::IndexedInstanced)),
+            ("ClearRenderTargetView", Ctx::ClearTarget),
+            ("ClearDepthStencilView", Ctx::ClearDepth),
+            ("CopyResource", Ctx::CopyResource),
+            ("CopySubresourceRegion", Ctx::CopyRegion),
+            ("CopySubresourceRegion1", Ctx::CopyRegion),
+            ("UpdateSubresource", Ctx::Update),
+            ("UpdateSubresource1", Ctx::Update),
+            ("Map", Ctx::Map),
+            ("Unmap", Ctx::Unmap),
+            ("Begin", Ctx::Begin),
+            ("End", Ctx::End),
+            ("GetData", Ctx::GetData),
+            ("GenerateMips", Ctx::GenerateMips),
+            ("ResolveSubresource", Ctx::Resolve),
+            ("ClearState", Ctx::ClearState),
+            ("Flush", Ctx::Flush),
+            ("OMGetRenderTargets", Ctx::GetTargets),
+            ("GetType", Ctx::Zero),
+            ("GetContextFlags", Ctx::Zero),
+            ("GetResourceMinLOD", Ctx::Zero),
+            ("SetPredication", Ctx::Nothing),
+            ("SetResourceMinLOD", Ctx::Nothing),
+            ("DiscardResource", Ctx::Nothing),
+            ("DiscardView", Ctx::Nothing),
+            ("SOSetTargets", Ctx::Nothing),
+            ("Dispatch", Ctx::Nothing),
+            ("DispatchIndirect", Ctx::Nothing),
+            ("CSSetUnorderedAccessViews", Ctx::Nothing),
+        ]
+        .into_iter()
+        .map(|(n, c)| (n.to_string(), c))
+        .collect();
+        // the per-stage setters: the stage was the name's first letter
+        for (stage, letter) in [
+            ("VS", b'v'),
+            ("PS", b'p'),
+            ("GS", b'g'),
+            ("HS", b'h'),
+            ("DS", b'd'),
+            ("CS", b'c'),
+        ] {
+            by_name.extend([
+                (format!("{stage}SetShader"), Ctx::Shader(letter)),
+                (
+                    format!("{stage}SetConstantBuffers"),
+                    Ctx::ConstantBuffers(letter, false),
+                ),
+                (
+                    format!("{stage}SetConstantBuffers1"),
+                    Ctx::ConstantBuffers(letter, true),
+                ),
+                (
+                    format!("{stage}SetShaderResources"),
+                    Ctx::ShaderResources(letter),
+                ),
+                (format!("{stage}SetSamplers"), Ctx::Samplers(letter)),
+            ]);
+        }
+        let by_name: BTreeMap<String, Ctx> = by_name.into_iter().collect();
+        let routes = routes();
+        assert_eq!(routes.base.len(), CLASSES.len());
+        let (mut slots, mut handled) = (0, BTreeSet::new());
+        for (class, c) in CLASSES.iter().enumerate() {
+            for (slot, m) in c.2.iter().enumerate() {
+                let (iface, name) = (m.0, m.1);
+                // `method`'s two comparisons, then `call`'s arms down to
+                // the context's: of the arms above it only `IUnknown`'s
+                // and `(_, "GetDesc")` can meet a slot of the context's
+                // (the others name interfaces the context has no slot of)
+                let context = matches!(iface, "ID3D11DeviceContext" | "ID3D11DeviceContext1");
+                let want = match (iface, name) {
+                    ("IDirectInput8A", "EnumDevices") => Route::EnumDevices,
+                    ("IDirectInputDevice8A", "EnumObjects") => Route::EnumObjects,
+                    ("IUnknown", "AddRef") => Route::AddRef,
+                    ("IUnknown", "Release") => Route::Release,
+                    (_, "GetDesc") => Route::Named,
+                    _ if context => {
+                        let ctx = by_name.get(name).copied().unwrap_or(Ctx::Unhandled);
+                        if ctx != Ctx::Unhandled {
+                            handled.insert(name);
+                        }
+                        Route::Context(ctx)
+                    }
+                    _ => Route::Named,
+                };
+                let (route, counter) = routes.slots[routes.base[class] + slot];
+                assert_eq!(route, want, "{} slot {slot}: {iface}::{name}", c.1);
+                assert_eq!(
+                    routes.names[usize::from(counter)],
+                    format!("{iface}::{name}"),
+                    "{} slot {slot}",
+                    c.1
+                );
+                slots += 1;
+            }
+        }
+        assert_eq!(slots, routes.slots.len());
+        // every arm met a slot: none of the expectations went unused
+        let unused: Vec<&String> = by_name
+            .keys()
+            .filter(|n| !handled.contains(n.as_str()))
+            .collect();
+        assert!(unused.is_empty(), "arms without a slot: {unused:?}");
+        // the counts read by name as before
+        let mut counts = Counts::new();
+        assert!(counts.by_name().is_empty());
+        let draw = routes
+            .names
+            .iter()
+            .position(|n| n == "ID3D11DeviceContext::DrawIndexed")
+            .expect("the method");
+        counts.0[draw] += 2;
+        assert_eq!(counts["ID3D11DeviceContext::DrawIndexed"], 2);
+        assert_eq!(counts["ID3D11DeviceContext::Draw"], 0);
+        assert_eq!(
+            counts.by_name().into_iter().collect::<Vec<_>>(),
+            [("ID3D11DeviceContext::DrawIndexed".to_string(), 2)]
+        );
+    }
 }

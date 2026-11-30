@@ -1,10 +1,16 @@
 //! Opt-in counters of the layer's work per `Present` (measurement only:
-//! `FFX_HOST_GFX_PROF=1`; to be replaced by the frame-time spans of
-//! docs/host.md, "Frame time", when those cover the back end).
+//! `FFX_HOST_GFX_PROF=1`; no document describes them, and the frame-time
+//! spans of `crate::perf` are meant to replace them).
 //!
 //! Off, a measuring point costs one relaxed atomic load. On, the totals
 //! since the last report go to stderr every [`EVERY`] presents as
-//! per-present means, with the methods called most.
+//! per-present means, with the methods called most. The times are
+//! inclusive (a span inside another is counted in both).
+//!
+//! The `*_allocs` counters read 0 in every build of this tree: nothing
+//! here counts allocations. They were read from a build with a counting
+//! `#[global_allocator]` added by hand that bumped [`ALLOCS`], which was
+//! never committed.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
