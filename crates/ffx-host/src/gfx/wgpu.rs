@@ -459,6 +459,76 @@ enum Cmd {
     },
 }
 
+/// Where a traced draw reads vertices or indices ([`Ev`]).
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+enum At {
+    Arena(u64),
+    Buffer(w::Buffer, u64),
+}
+
+#[cfg(test)]
+impl At {
+    fn of(src: &Src) -> Self {
+        match src {
+            Src::Arena(at) => Self::Arena(*at),
+            Src::Buffer(b, off) => Self::Buffer(b.clone(), *off),
+        }
+    }
+}
+
+/// What [`Wgpu::flush`] encodes, in order, for the tests ([`Wgpu::trace`]):
+/// the passes, the calls made on a draw pass, and before each draw what
+/// the draw needs set (`Want`, from the recorded command alone).
+#[cfg(test)]
+#[derive(Debug, Clone)]
+enum Ev {
+    /// A draw pass begins: the colour views' serials (0: none) and the
+    /// depth view's.
+    Begin(Vec<u64>, u64),
+    /// The open draw pass ends.
+    End,
+    /// A command outside the draw passes (a clear, a copy, an upload, a
+    /// resolve, a depth copy).
+    Other(&'static str),
+    Pipeline(Arc<w::RenderPipeline>),
+    BindGroup(u32, Arc<w::BindGroup>, Vec<u32>),
+    Viewport([f32; 6]),
+    Scissor([u32; 4]),
+    BlendConstant([f32; 4]),
+    StencilReference(u32),
+    Vertex(u32, At),
+    Index(At, w::IndexFormat),
+    /// The state the next draw needs.
+    Want(Box<Want>),
+    /// `draw` (no base vertex) or `draw_indexed`.
+    Draw(std::ops::Range<u32>, Option<i32>, std::ops::Range<u32>),
+}
+
+/// The state a draw needs set on its pass.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct Want {
+    pipeline: Arc<w::RenderPipeline>,
+    groups: [(Arc<w::BindGroup>, Vec<u32>); 2],
+    viewport: [f32; 6],
+    scissor: [u32; 4],
+    blend_constant: [f32; 4],
+    stencil_ref: u32,
+    vertex: Vec<(u32, At)>,
+    index: Option<(At, w::IndexFormat)>,
+}
+
+/// Notes an [`Ev`] when a test asked for the trace.
+macro_rules! ev {
+    ($self:ident, $e:expr) => {
+        #[cfg(test)]
+        if let Some(t) = $self.trace.as_mut() {
+            t.push($e);
+        }
+    };
+}
+
 /// A persistent arena buffer, written in full before each submission.
 struct Arena {
     buffer: Option<w::Buffer>,
@@ -567,6 +637,9 @@ pub struct Wgpu {
     /// Problems, counted (for the report: [`Wgpu::problems`]).
     failures: BTreeMap<String, usize>,
     errors: Arc<Mutex<Vec<String>>>,
+    /// What the flushes encode, when a test asks ([`Ev`]).
+    #[cfg(test)]
+    trace: Option<Vec<Ev>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -613,6 +686,8 @@ impl Wgpu {
             in_flight: VecDeque::new(),
             failures: BTreeMap::new(),
             errors: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            trace: None,
         }
     }
 
@@ -2826,6 +2901,10 @@ impl Wgpu {
                 let key = d.targets.key();
                 if pass.as_ref().is_none_or(|p| p.1 != key) {
                     // the previous pass ends before the next begins
+                    #[cfg(test)]
+                    if pass.is_some() {
+                        ev!(self, Ev::End);
+                    }
                     drop(pass.take());
                     let colors: Vec<Option<w::RenderPassColorAttachment>> = d
                         .targets
@@ -2844,6 +2923,17 @@ impl Wgpu {
                         })
                         .collect();
                     prof::add(C::Passes, 1);
+                    ev!(
+                        self,
+                        Ev::Begin(
+                            d.targets
+                                .colors
+                                .iter()
+                                .map(|c| c.as_ref().map_or(0, |c| c.1))
+                                .collect(),
+                            d.targets.depth.as_ref().map_or(0, |d| d.1),
+                        )
+                    );
                     let rp = enc.begin_render_pass(&w::RenderPassDescriptor {
                         label: None,
                         color_attachments: &colors,
@@ -2881,35 +2971,63 @@ impl Wgpu {
                         Vec::new()
                     }
                 };
-                rp.set_pipeline(&d.pipeline);
-                rp.set_bind_group(0, &*g0, &offsets(&d.binds[0]));
-                rp.set_bind_group(1, &*g1, &offsets(&d.binds[1]));
+                let (o0, o1) = (offsets(&d.binds[0]), offsets(&d.binds[1]));
                 let max = device.limits().max_texture_dimension_2d as f32;
                 let vp = d.viewport;
-                rp.set_viewport(
+                let vp = [
                     vp[0],
                     vp[1],
                     vp[2].clamp(0.0, max),
                     vp[3].clamp(0.0, max),
                     vp[4].clamp(0.0, 1.0),
                     vp[5].clamp(0.0, 1.0),
+                ];
+                ev!(
+                    self,
+                    Ev::Want(Box::new(Want {
+                        pipeline: d.pipeline.clone(),
+                        groups: [(g0.clone(), o0.clone()), (g1.clone(), o1.clone())],
+                        viewport: vp,
+                        scissor: d.scissor,
+                        blend_constant: d.blend_constant,
+                        stencil_ref: d.stencil_ref,
+                        vertex: d.vertex.iter().map(|(s, v)| (*s, At::of(v))).collect(),
+                        index: d.call.indexed.as_ref().map(|(v, f)| (At::of(v), *f)),
+                    }))
                 );
+                rp.set_pipeline(&d.pipeline);
+                ev!(self, Ev::Pipeline(d.pipeline.clone()));
+                rp.set_bind_group(0, &*g0, &o0);
+                ev!(self, Ev::BindGroup(0, g0.clone(), o0.clone()));
+                rp.set_bind_group(1, &*g1, &o1);
+                ev!(self, Ev::BindGroup(1, g1.clone(), o1.clone()));
+                rp.set_viewport(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
+                ev!(self, Ev::Viewport(vp));
                 rp.set_scissor_rect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
+                ev!(self, Ev::Scissor(d.scissor));
                 rp.set_blend_constant(w::Color {
                     r: f64::from(d.blend_constant[0]),
                     g: f64::from(d.blend_constant[1]),
                     b: f64::from(d.blend_constant[2]),
                     a: f64::from(d.blend_constant[3]),
                 });
+                ev!(self, Ev::BlendConstant(d.blend_constant));
                 rp.set_stencil_reference(d.stencil_ref);
+                ev!(self, Ev::StencilReference(d.stencil_ref));
                 let mut ok = true;
                 for (slot, src) in &d.vertex {
                     match src {
                         Src::Arena(at) => match &geometry {
-                            Some(g) => rp.set_vertex_buffer(*slot, g.slice(*at..)),
+                            Some(g) => {
+                                rp.set_vertex_buffer(*slot, g.slice(*at..));
+                                ev!(self, Ev::Vertex(*slot, At::of(src)));
+                            }
                             None => ok = false,
                         },
-                        Src::Buffer(b, off) => rp.set_vertex_buffer(*slot, b.slice(*off..)),
+                        Src::Buffer(b, off) => {
+                            rp.set_vertex_buffer(*slot, b.slice(*off..));
+                            ev!(self, Ev::Vertex(*slot, At::of(src)));
+                        }
                     }
                 }
                 if !ok {
@@ -2924,17 +3042,50 @@ impl Wgpu {
                             },
                             Src::Buffer(b, off) => rp.set_index_buffer(b.slice(*off..), *format),
                         }
+                        ev!(self, Ev::Index(At::of(src), *format));
                         rp.draw_indexed(
                             d.call.range.clone(),
                             d.call.base,
                             d.call.instances.clone(),
                         );
+                        ev!(
+                            self,
+                            Ev::Draw(
+                                d.call.range.clone(),
+                                Some(d.call.base),
+                                d.call.instances.clone()
+                            )
+                        );
                     }
-                    None => rp.draw(d.call.range.clone(), d.call.instances.clone()),
+                    None => {
+                        rp.draw(d.call.range.clone(), d.call.instances.clone());
+                        ev!(
+                            self,
+                            Ev::Draw(d.call.range.clone(), None, d.call.instances.clone())
+                        );
+                    }
                 }
                 continue;
             }
+            #[cfg(test)]
+            if pass.is_some() {
+                ev!(self, Ev::End);
+            }
             pass = None;
+            ev!(
+                self,
+                Ev::Other(match &cmd {
+                    Cmd::Draw(_) => "draw",
+                    Cmd::ClearColor { .. } => "clear color",
+                    Cmd::ClearDepth { .. } => "clear depth",
+                    Cmd::UploadBuffer { .. } => "upload buffer",
+                    Cmd::UploadTexture { .. } => "upload texture",
+                    Cmd::CopyBuffer { .. } => "copy buffer",
+                    Cmd::CopyTexture { .. } => "copy texture",
+                    Cmd::Resolve { .. } => "resolve",
+                    Cmd::DepthToFloat { .. } => "depth to float",
+                })
+            );
             match cmd {
                 Cmd::Draw(_) => {}
                 Cmd::ClearColor { view, color } => {
@@ -3100,6 +3251,10 @@ impl Wgpu {
                     rp.draw(0..3, 0..1);
                 }
             }
+        }
+        #[cfg(test)]
+        if pass.is_some() {
+            ev!(self, Ev::End);
         }
         drop(pass);
         let buffer = enc.finish();
@@ -4140,6 +4295,296 @@ mod tests {
         g.release(10);
         g.op(&Op::ClearTarget(11, [0.0; 4]));
         assert_eq!(texture_epoch(&g, 20), 0);
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    /// What a traced flush did, checked against a model of a render pass:
+    /// state is unset when a pass begins and stays as last set until the
+    /// pass ends; no draw pass is open across another command. At every
+    /// draw the state set on its pass must be the state the draw wants.
+    #[derive(Debug, Default, PartialEq)]
+    struct Encoded {
+        /// Each draw pass: the colour views' serials, the depth view's,
+        /// the draws in it.
+        passes: Vec<(Vec<u64>, u64, usize)>,
+        /// The commands between draw passes.
+        others: Vec<&'static str>,
+        draws: usize,
+        /// `set_*` calls made, by kind: pipeline, bind group, viewport,
+        /// scissor, blend constant, stencil reference.
+        sets: [usize; 6],
+    }
+
+    fn encoded(trace: &[Ev]) -> Encoded {
+        #[derive(Default)]
+        struct Set {
+            pipeline: Option<Arc<w::RenderPipeline>>,
+            groups: [Option<(Arc<w::BindGroup>, Vec<u32>)>; 2],
+            viewport: Option<[u32; 6]>,
+            scissor: Option<[u32; 4]>,
+            blend_constant: Option<[u32; 4]>,
+            stencil_ref: Option<u32>,
+            vertex: HashMap<u32, At>,
+            index: Option<(At, w::IndexFormat)>,
+        }
+        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        let mut out = Encoded::default();
+        let mut open = false;
+        let mut set = Set::default();
+        let mut want: Option<Box<Want>> = None;
+        for (i, e) in trace.iter().enumerate() {
+            match e {
+                Ev::Begin(colors, depth) => {
+                    assert!(!open, "event {i}: a pass begins inside a pass");
+                    open = true;
+                    set = Set::default();
+                    out.passes.push((colors.clone(), *depth, 0));
+                }
+                Ev::End => {
+                    assert!(open, "event {i}: no pass to end");
+                    open = false;
+                }
+                Ev::Other(what) => {
+                    assert!(!open, "event {i}: {what} inside a draw pass");
+                    out.others.push(what);
+                }
+                Ev::Want(w) => want = Some(w.clone()),
+                Ev::Draw(..) => {
+                    assert!(open, "event {i}: a draw outside a pass");
+                    let w = want.take().expect("a draw's wanted state");
+                    assert!(
+                        set.pipeline
+                            .as_ref()
+                            .is_some_and(|p| Arc::ptr_eq(p, &w.pipeline)),
+                        "event {i}: pipeline"
+                    );
+                    for g in 0..2 {
+                        assert!(
+                            set.groups[g].as_ref().is_some_and(|(b, o)| {
+                                Arc::ptr_eq(b, &w.groups[g].0) && *o == w.groups[g].1
+                            }),
+                            "event {i}: bind group {g}"
+                        );
+                    }
+                    assert_eq!(
+                        set.viewport.map(|v| v.to_vec()),
+                        Some(bits(&w.viewport)),
+                        "event {i}"
+                    );
+                    assert_eq!(set.scissor, Some(w.scissor), "event {i}");
+                    assert_eq!(
+                        set.blend_constant.map(|v| v.to_vec()),
+                        Some(bits(&w.blend_constant)),
+                        "event {i}"
+                    );
+                    assert_eq!(set.stencil_ref, Some(w.stencil_ref), "event {i}");
+                    for (slot, at) in &w.vertex {
+                        assert_eq!(set.vertex.get(slot), Some(at), "event {i}: slot {slot}");
+                    }
+                    if let Ev::Draw(_, Some(_), _) = e {
+                        assert_eq!(set.index, w.index, "event {i}");
+                    }
+                    out.draws += 1;
+                    out.passes.last_mut().expect("a pass").2 += 1;
+                }
+                set_call => {
+                    assert!(open, "event {i}: {set_call:?} outside a pass");
+                    match set_call {
+                        Ev::Pipeline(p) => {
+                            set.pipeline = Some(p.clone());
+                            out.sets[0] += 1;
+                        }
+                        Ev::BindGroup(g, b, o) => {
+                            set.groups[*g as usize] = Some((b.clone(), o.clone()));
+                            out.sets[1] += 1;
+                        }
+                        Ev::Viewport(v) => {
+                            set.viewport = Some(v.map(f32::to_bits));
+                            out.sets[2] += 1;
+                        }
+                        Ev::Scissor(v) => {
+                            set.scissor = Some(*v);
+                            out.sets[3] += 1;
+                        }
+                        Ev::BlendConstant(v) => {
+                            set.blend_constant = Some(v.map(f32::to_bits));
+                            out.sets[4] += 1;
+                        }
+                        Ev::StencilReference(v) => {
+                            set.stencil_ref = Some(*v);
+                            out.sets[5] += 1;
+                        }
+                        Ev::Vertex(slot, at) => {
+                            set.vertex.insert(*slot, at.clone());
+                        }
+                        Ev::Index(at, f) => set.index = Some((at.clone(), *f)),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        assert!(!open, "the last pass is left open");
+        assert!(want.is_none(), "a wanted state without its draw");
+        out
+    }
+
+    fn view_serial(g: &Wgpu, id: u32) -> u64 {
+        g.view(id).expect("a view").serial
+    }
+
+    /// A device with the composite's shaders and states bound (they need
+    /// no vertex buffer), three 16 x 8 targets (the back buffer's view 2,
+    /// a texture's view 11, a depth view 21) and two textures of that size
+    /// to sample (views 41 and 51); `None` without an adapter.
+    fn scene() -> Option<Wgpu> {
+        use super::super::composite::{PS_DXBC, VS_DXBC, blend_desc, raster_desc};
+        fn view(class: usize, resource: u32) -> Create<'static> {
+            Create::View {
+                class,
+                resource,
+                desc: None,
+            }
+        }
+        fn texture(g: &mut Wgpu, id: u32, desc: [u32; 11], init: &[(u32, u32, Vec<u8>)]) {
+            let t = Create::Texture {
+                dims: 2,
+                desc: &desc,
+                init,
+            };
+            assert_eq!(g.create(id, &t), S_OK);
+        }
+        let mut g = device()?;
+        assert_eq!(g.back_buffer(1), S_OK);
+        assert_eq!(g.create(2, &view(class::RTV, 1)), S_OK);
+        texture(&mut g, 10, [16, 8, 1, 1, 28, 1, 0, 0, 0x28, 0, 0], &[]);
+        assert_eq!(g.create(11, &view(class::RTV, 10)), S_OK);
+        texture(&mut g, 20, [16, 8, 1, 1, 45, 1, 0, 0, 0x40, 0, 0], &[]);
+        assert_eq!(g.create(21, &view(class::DSV, 20)), S_OK);
+        let texel = |c: [u8; 4]| [(64, 0, c.repeat(128))];
+        texture(
+            &mut g,
+            40,
+            [16, 8, 1, 1, 28, 1, 0, 0, 0x8, 0, 0],
+            &texel([10, 20, 30, 255]),
+        );
+        assert_eq!(g.create(41, &view(class::SRV, 40)), S_OK);
+        texture(
+            &mut g,
+            50,
+            [16, 8, 1, 1, 28, 1, 0, 0, 0x8, 0, 0],
+            &texel([50, 60, 70, 255]),
+        );
+        assert_eq!(g.create(51, &view(class::SRV, 50)), S_OK);
+        for (id, stage, bytecode) in [(30, b'v', &VS_DXBC[..]), (31, b'p', &PS_DXBC[..])] {
+            assert_eq!(g.create(id, &Create::Shader { stage, bytecode }), S_OK);
+        }
+        for (id, kind, desc) in [
+            (32, StateKind::Blend, blend_desc()),
+            (33, StateKind::Raster, raster_desc()),
+        ] {
+            let desc = &desc[..];
+            assert_eq!(g.create(id, &Create::State { kind, desc }), S_OK);
+        }
+        // static and dynamic 16-bit indices 0..4
+        let indices: Vec<u8> = (0u16..4).flat_map(u16::to_le_bytes).collect();
+        for (id, usage, cpu) in [(60, 0, 0), (61, 2, 0x10000)] {
+            let b = Create::Buffer {
+                desc: [8, usage, 0x2, cpu, 0, 0],
+                init: Some(&indices),
+            };
+            assert_eq!(g.create(id, &b), S_OK);
+        }
+        g.op(&Op::Targets(&[2], 0));
+        g.op(&Op::Viewports(&[[0.0, 0.0, 16.0, 8.0, 0.0, 1.0]]));
+        g.op(&Op::Raster(33));
+        g.op(&Op::Blend(32, [1.0; 4], u32::MAX));
+        g.op(&Op::InputLayout(0));
+        g.op(&Op::Topology(5));
+        g.op(&Op::Shader(b'v', 30));
+        g.op(&Op::Shader(b'g', 0));
+        g.op(&Op::Shader(b'p', 31));
+        g.op(&Op::Resources(b'p', 0, &[41]));
+        Some(g)
+    }
+
+    #[test]
+    fn a_flush_sets_what_every_draw_needs_on_its_pass() {
+        let Some(mut g) = scene() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let strip = |g: &mut Wgpu| g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        // pass 1 (the back buffer): the same state twice, then one thing
+        // changed at a time, and changed back
+        strip(&mut g);
+        strip(&mut g);
+        g.op(&Op::Viewports(&[[0.0, 0.0, 8.0, 8.0, 0.0, 1.0]]));
+        strip(&mut g);
+        g.op(&Op::Blend(32, [0.5; 4], u32::MAX));
+        strip(&mut g);
+        g.op(&Op::Resources(b'p', 0, &[51]));
+        strip(&mut g);
+        g.op(&Op::Resources(b'p', 0, &[41]));
+        strip(&mut g);
+        g.op(&Op::IndexBuffer(60, 57, 0));
+        g.op(&Op::Draw(DrawKind::Indexed, [4, 0, 0, 0, 0]));
+        g.op(&Op::IndexBuffer(61, 57, 0));
+        g.op(&Op::Draw(DrawKind::Indexed, [4, 0, 0, 0, 0]));
+        g.op(&Op::Draw(DrawKind::Instanced, [4, 2, 0, 0, 0]));
+        // pass 2 (the texture), pass 3 (the back buffer again: a new pass
+        // has nothing set, whatever the pass before it had)
+        g.op(&Op::Targets(&[11], 0));
+        strip(&mut g);
+        g.op(&Op::Targets(&[2], 0));
+        strip(&mut g);
+        // a clear ends the pass; pass 4 has the same targets and state
+        g.op(&Op::ClearTarget(2, [0.0; 4]));
+        g.op(&Op::Viewports(&[[0.0, 0.0, 16.0, 8.0, 0.0, 1.0]]));
+        g.op(&Op::Blend(32, [1.0; 4], u32::MAX));
+        strip(&mut g);
+        // pass 5 (with depth): the stencil reference changes
+        g.op(&Op::Targets(&[2], 21));
+        g.op(&Op::ClearDepth(21, 1, 1.0, 0));
+        strip(&mut g);
+        g.op(&Op::Depth(0, 7));
+        strip(&mut g);
+        // a write to a texture the list already reads is staged: pass 6
+        g.op(&Op::Update(40, 0, None, &[10, 20, 30, 255].repeat(128), 64, 0));
+        strip(&mut g);
+        strip(&mut g);
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+        let recorded = g.cmds.iter().filter(|c| matches!(c, Cmd::Draw(_))).count();
+        assert_eq!(recorded, 16);
+        let (back, texture, depth) = (view_serial(&g, 2), view_serial(&g, 11), view_serial(&g, 21));
+        g.trace = Some(Vec::new());
+        let (w, h, px) = g.back_buffer_image().expect("an image");
+        let trace = g.trace.take().expect("the trace");
+        let e = encoded(&trace);
+        assert_eq!(
+            e.passes,
+            [
+                (vec![back], 0, 9),
+                (vec![texture], 0, 1),
+                (vec![back], 0, 1),
+                (vec![back], 0, 1),
+                (vec![back], depth, 2),
+                (vec![back], depth, 2),
+            ]
+        );
+        assert_eq!(e.others, ["clear color", "clear depth", "upload texture"]);
+        assert_eq!(e.draws, recorded);
+        // every draw sets its state, or once per pass and at every change
+        for n in e.sets {
+            assert!(n >= e.passes.len() && n <= 2 * e.draws, "{:?}", e.sets);
+        }
+        // the picture: the last draws cover the back buffer with the
+        // first texture (opaque, premultiplied), as BGRA
+        assert_eq!((w, h), (16, 8));
+        assert!(
+            px.chunks_exact(4).all(|p| p == [30, 20, 10, 255]),
+            "{:?}",
+            &px[..16]
+        );
         assert!(g.problems().is_empty(), "{:?}", g.problems());
     }
 }
