@@ -218,6 +218,23 @@ impl Arena {
         })
     }
 
+    /// Stores `words` at `addr` (little-endian, as the game's) when the
+    /// whole range is mapped: one check for them all. False, with nothing
+    /// written, when part of it is not (the caller's word-by-word writes
+    /// then count each bad access).
+    #[must_use]
+    pub fn write_words(&self, addr: u32, words: &[u32]) -> bool {
+        if !self.is_mapped(addr, 4 * words.len()) {
+            return false;
+        }
+        let dst = self.ptr(addr).cast::<[u8; 4]>();
+        for (i, w) in words.iter().enumerate() {
+            // SAFETY: inside mapped regions; `[u8; 4]` has alignment 1.
+            unsafe { dst.add(i).write(w.to_le_bytes()) }
+        }
+        true
+    }
+
     /// Copies `data` into the arena at `addr` (no mapping check: the
     /// loader's own writes).
     pub(crate) fn fill(&self, addr: u32, data: &[u8]) {

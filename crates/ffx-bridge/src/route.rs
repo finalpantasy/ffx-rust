@@ -16,7 +16,7 @@
 //! [`caller_pops`], [`x87`]) pass exactly the words given: a helper that
 //! pads (the hook's `call_cdecl` passes twelve) pads before it calls.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 
 /// How a function takes its arguments and who pops them.
@@ -248,19 +248,45 @@ pub fn with<R>(f: impl FnOnce(&mut (dyn Router + 'static)) -> R) -> Option<R> {
 /// takes them (ignored otherwise), `float` saying what to pop from `ST0`.
 #[allow(clippy::must_use_candidate)] // a void original's result goes unread
 pub fn call(addr: u32, conv: Conv, ecx: u32, edx: u32, stack: &[u32], float: Float) -> Raw {
-    if let Some(r) = with(|r| {
-        let args = Args {
-            ecx,
-            edx,
-            stack: stack.to_vec(),
-            slots: 0,
-        };
-        r.call(addr, conv, &args, float)
-    }) {
-        return r;
-    }
-    native(addr, ecx, edx, stack, &[], float)
+    let Some(p) = ROUTER.with(Cell::get) else {
+        return native(addr, ecx, edx, stack, &[], float);
+    };
+    // (the words in a buffer kept from an earlier call: the `to_vec` here
+    // was an allocation and a release at every call a port makes)
+    let mut words = WORDS
+        .try_with(|w| w.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    words.clear();
+    words.extend_from_slice(stack);
+    let args = Args {
+        ecx,
+        edx,
+        stack: words,
+        slots: 0,
+    };
+    // SAFETY: as [`with`]: valid and unaliased while set, and this borrow
+    // ends before the router's own frame resumes.
+    let raw = unsafe { &mut *p.as_ptr() }.call(addr, conv, &args, float);
+    let _ = WORDS.try_with(|w| {
+        let mut w = w.borrow_mut();
+        if w.len() < WORDS_KEPT {
+            w.push(args.stack);
+        }
+    });
+    raw
 }
+
+thread_local! {
+    /// The word buffers [`call`] builds its [`Args`] in, kept between
+    /// calls: one for each nesting level that was in use (a call that
+    /// unwinds drops its own).
+    static WORDS: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many buffers [`WORDS`] keeps.
+const WORDS_KEPT: usize = 32;
 
 /// Calls the CRT intrinsic behind the import thunk at `addr` (`_CIsin`,
 /// `_CIpow`, ...) with `st` loaded on the x87 stack in order (`fld`, the

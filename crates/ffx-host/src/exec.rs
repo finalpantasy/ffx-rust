@@ -1496,6 +1496,14 @@ pub struct Exec {
     /// The ports' stack frames (`StackFrame`) on the game stack: each
     /// frame's address and the `esp` below which it was carved.
     frames: Vec<(u32, u32)>,
+    /// Word buffers kept from earlier [`Exec::on_game_stack`] calls, for
+    /// the copy of the arguments that carries `slots` (no allocation per
+    /// call).
+    spare_words: Vec<Vec<u32>>,
+    /// The call path as it was before the fast paths (`fastpath_tests`
+    /// run both and compare).
+    #[cfg(test)]
+    pub(crate) reference: bool,
     /// Nesting of [`ffx_bridge::route::Router::call_x87`] (its stubs).
     #[cfg(feature = "dev-unicorn")]
     x87_depth: u32,
@@ -1600,6 +1608,9 @@ impl Exec {
             seh: seh::State::default(),
             scratch: [0; 4],
             frames: Vec::new(),
+            spare_words: Vec::new(),
+            #[cfg(test)]
+            reference: false,
             #[cfg(feature = "dev-unicorn")]
             x87_depth: 0,
             trap_exit: None,
@@ -2684,6 +2695,50 @@ impl Exec {
         }
         self.spot.count(spot::Count::OnStack, 1);
         self.spot.count(spot::Count::StackWords, u64::from(words));
+        #[cfg(test)]
+        if self.reference {
+            return self.on_game_stack_reference(args, esp, base, run);
+        }
+        // one mapped check for all the words; a stack that isn't mapped
+        // there gets them word by word, each bad access counted
+        if !self.shared.arena.write_words(base, &args.stack) {
+            let mut mem = self.mem();
+            for (i, &w) in (0u32..).zip(&args.stack) {
+                ffx_bridge::Mem::write(&mut mem, base + 4 * i, w);
+            }
+        }
+        // the return address's word, as for a call from the game
+        ffx_bridge::Mem::write(&mut self.mem(), base - 4, self.sentinel);
+        self.uc.reg_write(RegisterX86::ESP, u64::from(base - 4))?;
+        // the arguments with `slots`, their words in a kept buffer (a
+        // clone here was an allocation and a release at every call)
+        let mut stack = self.spare_words.pop().unwrap_or_default();
+        stack.clear();
+        stack.extend_from_slice(&args.stack);
+        let on_stack = Args {
+            ecx: args.ecx,
+            edx: args.edx,
+            stack,
+            slots: base,
+        };
+        let ret = run(self, &on_stack);
+        if self.spare_words.len() < SPARE_WORDS {
+            self.spare_words.push(on_stack.stack);
+        }
+        self.uc.reg_write(RegisterX86::ESP, u64::from(esp))?;
+        Ok(ret)
+    }
+
+    /// [`Exec::on_game_stack`]'s writes and call as they were before the
+    /// fast path: each word its own checked write, the arguments cloned.
+    #[cfg(test)]
+    fn on_game_stack_reference<R>(
+        &mut self,
+        args: &Args,
+        esp: u32,
+        base: u32,
+        run: impl FnOnce(&mut Self, &Args) -> R,
+    ) -> Result<R> {
         let mut mem = self.mem();
         for (i, &w) in (0u32..).zip(&args.stack) {
             ffx_bridge::Mem::write(&mut mem, base + 4 * i, w);
@@ -3618,6 +3673,9 @@ fn watched(name: &str) -> bool {
     });
     !w.is_empty() && w.iter().any(|n| n == name)
 }
+
+/// How many word buffers an executor keeps ([`Exec::on_game_stack`]).
+const SPARE_WORDS: usize = 32;
 
 /// Which counter a call to a port of this kind adds to.
 const fn port_count(port: Port) -> spot::Count {
