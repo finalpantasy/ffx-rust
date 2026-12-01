@@ -1022,10 +1022,7 @@ pub mod bridge {
 
     /// The 16 floats at `from` to `to` through the x87.
     fn copy_matrix(m: &mut impl Mem, to: u32, from: u32) {
-        for k in 0..16 {
-            let v = float_bits(f32::from_bits(m.read(from + 4 * k)));
-            m.write(to + 4 * k, v);
-        }
+        ffx_bridge::batch::copy_rounded::<16>(m, to, from);
     }
 
     /// `PhyreScene_setObjectRotation(this, id, angles, order)`
