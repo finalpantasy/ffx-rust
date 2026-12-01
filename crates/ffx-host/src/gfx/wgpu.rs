@@ -3923,8 +3923,17 @@ impl Backend for Wgpu {
                 return;
             };
             let (device, queue) = (dev.device.clone(), dev.queue.clone());
-            if let Some(x) = dev.xr.as_mut() {
+            let ended = dev.xr.as_mut().is_some_and(|x| {
                 x.present(&device, &queue, world.as_ref(), &ui, frame.view);
+                x.ended()
+            });
+            if ended {
+                // the runtime ended VR: the session goes, the game stays
+                let _ = device.poll(w::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+                dev.xr = None;
             }
         }
         #[cfg(not(feature = "xr"))]

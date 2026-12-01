@@ -110,9 +110,17 @@ def programs(target=WINDOWS, steam=True):
     return {"ffx-rust", "ffx-rust-launcher"} | lib
 
 
+# The targets whose ffx-rust has VR (feature xr): the OpenXR loader is
+# linked in (Khronos, Apache-2.0, with jsoncpp, MIT) and its licence ships
+VR_TARGETS = {WINDOWS, "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
+VR_FILES = {"licences/openxr-loader-LICENSE.txt", "licences/openxr-loader-jsoncpp-MIT.txt"}
+
+
 def package(target=WINDOWS, steam=True):
     """Every file of `target`'s package."""
     files = COMMON | programs(target, steam) | (steam_files(target) if steam else set())
+    if target in VR_TARGETS:
+        files |= VR_FILES
     if target == WINDOWS:
         files |= {"play-ffx-rust.cmd"}
     return files

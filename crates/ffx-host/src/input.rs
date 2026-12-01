@@ -437,17 +437,25 @@ pub fn vr_wanted(status: crate::xr::Status) -> bool {
     matches!(status, Status::Requested | Status::Idle | Status::Running)
 }
 
-/// The device list with the VR pad after the real controllers, and the
-/// `XInput` user index the game gives it: its place among the `XInput`
-/// devices (`Input_AddPadDevice` numbers them in enumeration order; the
-/// real ones are those whose product ids are in `xinput_ids`).
+/// The device list with the VR pad, and the `XInput` user index the game
+/// gives it: its place among the `XInput` devices (`Input_AddPadDevice`
+/// numbers them in enumeration order; the real ones are those whose
+/// product ids are in `xinput_ids`). The game reads only the first pad in
+/// the list: with a real `XInput` pad the VR pad goes after the real
+/// controllers (`XInput` pad 0 reads both merged); with none it goes first,
+/// so a `DirectInput`-only pad (read as pad 1, and so not at all) doesn't
+/// shut the controllers out.
 #[must_use]
 pub fn list_vr_pad(mut list: Vec<Vec<u8>>, xinput_ids: &[(u32, u32)]) -> (Vec<Vec<u8>>, u32) {
     let xinput = list
         .iter()
         .filter(|i| instance_ids(i).is_some_and(|ids| xinput_ids.contains(&ids)))
         .count();
-    list.push(vr_instance());
+    if xinput == 0 {
+        list.insert(0, vr_instance());
+    } else {
+        list.push(vr_instance());
+    }
     (list, u32::try_from(xinput).unwrap_or(u32::MAX))
 }
 
@@ -805,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn the_vr_pad_is_listed_after_the_real_pads() {
+    fn the_vr_pad_is_listed_where_the_game_reads_it() {
         let pad = |vendor: u32, product: u32| {
             let mut b = vec![0u8; DEVICE_INSTANCE];
             b[0x14..0x18].copy_from_slice(&(product << 16 | vendor).to_le_bytes());
@@ -824,6 +832,12 @@ mod tests {
         assert_eq!(&list[2][0x28..0x36], b"VR controllers");
         // no real pad: the VR pad is pad 0
         assert_eq!(list_vr_pad(Vec::new(), &[xbox]).1, 0);
+        // a DirectInput-only pad: the VR pad goes first (the game's pad 0)
+        let ds4 = vec![pad(0x054c, 0x0ce6)];
+        let (list, user) = list_vr_pad(ds4.clone(), &[xbox]);
+        assert_eq!((list.len(), user), (2, 0));
+        assert_eq!(instance_ids(&list[0]), Some(VR_IDS));
+        assert_eq!(&list[1..], &ds4[..]);
     }
 
     #[test]

@@ -48,7 +48,4 @@ public static class ViewMath {
         m[0] = ny.X; m[1] = ny.Y; m[2] = ny.Z;
         m[4] = nz.X; m[5] = nz.Y; m[6] = nz.Z;
     }
-
-    /// <summary>The camera's view direction (its -z axis) in the world, from the packed matrix.</summary>
-    public static Vector3 Forward(ReadOnlySpan<float> m) => -new Vector3(m[4], m[5], m[6]);
 }

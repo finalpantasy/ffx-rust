@@ -158,7 +158,8 @@ Monado).
   and its runtime running (on the Steam Frame, SteamVR). Without a
   headset the game starts on the monitor as usual.
 - **Windows:** with Spira VR on, ffx-rust draws with its portable
-  graphics part (Vulkan) instead of Direct3D 11, as OpenXR needs.
+  graphics part (Vulkan) instead of Direct3D 11, as OpenXR needs; it
+  stays so even when no headset is found.
 - **Controls.** The headset's controllers work as a game controller
   (Spira VR's documentation has the buttons); a gamepad works too. F7
   (or the headset's own recentre) makes where you look the front;

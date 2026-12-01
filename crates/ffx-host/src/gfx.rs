@@ -780,6 +780,8 @@ impl Gfx {
     /// # Errors
     /// When the COM stub region can't be mapped.
     pub fn new(e: &Exec, config: Config, desc: SwapChainDesc, flags: u32) -> crate::Result<Self> {
+        // from here on a mod's request for VR comes too late
+        crate::xr::device_made();
         let backend: Box<dyn Backend> = match config.backend {
             Choice::Null => Box::new(Null::default()),
             // VR runs on the wgpu back end's Vulkan (crate::xr): on Windows,

@@ -35,9 +35,10 @@
 #              the game runs, achievements stay off).
 # --out DIR    where the archive goes (default target/package/dist).
 #
-# FFX_RELEASE_FEATURES: ffx-host's features for the package (default "swf":
-# Iggy's screens on Ruffle; "swf,xr" on Linux and Windows: VR), built with --no-default-features. dev-unicorn in
-# it is refused unless --dev; --dev adds it. Since WP9 (2026-11-12) ffx-host
+# FFX_RELEASE_FEATURES: ffx-host's features for the package (default "swf",
+# Iggy's screens on Ruffle; "swf,xr" on Linux and Windows: VR), built with
+# --no-default-features. dev-unicorn in it is refused unless --dev; --dev
+# adds it. Since WP9 (2026-11-12) ffx-host
 # builds without dev-unicorn: the release's executor has no emulator, and a
 # call to an address with no Rust side stops the run naming it (docs/host.md,
 # "Without Unicorn").
@@ -90,7 +91,8 @@ windows=0
 exe=""
 [[ $windows == 1 ]] && exe=.exe
 # VR (OpenXR on the wgpu back end's Vulkan, docs/spira-vr.md) where there
-# is Vulkan: Linux and Windows; the OpenXR loader is loaded at run time
+# is Vulkan: Linux and Windows. The Khronos OpenXR loader is built in
+# (openxr's static feature: CMake and a C++ compiler at build time).
 default_features=swf
 [[ $platform == linux-* || $platform == win64 ]] && default_features=swf,xr
 features="${FFX_RELEASE_FEATURES-$default_features}"
@@ -230,6 +232,12 @@ cp third_party/zvidlib-vp8/THIRD_PARTY_NOTICES.md "$lic/zvidlib-vp8-THIRD_PARTY_
 cp crates/ffx-movie/NOTICE "$lic/ffx-movie-NOTICE"
 ruffle="$("$py" -I tools/release-files.py pkgdir ruffle_core | tr -d '\r')"
 cp "$ruffle/LICENSE.md" "$lic/ruffle-LICENSE.md"
+if [[ ",$features," == *,xr,* ]]; then
+    # VR: the OpenXR loader linked in (openxr-sys's bundled OpenXR-SDK)
+    oxr="$("$py" -I tools/release-files.py pkgdir openxr-sys | tr -d '\r')/OpenXR-SDK"
+    cp "$oxr/LICENSE" "$lic/openxr-loader-LICENSE.txt"
+    cp "$oxr/LICENSES/MIT.txt" "$lic/openxr-loader-jsoncpp-MIT.txt"
+fi
 gpl=()
 if [[ $dev == 1 ]]; then
     gpl=(--allow-gpl)

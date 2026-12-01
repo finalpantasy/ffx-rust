@@ -222,6 +222,8 @@ struct Shared {
     recenter: bool,
     /// A forward was taken (the first head pose takes one).
     centred: bool,
+    /// The game's graphics device exists: too late to ask for VR.
+    device_made: bool,
     /// The headset's refresh rate (Hz), 0 unknown.
     refresh: f32,
     /// This frame's views.
@@ -248,13 +250,19 @@ fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
 #[must_use]
 pub fn request(r: Request) -> bool {
     with(|s| {
-        if s.status != Status::Off && s.status != Status::Requested {
+        if s.device_made || !matches!(s.status, Status::Off | Status::Requested) {
             return false;
         }
         s.request = Some(r);
         s.status = Status::Requested;
         true
     })
+}
+
+/// The game's graphics device is being made (`Gfx::new`): a later
+/// [`request`] is refused.
+pub fn device_made() {
+    with(|s| s.device_made = true);
 }
 
 /// What was asked for, if anything.
@@ -449,12 +457,6 @@ pub mod button {
 pub const SQUEEZE_ON: f32 = 0.6;
 /// See [`SQUEEZE_ON`].
 pub const SQUEEZE_OFF: f32 = 0.4;
-/// The left stick presses a D-pad direction past this on its axis, and
-/// lets go below [`DPAD_OFF`] (a full diagonal, 0.71 per axis, presses
-/// none: the walk stays analog).
-pub const DPAD_ON: f32 = 0.75;
-/// See [`DPAD_ON`].
-pub const DPAD_OFF: f32 = 0.6;
 /// A trigger below this reads 0 (the game counts any non-zero trigger as
 /// L2/R2 held); above it the rest of the travel spans 1..=255.
 pub const TRIGGER_DEAD: f32 = 0.05;
@@ -526,11 +528,6 @@ impl Pad {
         }
         buttons |= held(c.squeezes[0], SQUEEZE_ON, SQUEEZE_OFF, b::LEFT_SHOULDER);
         buttons |= held(c.squeezes[1], SQUEEZE_ON, SQUEEZE_OFF, b::RIGHT_SHOULDER);
-        let [lx, ly] = c.sticks[0];
-        buttons |= held(lx, DPAD_ON, DPAD_OFF, b::DPAD_RIGHT);
-        buttons |= held(-lx, DPAD_ON, DPAD_OFF, b::DPAD_LEFT);
-        buttons |= held(ly, DPAD_ON, DPAD_OFF, b::DPAD_UP);
-        buttons |= held(-ly, DPAD_ON, DPAD_OFF, b::DPAD_DOWN);
         let next = Self {
             packet: prev.packet,
             buttons,
@@ -621,23 +618,17 @@ mod tests {
     }
 
     #[test]
-    fn the_left_stick_also_presses_the_dpad() {
+    fn the_left_stick_presses_no_dpad() {
+        // the field reads a held D-pad over the stick (Sg_ControlPlayer):
+        // the walk stays analog; the menus make their own D-pad from the
+        // stick (TOGetPadStatus)
         let st = |x, y| Controllers {
             sticks: [[x, y], [0.0, 0.0]],
             ..Controllers::default()
         };
-        let p = Pad::map(&st(0.0, 0.8), &Pad::default());
-        assert_eq!(p.buttons, button::DPAD_UP);
-        // still held above the release threshold, let go below it
-        let p = Pad::map(&st(0.0, 0.65), &p);
-        assert_eq!(p.buttons, button::DPAD_UP);
-        let p = Pad::map(&st(-0.9, 0.55), &p);
-        assert_eq!(p.buttons, button::DPAD_LEFT);
-        let p = Pad::map(&st(0.1, -1.0), &p);
-        assert_eq!(p.buttons, button::DPAD_DOWN);
-        // a full diagonal presses no direction (the walk stays analog)
-        let p = Pad::map(&st(0.707, 0.707), &Pad::default());
-        assert_eq!(p.buttons, 0);
+        for (x, y) in [(0.0, 1.0), (0.5, 0.87), (-1.0, 0.0), (0.707, -0.707)] {
+            assert_eq!(Pad::map(&st(x, y), &Pad::default()).buttons, 0);
+        }
     }
 
     #[test]

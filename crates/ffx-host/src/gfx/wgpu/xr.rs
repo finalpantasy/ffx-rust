@@ -58,8 +58,9 @@ pub(super) struct Opened {
 
 /// A swapchain and its images as wgpu textures.
 struct Chain {
-    swapchain: xr::Swapchain<xr::Vulkan>,
+    // the views go before the swapchain that owns their images
     views: Vec<w::TextureView>,
+    swapchain: xr::Swapchain<xr::Vulkan>,
     size: (u32, u32),
 }
 
@@ -138,6 +139,13 @@ pub(super) struct Xr {
     ui_distance: f32,
     /// Frames ended (for the log's every-5-seconds line).
     frames: u64,
+    /// Problems in a frame so far (noted at powers of two).
+    problems: u64,
+    /// The runtime's recentre takes effect at this display time.
+    recenter_at: Option<xr::Time>,
+    /// The runtime ended the session or is going away: the back end drops
+    /// it ([`Xr::ended`]).
+    ended: bool,
 }
 
 fn fail(what: &str, e: impl std::fmt::Display) -> String {
@@ -150,7 +158,7 @@ fn fail(what: &str, e: impl std::fmt::Display) -> String {
 pub(super) fn open(want: w::Features, ui_distance: f32) -> Result<Opened, String> {
     // SAFETY: loads the system's OpenXR loader; its functions are called
     // through the openxr crate as the loader declares them.
-    let entry = unsafe { xr::Entry::load(&()) }.map_err(|e| fail("no OpenXR loader", e))?;
+    let entry = xr::Entry::linked(&()).map_err(|e| fail("no OpenXR loader", e))?;
     let available = entry
         .enumerate_extensions()
         .map_err(|e| fail("the OpenXR runtime", e))?;
@@ -416,6 +424,9 @@ pub(super) fn open(want: w::Features, ui_distance: f32) -> Result<Opened, String
             next: None,
             ui_distance,
             frames: 0,
+            problems: 0,
+            recenter_at: None,
+            ended: false,
         },
     })
 }
@@ -494,7 +505,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         return vec4<f32>(linear(c.rgb), 1.0);
     }
     if c.a <= 0.0 {
-        return vec4<f32>(0.0);
+        // additive light over nothing: colour without coverage
+        return vec4<f32>(linear(c.rgb), 0.0);
     }
     return vec4<f32>(linear(c.rgb / c.a) * c.a, c.a);
 }
@@ -1042,35 +1054,70 @@ impl Xr {
                         }
                         xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
                             self.running = false;
+                            self.ended = true;
                             crate::xr::set_status(Status::Ended, "the runtime ended VR");
                         }
                         _ => {}
                     }
                 }
-                xr::Event::ReferenceSpaceChangePending(_) => crate::xr::recenter(),
+                // the runtime's recentre: once the change is in effect
+                xr::Event::ReferenceSpaceChangePending(e) => {
+                    self.recenter_at = Some(e.change_time());
+                }
                 xr::Event::InstanceLossPending(_) => {
                     self.running = false;
+                    self.ended = true;
                     crate::xr::set_status(Status::Ended, "the OpenXR runtime is going away");
                 }
                 _ => {}
             }
         }
-        if self.running {
-            let shown = matches!(
+        if self.ended {
+            return;
+        }
+        let shown = self.running
+            && matches!(
                 self.state,
                 xr::SessionState::VISIBLE | xr::SessionState::FOCUSED
             );
-            crate::xr::set_status(if shown { Status::Running } else { Status::Idle }, "");
-        }
+        crate::xr::set_status(if shown { Status::Running } else { Status::Idle }, "");
     }
 
-    /// A swapchain of `size` for `which` (remade when the size changes).
+    /// `size` scaled down (keeping its shape) to what the system's
+    /// swapchains can hold.
+    fn fit(&self, size: (u32, u32)) -> (u32, u32) {
+        let max = self
+            .instance
+            .system_properties(self.system)
+            .map_or((u32::MAX, u32::MAX), |p| {
+                (
+                    p.graphics_properties.max_swapchain_image_width,
+                    p.graphics_properties.max_swapchain_image_height,
+                )
+            });
+        let scale = f64::min(
+            1.0,
+            f64::min(
+                f64::from(max.0) / f64::from(size.0.max(1)),
+                f64::from(max.1) / f64::from(size.1.max(1)),
+            ),
+        );
+        (
+            ((f64::from(size.0) * scale) as u32).max(1),
+            ((f64::from(size.1) * scale) as u32).max(1),
+        )
+    }
+
+    /// A swapchain for a source of `size` for `which` (remade when the size
+    /// changes).
     fn chain(&mut self, device: &w::Device, which: bool, size: (u32, u32)) -> Result<(), String> {
+        let fitted = self.fit(size);
         let slot = if which { &self.world } else { &self.ui };
-        if slot.as_ref().is_some_and(|c| c.size == size) {
+        if slot.as_ref().is_some_and(|c| c.size == fitted) {
             return Ok(());
         }
         let (vk_format, format) = self.format;
+        let size = self.fit(size);
         let swapchain = self
             .session
             .create_swapchain(&xr::SwapchainCreateInfo {
@@ -1145,10 +1192,15 @@ impl Xr {
             views.push(view);
         }
         let chain = Chain {
-            swapchain,
             views,
+            swapchain,
             size,
         };
+        // the old chain's images may still be drawn into
+        let _ = device.poll(w::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
         if which {
             self.world = Some(chain);
         } else {
@@ -1200,6 +1252,13 @@ impl Xr {
     fn wait(&mut self) -> Result<(), String> {
         self.input();
         let state = self.waiter.wait().map_err(|e| fail("xrWaitFrame", e))?;
+        if self
+            .recenter_at
+            .is_some_and(|t| state.predicted_display_time.as_nanos() >= t.as_nanos())
+        {
+            self.recenter_at = None;
+            crate::xr::recenter();
+        }
         let period = state.predicted_display_period.as_nanos();
         if period > 0 {
             crate::xr::set_refresh_hz(1e9 / period as f32);
@@ -1255,9 +1314,79 @@ impl Xr {
             return;
         }
         if let Err(e) = self.frame(device, queue, world, ui, view) {
-            crate::log::note(&format!("xr: {e}"));
+            self.problem(&e);
             self.next = None;
         }
+    }
+
+    /// A problem in a frame, noted the 1st, 2nd, 4th, 8th... time.
+    fn problem(&mut self, what: &str) {
+        self.problems += 1;
+        if self.problems.is_power_of_two() {
+            crate::log::note(&format!("xr: {what} ({} so far)", self.problems));
+        }
+    }
+
+    /// Whether the runtime ended the session: the back end drops it.
+    pub(super) fn ended(&self) -> bool {
+        self.ended
+    }
+
+    /// The frame's layers into their swapchains: the world (head look) and
+    /// the UI, or everything onto the UI's (`views`: the game's extent and
+    /// the drawn one). Which layers have an image: (world, UI).
+    fn draw_layers(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        world: Option<&w::Texture>,
+        world_quad: Option<&w::Texture>,
+        ui: &w::Texture,
+        (game, render): (Tangents, Tangents),
+    ) -> Result<(bool, bool), String> {
+        let full = [0.0, 0.0, 1.0, 1.0];
+        let mut world_ok = false;
+        if let Some(src) = world_quad {
+            self.chain(device, true, (src.width(), src.height()))?;
+            let draws = [Draw {
+                src,
+                crop: full,
+                alpha: Alpha::Opaque,
+            }];
+            self.fill(device, queue, true, &draws)?;
+            world_ok = true;
+        }
+        self.chain(device, false, (ui.width(), ui.height()))?;
+        let ui_draw = |alpha| Draw {
+            src: ui,
+            crop: full,
+            alpha,
+        };
+        match (world, world_quad) {
+            // the UI alone over transparency
+            (_, Some(_)) => {
+                self.fill(device, queue, false, &[ui_draw(Alpha::Premultiplied)])?;
+            }
+            // flat: the game's part of the world under the UI
+            (Some(w), None) => {
+                let under = Draw {
+                    src: w,
+                    crop: crop(game, render),
+                    alpha: Alpha::Opaque,
+                };
+                self.fill(
+                    device,
+                    queue,
+                    false,
+                    &[under, ui_draw(Alpha::Premultiplied)],
+                )?;
+            }
+            // no split: the whole frame
+            (None, None) => {
+                self.fill(device, queue, false, &[ui_draw(Alpha::Opaque)])?;
+            }
+        }
+        Ok((world_ok, true))
     }
 
     fn frame(
@@ -1275,7 +1404,6 @@ impl Xr {
             return Ok(());
         };
         self.stream.begin().map_err(|e| fail("xrBeginFrame", e))?;
-        let full = [0.0, 0.0, 1.0, 1.0];
         let game = if view.game.is_valid() {
             view.game
         } else {
@@ -1290,49 +1418,21 @@ impl Xr {
         };
         // the world quad: a world, head look on; else everything on the UI quad
         let world_quad = world.filter(|_| !view.flat);
-        let mut layers_ok = (false, false);
-        if state.should_render {
-            if let Some(src) = world_quad {
-                self.chain(device, true, (src.width(), src.height()))?;
-                let draws = [Draw {
-                    src,
-                    crop: full,
-                    alpha: Alpha::Opaque,
-                }];
-                self.fill(device, queue, true, &draws)?;
-                layers_ok.0 = true;
-            }
-            self.chain(device, false, (ui.width(), ui.height()))?;
-            let ui_draw = |alpha| Draw {
-                src: ui,
-                crop: full,
-                alpha,
-            };
-            match (world, world_quad) {
-                // the UI alone over transparency
-                (_, Some(_)) => {
-                    self.fill(device, queue, false, &[ui_draw(Alpha::Premultiplied)])?;
-                }
-                // flat: the game's part of the world under the UI
-                (Some(w), None) => {
-                    let under = Draw {
-                        src: w,
-                        crop: crop(game, render),
-                        alpha: Alpha::Opaque,
-                    };
-                    self.fill(
-                        device,
-                        queue,
-                        false,
-                        &[under, ui_draw(Alpha::Premultiplied)],
-                    )?;
-                }
-                // no split: the whole frame
-                (None, None) => {
-                    self.fill(device, queue, false, &[ui_draw(Alpha::Opaque)])?;
-                }
-            }
-            layers_ok.1 = true;
+        let drawn = if state.should_render {
+            self.draw_layers(device, queue, world, world_quad, ui, (game, render))
+        } else {
+            Ok((false, false))
+        };
+        let layers_ok = drawn.clone().unwrap_or((false, false));
+        if let Err(e) = drawn {
+            // a swapchain in trouble: no layers this frame, new chains next
+            self.problem(&e);
+            let _ = device.poll(w::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            self.world = None;
+            self.ui = None;
         }
         let forward = crate::xr::forward();
         let origin = crate::xr::origin();
@@ -1403,12 +1503,6 @@ impl Xr {
     /// Whether frames go to the headset now.
     pub(super) fn running(&self) -> bool {
         self.running
-    }
-
-    /// The system the session runs on (for the log).
-    #[allow(dead_code)]
-    pub(super) fn system(&self) -> xr::SystemId {
-        self.system
     }
 }
 
@@ -1584,6 +1678,9 @@ mod tests {
         // nothing covered stays transparent
         let got = blit_one(&device, &queue, &[([0, 0, 0, 0], Alpha::Premultiplied)]);
         assert_eq!(got, [0, 0, 0, 0]);
+        // additive light over nothing keeps its colour, without coverage
+        let got = blit_one(&device, &queue, &[([64, 64, 64, 0], Alpha::Premultiplied)]);
+        assert!(near(got, [64, 64, 64, 0]), "{got:?}");
         // the UI over the world: fully covering UI wins, transparent UI keeps it
         let got = blit_one(
             &device,

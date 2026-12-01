@@ -33,8 +33,9 @@ public readonly record struct Fov(float Left, float Right, float Up, float Down)
 ///     drawn and the UI in front of the player; the runtime keeps both in place as the head moves.
 /// </summary>
 /// <remarks>
-///     Rotations are OpenXR's: x right, y up, the view along -z. The game's camera has y down and looks along +z, so
-///     a mod turning it converts (see the Spira VR mod).
+///     Rotations are OpenXR's: x right, y up, the view along -z. The renderer's camera (<c>g_PhyreScene +0xfa04</c>)
+///     has the same axes, so a head turn applies to it as it is (the Spira VR mod); the game's own camera matrix
+///     (<c>g_CameraMatrix</c>) has y down and looks along +z.
 /// </remarks>
 public static unsafe class Xr {
     /// <summary>The session's state.</summary>
@@ -60,9 +61,13 @@ public static unsafe class Xr {
 
     static bool Has => Host.Api is not null && Host.Api->Size >= (uint)sizeof(NativeApi);
 
+    /// <summary>Whether this ffx-rust has the VR functions (an older one hasn't: every call does nothing).</summary>
+    public static bool Available => Has;
+
     /// <summary>
-    ///     Asks for VR with the UI <paramref name="uiDistance" /> metres in front of the player. Call it in
-    ///     <c>Start</c>: false once the game made its device (too late for this run).
+    ///     Asks for VR with the UI <paramref name="uiDistance" /> metres in front of the player. Call it in the mod's
+    ///     <c>Load</c>: false once the game made its device (too late for this run), and without
+    ///     <see cref="Available" />.
     /// </summary>
     public static bool Request(float uiDistance = 2f) => Has && Host.Api->XrRequest(uiDistance) == 0;
 

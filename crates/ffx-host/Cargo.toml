@@ -98,7 +98,7 @@ pollster = { version = "0.4", optional = true }
 wgpu = { version = "30.0.1", optional = true }
 # VR (feature xr): OpenXR, loaded at run time, and the Vulkan objects it
 # hands wgpu (wgpu-hal's ash)
-openxr = { version = "0.22", optional = true }
+openxr = { version = "0.22", optional = true, default-features = false, features = ["static"] }
 ash = { version = "0.38", optional = true }
 # the window a platform hands the wgpu back end (crate::platform::GfxWindow)
 raw-window-handle = "0.6.2"

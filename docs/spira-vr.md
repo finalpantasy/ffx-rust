@@ -61,14 +61,23 @@ Three hooks, all on the renderer's side of the game:
   rotation applies to them as it is. A store the game skipped (`g_GraphicSkipFrame`) isn't turned
   twice. Then it tells ffx-rust the frame's views (`Xr.SetView`): the game's extent, the drawn
   one, the head.
+- `graphicCameraSetWorldMatrixSub(view*, on)` (`0x00639b30`): the same for the scene's
+  alternative camera (`+0xfa3c`), which `Cam_Apply` takes for two magic effects' camera 1.
+- `graphicCameraGetViewProjectionMatrix(out)` (`0x00639590`): the game projects its battle
+  markers (and more) with the renderer's view-projection, not with `g_CameraMatrix`; seen in a
+  capture, the target cursor floated off its target with the turned, widened camera. Around the
+  call the mod puts the game's own camera back (the stored matrix before the turn, the game's
+  field of view and aspect through the setters, its own hooks let through), and the turned,
+  widened one after it. With that the cursor sits on its target in the headset's UI quad as in
+  the game.
 
 The hooks leave the game alone (and report a flat frame) on the desktop, with head look off,
 during movies (`0x012fb8fb`) and on maps drawn as 2D layers (`g_PhyreScene3D` clear: the PS2's
 backgrounds through an orthographic camera, `docs/formats/scene-maps.md` "How the game draws the 2D
 layers", which no head turn can move; the salvage ship's deck is one). A log line says when and why
-frames go onto the screen in front. Because the camera is turned after the store, it doesn't matter where the hooks
-sit in the chain: FPS unlock's camera hook (which interpolates `g_CameraMatrix` before the store)
-may run before or after.
+frames go onto the screen in front. Because the camera is turned after the store, it doesn't
+matter where the hooks sit in the chain: FPS unlock's camera hook (which interpolates
+`g_CameraMatrix` before the store) may run before or after.
 
 ### The host's part
 
@@ -77,6 +86,10 @@ feature `xr`:
 
 - **The back end:** VR runs on the wgpu back end's Vulkan; on Windows a run that asked for VR gets
   it instead of the D3D11 device (other back ends report VR unavailable).
+- **The loader:** the Khronos OpenXR loader is built into ffx-rust (the `openxr` crate's `static`
+  feature: CMake and a C++ compiler at build time; its licence ships in `licences/`), so no system
+  copy is needed; it finds the runtime as every OpenXR app does (the active runtime's manifest,
+  `XR_RUNTIME_JSON`).
 - **The device:** asked for before the boot (`Xr.Request` in the mod's `Load`), the wgpu back end
   makes its Vulkan instance and device through the runtime (`XR_KHR_vulkan_enable2`) with the
   extensions wgpu-hal wants, and wraps them in wgpu (`Instance::from_raw`, `device_from_raw`,
@@ -179,9 +192,7 @@ byte-identical.
 **Fades.** The fades drawn after the UI (`PhyreScene_render` step 18: with 2D VFX pending, scene
 `+0x3860`, or `te/test20`) land on the UI quad: with a widened field of view the world outside
 the game's view stays lit. The usual fade is drawn before the UI, into the world (late stage,
-scene `+0xf9c5`). The fix: while a fade after the mark is drawn (`renderScreenFade`,
-`0x00697490`, its colour at pp `+0x1238c`, alpha `+0x12398`, blend mode `+0x1239c`), draw it
-over the world texture too, and leave it out of the UI.
+scene `+0xf9c5`). Not handled yet ("Later").
 
 ### The controllers
 
@@ -223,27 +234,25 @@ analog (enough for the menus and confirming, not for walking).
 | left squeeze, right squeeze (on above 0.6, off below 0.4) | LB, RB | L1, R1 |
 | left trigger, right trigger (0 below 0.05, then 1..255) | the triggers | L2, R2 (the game counts any non-zero trigger) |
 | left stick, right stick | the sticks (up positive in both) | the sticks |
-| left stick past 0.75 on an axis (off below 0.6) | the D-pad as well | Up, Right, Down, Left |
 | menu | START | Start |
 | left stick click | BACK | Select |
 | right stick click | RIGHT_THUMB | R3 (no binding: unused) |
 
 The packet number advances whenever the state changes (the game decodes a pad only then).
 
-**The D-pad.** The PS2 code's pad word, which its menus read, takes the directions from the
-D-pad only: `Virtuos_InputManager_updateInput` (`0x00632a30`) ORs the pad's buttons 12-15 (the
-D-pad) into it, and the sticks go beside it. `Pad_UpdateAnalog` (`0x00889570`) does derive
-directions from the left stick past about 7/8 of its travel, but into a second word (work +0x9a,
-the frame's +0x1e and its repeat +0x1c) that only one reader takes (`TkGetControlerRept2Hist`,
-from `0x00871d70`). The Steam Frame's controllers have no D-pad, so the left stick presses the
-D-pad too, past 0.75 on its axis: a full diagonal (0.71 per axis) presses no direction, so walking
-stays analog.
+**No D-pad.** The Steam Frame's controllers have none, and none is made from the stick: the
+field's walk (`Sg_ControlPlayer`, `docs/formats/main.md`) takes a held D-pad over the stick, so a
+stick pressing D-pad directions would make the walk digital. The menus make their own D-pad from
+the left stick (`TOGetPadStatus`, `TOMenuGetPadStatus`: past 0x18 or 0xe8 of the stick's byte,
+`docs/formats/system.md` "Pad repeat"), as with any gamepad.
 
 **One pad for the game.** The game reads only its first pad: the mapper attaches pads in list
 order and every read is pad 0's (`Input_KeyDown(button, 0)`, `PInputMapper_getStickAxis` on pad 0,
 `PInputMapper_attachPads` `0x00626aa0`). A second pad would be ignored, so:
 
-- the VR pad is listed after the real controllers (`EnumDevices`; Valve's vendor id 0x28de and a
+- with no real `XInput` pad, the VR pad is listed first (a `DirectInput`-only gamepad, which would
+  else be the game's pad 0, is then pad 1 and not read while VR runs); otherwise it is listed after
+  the real controllers (`EnumDevices`; Valve's vendor id 0x28de and a
   product id of the host's own, 0x7672, which `Input_IsXInputDevice` knows), and takes the XInput
   index after the real XInput pads (the game numbers them in enumeration order, the first listing
   decides);
@@ -275,11 +284,23 @@ camera in captures (`FFX_XR_DUMP`, "The split").
 
 ## Status
 
-(2026-11-30) The session runs against Monado: instance, Vulkan device, session to `FOCUSED`,
-frames submitted every present without an error; no runtime falls back to the monitor. Not yet
-seen in a headset.
+(2026-12-01) Against Monado (simulated headset, null compositor, lavapipe): instance, Vulkan
+device, session to `FOCUSED`, the controllers' action set attached and read, frames submitted
+every present without an error; no runtime falls back to the monitor. In a battle the dumps show
+the world turned by a test head (30 degrees left) and drawn to the simulated headset's field of
+view, and the window's picture is the game's own camera again; the deck of the salvage ship (2D
+layers) goes onto the screen in front. Two reviews (the host's session, the split and the C#
+side) were worked in. Not yet seen in a headset, nor with real controllers.
 
 ## Later
+
+- The fades the game draws after the UI (above): while `renderScreenFade` (`0x00697490`) draws
+  after the mark, draw it over the world too (its colour at pp `+0x1238c`, alpha `+0x12398`, blend
+  mode `+0x1239c`) and leave it out of the UI.
+- The 4:3 output (`PostProcessManager_setNon16By9Viewport`): the step-19 copy then doesn't cover
+  the back buffer, but the window's picture draws the world over all of it.
+- Headsets whose displays are angled outward: the drawn extent is the union of both eyes'
+  tangents, which ignores the views' rotation.
 
 - Stereo: a second world view per eye, or a depth-based shift as SpiraVR offers.
 - The minimap's camera gets the widened field of view too (`PhyreScene_setCameraFOVy` sets both).
