@@ -950,6 +950,15 @@ ticks, about 30 when not). The ffx-rust harness hook patches `Renderer_PresentFl
 Fahrenheit's hooks go in; the mod's hook goes in after it and so runs before it ("Limits", the paragraph on hooking: a function that
 starts with another program's `jmp` and is otherwise as expected).
 
+The restore of the map objects (copy of the saved world words, else the game's setters) has its own
+test switches, all off unless set. `YUTA_FPS_UNLOCK_RESTORE=setters` forces the setters (the old
+path, no snapshots); `=copy` the copy where it applies; `=check` does the copy, then puts the placed
+matrices back and runs the setters, compares all 12 words of every mesh and logs
+`restore check: N objects, W words compared, D objects differ` (the game goes on from the copy's
+words). `YUTA_FPS_UNLOCK_RESTORE_TRACE=<file>` writes a line per restored object (pass number, time,
+frame kind, map, id, path, the game's pose as float bits, the world words after the restore);
+`YUTA_FPS_UNLOCK_RESTORE_TIME=1` logs the mean, median and p90 time of the place and restore passes.
+
 ### Other things that advance per drawn frame
 
 What each `Sg_MainLoop` runs once besides the ticks, and what the mod does with it on a Redraw:
