@@ -400,15 +400,18 @@ pub enum Count {
     ArenaBytes,
     /// Direct3D 11 and DXGI methods called.
     Methods,
+    /// Color clears executed at the start of the following draw pass.
+    FusedColorClears,
 }
 
-const COUNTS: [(Count, &str); 6] = [
+const COUNTS: [(Count, &str); 7] = [
     (Count::Draws, "draws"),
     (Count::Passes, "passes"),
     (Count::Commands, "commands"),
     (Count::Submits, "submits"),
     (Count::ArenaBytes, "arena_bytes"),
     (Count::Methods, "methods"),
+    (Count::FusedColorClears, "fused_color_clears"),
 ];
 
 static COUNTERS: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
