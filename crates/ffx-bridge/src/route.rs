@@ -379,6 +379,17 @@ pub(crate) fn write_in_place(addr: u32, data: &[u8]) -> bool {
     true
 }
 
+/// Whether the router at `router` (its address) is the one this thread
+/// has entered, with its view ([`enter`]): one read of the thread's own
+/// slot.
+#[inline]
+#[must_use]
+pub fn is_entered(router: *const ()) -> bool {
+    ROUTER
+        .with(Cell::get)
+        .is_some_and(|p| std::ptr::eq(p.as_ptr().cast::<()>(), router))
+}
+
 /// Whether this thread has a router (runs in `ffx-host`).
 #[must_use]
 pub fn active() -> bool {

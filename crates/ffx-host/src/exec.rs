@@ -307,6 +307,9 @@ struct ImportFast {
     run: Option<ImportFn>,
     /// `RaiseException`: the call starts a dispatch.
     raise: bool,
+    /// Where its calls are counted ([`ImportNames::first`]: an import of
+    /// the same name at an earlier index counts there).
+    count: usize,
 }
 
 /// Where a call to an address that is no port's goes
@@ -577,19 +580,22 @@ impl Shared {
     fn index_imports(&mut self) {
         let n = self.stubs.values().map(|&i| i + 1).max().unwrap_or(0);
         let bound: Vec<_> = (0..n).map(|i| self.imports.bound(i)).collect();
-        self.import_fast = bound
-            .iter()
-            .map(|b| ImportFast {
-                run: b.and_then(|b| b.run),
-                raise: b.is_some_and(|b| b.name.ends_with("!RaiseException")),
-            })
-            .collect();
-        self.import_names = Arc::new(ImportNames::new(
+        let names = Arc::new(ImportNames::new(
             bound
                 .iter()
                 .map(|b| b.map(|b| b.name.clone()).unwrap_or_default())
                 .collect(),
         ));
+        self.import_fast = bound
+            .iter()
+            .enumerate()
+            .map(|(i, b)| ImportFast {
+                run: b.and_then(|b| b.run),
+                raise: b.is_some_and(|b| b.name.ends_with("!RaiseException")),
+                count: names.first(i),
+            })
+            .collect();
+        self.import_names = names;
     }
 
     /// Copies each wrapped original's prologue (`Table::wrap`) into a
@@ -3329,8 +3335,8 @@ impl Exec {
         let Some(fast) = self.shared.import_fast.get(i) else {
             return Err(Error::Interrupt(3, 0));
         };
-        let run = fast.run;
-        self.stats.imports.hit(i);
+        let (run, count) = (fast.run, fast.count);
+        self.stats.imports.hit(count);
         if self.shared.any_stop_at.load(Ordering::Acquire)
             && let Some(b) = self.shared.imports.bound(i)
             && self
@@ -4044,9 +4050,13 @@ impl ffx_bridge::route::Router for Exec {
             && !(self.shared.image.is_code(addr)
                 && (crate::leaf::decode(&self.mem(), addr).is_some()
                     || crate::leaf::store_wrapper(&self.mem(), addr).is_some()));
-        let ret = match self.call_routed(addr, args) {
+        // (a caller that did not come through the thread's router, a test
+        // calling this directly, has the port enter it: `in_router` only
+        // when this executor is the entered one)
+        let in_router = ffx_bridge::route::is_entered(std::ptr::from_ref::<Self>(self).cast());
+        let ret = match in_router.then(|| self.call_routed(addr, args)).flatten() {
             Some(ret) => ret,
-            None => match Exec::call_in(self, addr, conv, args, true) {
+            None => match Exec::call_in(self, addr, conv, args, in_router) {
                 Ok(ret) => ret,
                 Err(_) => halted(),
             },

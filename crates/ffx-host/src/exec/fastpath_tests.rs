@@ -286,6 +286,7 @@ mod bench {
     /// (ns per pass, the best of nine).
     #[test]
     #[ignore = "a timing: run it alone, in a release build, with --nocapture"]
+    #[allow(clippy::many_single_char_names)] // a timing's `n`, `a`, `v`, `e`
     fn bench_call_pieces() {
         use crate::exec::{RegisterX86, spot};
         let mut e = boot(table(), &[]);
@@ -973,6 +974,8 @@ mod diff {
                     ("KERNEL32.dll", "SetLastError"),
                     ("KERNEL32.dll", "GetLastError"),
                     ("USER32.dll", "wsprintfA"),
+                    // (the name again, as a DLL's import of it is)
+                    ("KERNEL32.dll", "GetLastError"),
                 ],
             );
             e.reference = reference;
@@ -1189,7 +1192,7 @@ mod diff {
                     e.call(THUNK_JMP, Conv::Cdecl, &args(0, 0, vec![n, round]))
                 });
                 assert!(r.is_ok());
-                assert!(!seen.is_empty());
+                assert_ne!(seen.len(), 0);
             }
         }
         // the stub itself and the thunk's target, called directly
@@ -1474,6 +1477,63 @@ mod diff {
         // with the thread still running; the same on both paths)
         assert_eq!(r, Ok(Ret::VOID));
         assert_eq!(s.stopped, None);
+    }
+
+    /// `Router::call` called directly, nothing having entered the
+    /// thread's router (as the integration tests do), runs the port with
+    /// this executor entered, as the reference does: the port's write
+    /// reaches the game's memory.
+    #[test]
+    fn a_direct_router_call_enters_the_router() {
+        use ffx_bridge::route::{Float, Router};
+        let mut pair = pair();
+        let (r, seen, s) = same(&mut pair, "direct", |e| {
+            assert!(!route::active());
+            let raw = Router::call(
+                e,
+                FAST,
+                Conv::Fastcall,
+                &args(7, 9, vec![1, 2]),
+                Float::None,
+            );
+            Ok(Ret::eax(raw.eax))
+        });
+        assert!(r.is_ok());
+        assert_eq!(seen.len(), 1);
+        let out = (OUT + 0x40 - IMAGE) as usize;
+        assert_ne!(s.image[out..out + 4], [0; 4]);
+        // and a port that calls on through it, as the same
+        let (r, seen, _) = same(&mut pair, "direct relay", |e| {
+            let raw = Router::call(
+                e,
+                RELAY,
+                Conv::Cdecl,
+                &args(0, 0, vec![PLAIN, 4, 5, 6]),
+                Float::None,
+            );
+            Ok(Ret::eax(raw.eax))
+        });
+        assert!(r.is_ok());
+        assert!(seen.len() >= 3, "{seen:?}");
+    }
+
+    /// An import of one name at two indexes (`FFX.exe`'s and a DLL's)
+    /// is one count, as the map by name had it.
+    #[test]
+    fn an_import_of_the_same_name_counts_once() {
+        let mut pair = pair();
+        for _ in 0..3 {
+            for i in [1u32, 3] {
+                let _ = same(&mut pair, "GetLastError", |e| {
+                    let get = import_stub(e, i);
+                    e.call(get, Conv::Stdcall, &args(0, 0, Vec::new()))
+                });
+            }
+        }
+        for e in &pair {
+            assert_eq!(e.stats.imports["KERNEL32.dll!GetLastError"], 6);
+            assert_eq!(e.stats.imports.len(), 1);
+        }
     }
 
     #[test]

@@ -13,20 +13,40 @@ use std::sync::Arc;
 #[derive(Debug, Default)]
 pub struct ImportNames {
     names: Vec<String>,
+    /// Each name's first index (the count of the name lives there).
     index: HashMap<String, usize>,
+    /// Each index's name's first index.
+    first: Vec<usize>,
 }
 
 impl ImportNames {
     /// The names, import `i` named `names[i]` (an unbound index: empty).
+    /// An import of the same name at two indexes (`FFX.exe`'s and a
+    /// DLL's) is one count, as the map by name it replaced had it: see
+    /// [`ImportNames::first`].
     #[must_use]
     pub fn new(names: Vec<String>) -> Self {
         let mut index = HashMap::new();
+        let mut first = Vec::with_capacity(names.len());
         for (i, n) in names.iter().enumerate() {
-            if !n.is_empty() {
-                index.insert(n.clone(), i);
+            if n.is_empty() {
+                first.push(i);
+            } else {
+                first.push(*index.entry(n.clone()).or_insert(i));
             }
         }
-        Self { names, index }
+        Self {
+            names,
+            index,
+            first,
+        }
+    }
+
+    /// The index import `i` counts at ([`ImportHits::hit`]): the first
+    /// index of its name.
+    #[must_use]
+    pub fn first(&self, i: usize) -> usize {
+        self.first.get(i).copied().unwrap_or(i)
     }
 }
 
@@ -52,7 +72,9 @@ impl ImportHits {
         }
     }
 
-    /// One call of import `i`.
+    /// One call of the import counted at `i`: an index
+    /// [`ImportNames::first`] gave (two indexes of one name count at the
+    /// first).
     #[inline]
     pub fn hit(&mut self, i: usize) {
         if let Some(n) = self.dense.get_mut(i) {
@@ -183,7 +205,9 @@ mod tests {
         let names: Vec<String> = (0..120)
             .map(|i| match i % 3 {
                 0 => format!("KERNEL32.dll!Fn{}", 119 - i),
-                1 => format!("MSVCR110.dll!f{i}"),
+                // (the same name at several indexes: `FFX.exe`'s import and
+                // a DLL's of it)
+                1 => format!("MSVCR110.dll!f{}", i % 20),
                 _ => format!("MSVCR110.dll!memcpy{i}"),
             })
             .collect();
@@ -194,11 +218,11 @@ mod tests {
             match next() % 8 {
                 0..=4 => {
                     let i = (next() % 120) as usize;
-                    hits.hit(i);
+                    hits.hit(table.first(i));
                     *model.entry(names[i].clone()).or_default() += 1;
                 }
                 5 => {
-                    let name = if next() % 4 == 0 {
+                    let name = if next().is_multiple_of(4) {
                         format!("OTHER.dll!x{}", next() % 9)
                     } else {
                         names[(next() % 120) as usize].clone()
@@ -212,7 +236,7 @@ mod tests {
                 6 => {
                     // a merged-in copy
                     let mut other = ImportHits::new(Arc::clone(&table));
-                    other.hit(3);
+                    other.hit(table.first(3));
                     other.add("OTHER.dll!x1", 2);
                     for (k, v) in &other {
                         hits.add(k, *v);
@@ -261,5 +285,8 @@ mod tests {
         more.hit(0);
         assert_ne!(hits, more);
         assert!(ImportHits::default().is_empty());
+        // the names that came twice have one first index
+        assert!((0..120).any(|i| table.first(i) != i));
+        assert!((0..120).all(|i| names[table.first(i)] == names[i]));
     }
 }
