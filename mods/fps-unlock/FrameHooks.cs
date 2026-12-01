@@ -155,6 +155,8 @@ internal sealed unsafe class FrameHooks {
     private readonly List<int> _objectsMoving = [];
     // What PlaceObjects saw before it placed an object: the meshes' world matrices (words), to put back as they were.
     private readonly Dictionary<int, ObjectSnap> _objectSnaps = [];
+    private readonly HashSet<nint> _snapSeen = [];
+    private bool _snapShared;
     private nint[] _snapWorlds = new nint[64];
     private uint[] _snapWords = new uint[64 * 12];
     private int _snapMeshes;
@@ -1326,7 +1328,7 @@ internal sealed unsafe class FrameHooks {
                     continue;
                 }
                 // The matrices as they were before the place, when the object is still the one that was placed; else the game's setters.
-                if (!(_objectSnaps.TryGetValue(id, out ObjectSnap snap) && RestoreSnap(identity, snap))) WriteObject(id, truth);
+                if (!(!_snapShared && _objectSnaps.TryGetValue(id, out ObjectSnap snap) && RestoreSnap(identity, snap, truth))) WriteObject(id, truth);
             }
         }
         finally {
@@ -1357,7 +1359,7 @@ internal sealed unsafe class FrameHooks {
                 if (identity == 0 || !_objects.TryAt(id, identity, _frame.Alpha, out ObjectPose pose)) continue;
                 // Before the first place of a frame: what the game's last pose left in the meshes (the restore puts it back by copy).
                 if (!_objectsPlaced.Contains(id) && _objects.Truth(id, out ulong truthIdentity, out ObjectPose truth)
-                    && truthIdentity == identity && truth.HasAngles && truth.HasPosition) TakeSnap(id, identity);
+                    && truthIdentity == identity && truth.HasAngles && truth.HasPosition) TakeSnap(id, identity, truth);
                 WriteObject(id, pose);
                 _objectsPlaced.Add(id);
                 Stats.Add(Counter.ObjectsInterpolated);
@@ -1368,10 +1370,12 @@ internal sealed unsafe class FrameHooks {
         }
     }
 
-    private readonly record struct ObjectSnap(ulong Identity, int Count, int Start);
+    private readonly record struct ObjectSnap(ulong Identity, int Count, int Start, ObjectPose Truth);
 
     private void ClearSnaps() {
         _objectSnaps.Clear();
+        _snapSeen.Clear();
+        _snapShared = false;
         _snapMeshes = 0;
     }
 
@@ -1388,7 +1392,7 @@ internal sealed unsafe class FrameHooks {
         return true;
     }
 
-    private void TakeSnap(int id, ulong identity) {
+    private void TakeSnap(int id, ulong identity, in ObjectPose truth) {
         if (!MeshList(identity, out nint meshes, out int count)) return;
         int start = _snapMeshes;
         if (start + count > _snapWorlds.Length) {
@@ -1403,13 +1407,18 @@ internal sealed unsafe class FrameHooks {
             _snapWorlds[start + i] = world;
             new ReadOnlySpan<uint>(Ffx.At<uint>(world), 12).CopyTo(_snapWords.AsSpan((start + i) * 12, 12));
         }
+        // A world matrix that two objects share: the second snapshot would hold the first one's place, so every object goes to the setters this frame.
+        for (int i = 0; i < count; i++) {
+            if (_snapSeen.Contains(_snapWorlds[start + i])) _snapShared = true;
+        }
+        for (int i = 0; i < count; i++) _snapSeen.Add(_snapWorlds[start + i]);
         _snapMeshes = start + count;
-        _objectSnaps[id] = new ObjectSnap(identity, count, start);
+        _objectSnaps[id] = new ObjectSnap(identity, count, start, truth);
     }
 
-    /// <summary>Puts the saved matrices back when the object still has the same meshes at the same matrices; false leaves everything to the setters.</summary>
-    private bool RestoreSnap(ulong identity, in ObjectSnap snap) {
-        if (snap.Identity != identity || !MeshList(identity, out nint meshes, out int count) || count != snap.Count) return false;
+    /// <summary>Puts the saved matrices back when the object still has the same meshes at the same matrices and the game's pose is the one they were saved under; false leaves everything to the setters.</summary>
+    private bool RestoreSnap(ulong identity, in ObjectSnap snap, in ObjectPose truth) {
+        if (snap.Identity != identity || snap.Truth != truth || !MeshList(identity, out nint meshes, out int count) || count != snap.Count) return false;
         for (int i = 0; i < count; i++) {
             nint mesh = Ffx.Ptr(meshes + 4 * i);
             if (mesh == 0 || Ffx.Ptr(mesh + 4) != _snapWorlds[snap.Start + i]) return false;
