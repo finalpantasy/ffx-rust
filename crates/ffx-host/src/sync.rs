@@ -269,10 +269,8 @@ impl Sections {
                     }
                     break;
                 }
-                GONE => {
-                    if free.is_none() {
-                        free = Some(slot);
-                    }
+                GONE if free.is_none() => {
+                    free = Some(slot);
                 }
                 _ => {}
             }
@@ -1211,7 +1209,7 @@ mod tests {
             let left = Instant::now();
             o.section_leave(at, 1);
             assert!(t.join().unwrap());
-            if left.elapsed() >= SLICE - Duration::from_millis(5) {
+            if left.elapsed() >= SLICE.saturating_sub(Duration::from_millis(5)) {
                 slow += 1;
             }
         }
