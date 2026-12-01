@@ -563,6 +563,24 @@ fn set(h: &mut impl NativeHost, at: u32, v: u32) {
     h.write(p, v);
 }
 
+/// `Native_b00a_MovieStartPicture` after its pops. `graphicInitFMVPlayer`
+/// returns 0 on success, and the original (`0x0076ebb4`, `je`) skips the
+/// start on 0, so the movie never plays (`docs/formats/platform.md`; the
+/// community patches `90 90` the branch). With `fix` (`farplane-video`) a
+/// 0 starts the movie and a nonzero (the player's setup failed) skips it.
+pub fn movie_start_with(h: &mut impl NativeHost, m: u32, flags: u32, fix: bool) -> u32 {
+    set(h, MOVIE, m);
+    let r = call(h, 0x0064_1690, &[m, flags & 0x80]);
+    if (r == 0) != fix {
+        return 0;
+    }
+    let r = call(h, 0x0064_27c0, &[0]);
+    set(h, WAIT_FRAMES_BY_TIME, 1);
+    set(h, MOVIE_DONE, 1);
+    set(h, 0x0112_a00c, 1);
+    r
+}
+
 /// The movie camera teardown of `0xb001`/`0xb004`: with a movie camera
 /// (`movie_have_camera`, `0x0076efc0`), `MsSetCameraMatrix(0, 0, 0, 0, 0,
 /// 0.0)` (`0x007c06d0`), `0x00821a20(0)`, `0x006f6f80()`.
@@ -1329,18 +1347,10 @@ natives! {
     /// `0x006427c0(0)`, `g_WaitFramesByTime`, the done flag and
     /// `0x0112a00c` = 1. `EAX` the last call's.
     native_b00a(h, w, a, s) => {
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::FarplaneVideo);
         let flags = pop(h, s);
         let m = pop(h, s);
-        set(h, MOVIE, m);
-        let r = call(h, 0x0064_1690, &[m, flags & 0x80]);
-        if r == 0 {
-            return 0;
-        }
-        let r = call(h, 0x0064_27c0, &[0]);
-        set(h, WAIT_FRAMES_BY_TIME, 1);
-        set(h, MOVIE_DONE, 1);
-        set(h, 0x0112_a00c, 1);
-        r
+        movie_start_with(h, m, flags, fix)
     };
     /// `0xb00a` (`0x0076ebe0`, poll): 5 unless `0x0112a00c` is set while
     /// `0x00641ce0()` or not `0x00645dc0()`.
@@ -2186,3 +2196,71 @@ pub const PORTED: [(u32, bool); 215] = [
     (0x0087_78b0, false),
     (0x0087_8e60, false),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffx_bridge::{Host, Mem};
+    use std::collections::HashMap;
+
+    /// A host that records calls and writes; `0x00641690` returns `init`.
+    struct Rec {
+        init: u32,
+        calls: Vec<u32>,
+        mem: HashMap<u32, u32>,
+    }
+    impl Mem for Rec {
+        fn read_bytes(&self, _: u32, out: &mut [u8]) {
+            out.fill(0);
+        }
+        fn write_bytes(&mut self, addr: u32, d: &[u8]) {
+            let mut b = [0; 4];
+            b[..d.len().min(4)].copy_from_slice(&d[..d.len().min(4)]);
+            self.mem.insert(addr, u32::from_le_bytes(b));
+        }
+        fn image_base(&self) -> u32 {
+            0x0040_0000
+        }
+    }
+    impl Host for Rec {
+        fn call(&mut self, addr: u32, _: &[u32]) -> u32 {
+            self.calls.push(addr);
+            if addr == 0x0064_1690 { self.init } else { 7 }
+        }
+    }
+    impl NativeHost for Rec {
+        fn call_float(&mut self, _: u32, _: &[u32]) -> f64 {
+            0.0
+        }
+        fn scratch(&mut self) -> u32 {
+            0
+        }
+    }
+
+    fn start(init: u32, fix: bool) -> (u32, Vec<u32>, bool) {
+        let mut h = Rec {
+            init,
+            calls: vec![],
+            mem: HashMap::new(),
+        };
+        let r = movie_start_with(&mut h, 104, 0x480, fix);
+        let done = h.mem.get(&MOVIE_DONE) == Some(&1);
+        (r, h.calls, done)
+    }
+
+    /// Flag off: the original's inverted check. Success (0) returns without
+    /// starting; a failure (nonzero) starts the movie.
+    #[test]
+    fn movie_start_keeps_the_inverted_check() {
+        assert_eq!(start(0, false), (0, vec![0x0064_1690], false));
+        assert_eq!(start(1, false), (7, vec![0x0064_1690, 0x0064_27c0], true));
+    }
+
+    /// Flag on: success (0) starts the movie (the Farplane background plays
+    /// and the done flag is set); a failure skips it.
+    #[test]
+    fn movie_start_fixed_plays_on_success() {
+        assert_eq!(start(0, true), (7, vec![0x0064_1690, 0x0064_27c0], true));
+        assert_eq!(start(1, true), (0, vec![0x0064_1690], false));
+    }
+}
