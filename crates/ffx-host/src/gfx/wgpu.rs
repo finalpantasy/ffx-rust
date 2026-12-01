@@ -712,6 +712,11 @@ pub struct Wgpu {
     samplers: IdMap<(u32, bool), (Arc<w::Sampler>, u64)>,
     dummies: HashMap<(u8, u8), (Arc<w::TextureView>, u64)>,
     bind_groups: HashMap<BindKey, Arc<w::BindGroup>>,
+    /// View serial -> the keys of `bind_groups` that name it (some may be
+    /// gone already), so a release drops its groups.
+    bind_index: HashMap<u64, Vec<BindKey>>,
+    /// Keys in `bind_index`.
+    bind_index_len: usize,
     /// The key of the pipeline being looked up ([`Wgpu::pipeline`]).
     pipeline_key: PipelineKey,
     /// The key of the group being looked up ([`Wgpu::bind_group`]).
@@ -769,6 +774,8 @@ impl Wgpu {
             samplers: IdMap::default(),
             dummies: HashMap::new(),
             bind_groups: HashMap::new(),
+            bind_index: HashMap::new(),
+            bind_index_len: 0,
             pipeline_key: PipelineKey::default(),
             bind_key: BindKey::default(),
             depth_copies: IdMap::default(),
@@ -2200,9 +2207,7 @@ impl Wgpu {
         if let Some(s) = self.samplers.get(&(key, comparison)) {
             return Some(s.clone());
         }
-        let desc = self
-            .state(id, StateKind::Sampler)
-            .map(|(d, _)| d.to_vec());
+        let desc = self.state(id, StateKind::Sampler).map(|(d, _)| d.to_vec());
         let device = self.device()?.clone();
         let sd = match &desc {
             Some(d) => {
@@ -2430,7 +2435,10 @@ impl Wgpu {
     fn index_bounds(&self, start: u32, count: u32) -> Option<(u32, u32)> {
         let (ib, format, offset) = self.bound.index;
         let size = if format == 42 { 4 } else { 2 };
-        let (from, len) = (offset as usize + start as usize * size, count as usize * size);
+        let (from, len) = (
+            offset as usize + start as usize * size,
+            count as usize * size,
+        );
         // in place when the buffer has them all; past its end the indices
         // are zeros (the copy has them)
         let copy;
@@ -2864,6 +2872,16 @@ impl Wgpu {
 
     // ---- submission ------------------------------------------------------
 
+    /// Drops the bind groups that name view `serial`.
+    fn purge_bind_groups(&mut self, serial: u64) {
+        if let Some(keys) = self.bind_index.remove(&serial) {
+            self.bind_index_len -= keys.len().min(self.bind_index_len);
+            for k in keys {
+                self.bind_groups.remove(&k);
+            }
+        }
+    }
+
     fn bind_group(
         &mut self,
         linked: &Linked,
@@ -2918,6 +2936,24 @@ impl Wgpu {
         if let Some(k) = key {
             if self.bind_groups.len() >= BIND_GROUP_CACHE {
                 self.bind_groups.clear();
+                self.bind_index.clear();
+                self.bind_index_len = 0;
+            }
+            // purges leave stale keys in the other views' lists: rebuilt
+            // when they outnumber the groups
+            if self.bind_index_len >= 4 * BIND_GROUP_CACHE {
+                self.bind_index.clear();
+                self.bind_index_len = 0;
+                for key in self.bind_groups.keys() {
+                    for &v in &key.views {
+                        self.bind_index.entry(v).or_default().push(key.clone());
+                        self.bind_index_len += 1;
+                    }
+                }
+            }
+            for &v in &k.views {
+                self.bind_index.entry(v).or_default().push(k.clone());
+                self.bind_index_len += 1;
             }
             self.bind_groups.insert(k, bg.clone());
         }
@@ -3011,7 +3047,14 @@ impl Wgpu {
             crate::perf::count(crate::perf::Count::Commands, self.cmds.len() as u64);
             crate::perf::count(crate::perf::Count::Submits, 1);
         }
+        let arena = self.uniform.serial;
         self.uniform.upload(&device, &queue, &mut self.serials);
+        if self.uniform.serial != arena {
+            // every key names the old arena
+            self.bind_groups.clear();
+            self.bind_index.clear();
+            self.bind_index_len = 0;
+        }
         self.geometry.upload(&device, &queue, &mut self.serials);
         self.upload.upload(&device, &queue, &mut self.serials);
         self.uniform_memo.clear();
@@ -3149,13 +3192,18 @@ impl Wgpu {
                     if d.linked.dynamic {
                         offsets.extend(d.binds[g].uniforms.iter().map(|u| u.1 as u32));
                     }
-                    if set.groups[g].as_ref().is_some_and(|b| Arc::ptr_eq(b, group))
+                    if set.groups[g]
+                        .as_ref()
+                        .is_some_and(|b| Arc::ptr_eq(b, group))
                         && set.offsets[g] == offsets
                     {
                         continue;
                     }
                     rp.set_bind_group(g as u32, &**group, &offsets);
-                    ev!(self, Ev::BindGroup(g as u32, group.clone(), offsets.clone()));
+                    ev!(
+                        self,
+                        Ev::BindGroup(g as u32, group.clone(), offsets.clone())
+                    );
                     set.groups[g] = Some(group.clone());
                     set.offsets[g].clear();
                     set.offsets[g].extend_from_slice(&offsets);
@@ -3991,8 +4039,29 @@ impl Backend for Wgpu {
     }
 
     fn release(&mut self, id: u32) {
-        if let Some(Obj::Tex(t)) = self.objects.remove(&id) {
-            self.depth_copies.remove(&t.serial);
+        match self.objects.remove(&id) {
+            Some(Obj::Tex(t)) => {
+                if let Some(c) = self.depth_copies.remove(&t.serial) {
+                    self.purge_bind_groups(c.2);
+                }
+                // views the game still holds keep the texture alive: their
+                // groups go with it
+                if !self.bind_index.is_empty() {
+                    let views: Vec<u64> = self
+                        .objects
+                        .values()
+                        .filter_map(|o| match o {
+                            Obj::View(v) if v.tex_serial == t.serial => Some(v.serial),
+                            _ => None,
+                        })
+                        .collect();
+                    for v in views {
+                        self.purge_bind_groups(v);
+                    }
+                }
+            }
+            Some(Obj::View(v)) => self.purge_bind_groups(v.serial),
+            _ => {}
         }
         self.queries.remove(&id);
     }
@@ -4674,6 +4743,36 @@ mod tests {
         out
     }
 
+    #[test]
+    fn a_release_drops_the_bind_groups_that_name_it() {
+        let Some(mut g) = scene() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let strip = |g: &mut Wgpu| g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        strip(&mut g);
+        g.op(&Op::Resources(b'p', 0, &[51]));
+        strip(&mut g);
+        g.flush();
+        let (v41, v51) = (view_serial(&g, 41), view_serial(&g, 51));
+        let names = |g: &Wgpu, s: u64| {
+            g.bind_groups
+                .keys()
+                .filter(|k| k.views.contains(&s))
+                .count()
+        };
+        assert!(names(&g, v41) > 0 && names(&g, v51) > 0, "groups were made");
+        let before = g.bind_groups.len();
+        // the view first, then the texture it viewed
+        g.release(41);
+        assert_eq!(names(&g, v41), 0);
+        // a texture released with its view still alive takes its groups
+        g.release(50);
+        assert_eq!(names(&g, v51), 0, "a released texture's groups are gone");
+        assert!(g.bind_groups.len() < before);
+        g.release(40);
+    }
+
     fn view_serial(g: &Wgpu, id: u32) -> u64 {
         g.view(id).expect("a view").serial
     }
@@ -4795,7 +4894,14 @@ mod tests {
         g.op(&Op::Depth(0, 7));
         strip(&mut g);
         // a write to a texture the list already reads is staged: pass 6
-        g.op(&Op::Update(40, 0, None, &[10, 20, 30, 255].repeat(128), 64, 0));
+        g.op(&Op::Update(
+            40,
+            0,
+            None,
+            &[10, 20, 30, 255].repeat(128),
+            64,
+            0,
+        ));
         strip(&mut g);
         strip(&mut g);
         assert!(g.problems().is_empty(), "{:?}", g.problems());

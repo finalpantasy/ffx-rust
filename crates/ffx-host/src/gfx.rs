@@ -113,6 +113,41 @@ pub enum Choice {
     Wgpu,
 }
 
+/// A lost graphics device asked the run to stop.
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the run to stop (from the back end's device-lost callback).
+pub fn request_stop() {
+    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the back end asked the run to stop; the main loop ends it as
+/// for `WM_CLOSE`.
+#[must_use]
+pub fn stop_requested() -> bool {
+    STOP_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The thread of the lost-device message box, if any.
+static STOP_BOX: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Keeps `h` (a message box) to be waited for before the run exits.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn hold_stop_for(h: std::thread::JoinHandle<()>) {
+    if let Ok(mut b) = STOP_BOX.lock() {
+        *b = Some(h);
+    }
+}
+
+/// Waits for the message box of a lost device, if one was shown.
+pub fn wait_stop_box() {
+    let h = STOP_BOX.lock().ok().and_then(|mut b| b.take());
+    if let Some(h) = h {
+        let _ = h.join();
+    }
+}
+
 /// The wgpu back end on `window` (offscreen with none): a platform's
 /// [`crate::platform::Platform::graphics`] off Windows, and
 /// [`Choice::Wgpu`]. In a build without the `gfx-wgpu` feature, the null
@@ -2748,7 +2783,8 @@ impl Gfx {
             Ctx::Unhandled => {
                 // a method the layer doesn't answer yet (the getters
                 // among them): listed
-                self.unhandled.insert(format!("ID3D11DeviceContext::{name}"));
+                self.unhandled
+                    .insert(format!("ID3D11DeviceContext::{name}"));
             }
         }
         None

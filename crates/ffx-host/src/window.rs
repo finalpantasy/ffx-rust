@@ -92,6 +92,12 @@ fn call_game(e: &mut Exec, proc_: u32, m: [u32; 4]) -> u32 {
 /// Gives the game's procedure the messages the platform sent since the
 /// last time; `WM_CLOSE` ends the run instead.
 fn deliver_sent(e: &mut Exec) {
+    // a lost graphics device: the run ends as for the window's close
+    if crate::gfx::stop_requested() {
+        crate::gfx::wait_stop_box();
+        e.end(Stop::Milestone("the graphics device was lost".into()));
+        return;
+    }
     while let Some(m) = platform::get().take_sent() {
         if m[1] == WM_CLOSE {
             e.end(Stop::Milestone("the window was closed (WM_CLOSE)".into()));
