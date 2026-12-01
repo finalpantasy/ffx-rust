@@ -2335,8 +2335,46 @@ pub mod bridge {
         results: u32,
         out: DmgCalcOut,
         hits_n: i32,
-        mut lang: impl FnMut(&mut M) -> u32,
+        lang: impl FnMut(&mut M) -> u32,
     ) -> i32 {
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::BattleOver16Hits);
+        ms_calc_damage_with(
+            mem, user_id, user, target_id, target, command, command_id, results, out, hits_n, lang,
+            fix,
+        )
+    }
+
+    /// How many hits [`ms_calc_damage`] appends. The original appends
+    /// `hits_n` without a limit, past the block's 16 results
+    /// (`docs/formats/battle.md`, "Known original bug"). With `fix`
+    /// (`battle-over-16-hits`) it stops at 16 results: the first 16 are the
+    /// original's own, the count byte never passes 16.
+    #[must_use]
+    pub fn hits_to_append(first: u8, hits_n: i32, fix: bool) -> i32 {
+        if fix {
+            hits_n.min((16 - i32::from(first)).max(0))
+        } else {
+            hits_n
+        }
+    }
+
+    /// [`ms_calc_damage`] with the `battle-over-16-hits` flag given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ms_calc_damage_with<M: Mem>(
+        mem: &mut M,
+        user_id: u32,
+        user: u32,
+        target_id: u32,
+        target: u32,
+        command: u32,
+        command_id: u32,
+        results: u32,
+        out: DmgCalcOut,
+        hits_n: i32,
+        mut lang: impl FnMut(&mut M) -> u32,
+        fix: bool,
+    ) -> i32 {
+        let hits_n = hits_to_append(u8_at(mem, results, 0), hits_n, fix);
         let hp = u32_at(mem, target, 0x5d0);
         mem.write(target.wrapping_add(0x6e4), hp);
         let mp = u32_at(mem, target, 0x5d4);
@@ -2455,6 +2493,23 @@ pub mod bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Off: the original appends every hit, so 20 hits on a block already
+    /// holding 10 run to 30 results (14 past the block). On
+    /// (`battle-over-16-hits`): at most 16 results in all, and none when the
+    /// block is already full; a count below the limit is unchanged.
+    #[test]
+    fn hits_to_append_caps_at_16_results() {
+        use super::bridge::hits_to_append;
+        assert_eq!(hits_to_append(10, 20, false), 20);
+        assert_eq!(hits_to_append(10, 20, true), 6);
+        assert_eq!(hits_to_append(0, 16, true), 16);
+        assert_eq!(hits_to_append(0, 17, true), 16);
+        assert_eq!(hits_to_append(16, 3, true), 0);
+        assert_eq!(hits_to_append(3, 4, true), 4);
+        assert_eq!(hits_to_append(3, -1, true), -1);
+        assert_eq!(hits_to_append(255, 3, true), 0);
+    }
 
     #[test]
     fn elements_weak_first_then_neutral_half_immune_absorb() {
