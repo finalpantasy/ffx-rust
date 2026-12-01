@@ -33,7 +33,6 @@ ffx-rust owns the renderer and the game's code:
   - `vr.ui_distance`: how far the screen is (metres; read at the start);
   - `vr.margin`: how much wider than the headset's view the world is drawn (percent), against the
     picture's edge showing on fast head turns;
-  - `vr.flat_2d_rooms`: the pre-rendered rooms on the screen, without head look;
   - `vr.status`: a status line in the corner.
 - **Keys:** F7 makes where the head looks now the front (the runtime's own recentre does the
   same); Shift+F7 turns head look on and off.
@@ -64,8 +63,10 @@ Three hooks, all on the renderer's side of the game:
   one, the head.
 
 The hooks leave the game alone (and report a flat frame) on the desktop, with head look off,
-during movies (`0x012fb8fb`) and in the pre-rendered rooms (`g_PhyreScene3D` clear, with
-`flat_2d_rooms`). Because the camera is turned after the store, it doesn't matter where the hooks
+during movies (`0x012fb8fb`) and on maps drawn as 2D layers (`g_PhyreScene3D` clear: the PS2's
+backgrounds through an orthographic camera, `docs/formats/scene-maps.md` "How the game draws the 2D
+layers", which no head turn can move; the salvage ship's deck is one). A log line says when and why
+frames go onto the screen in front. Because the camera is turned after the store, it doesn't matter where the hooks
 sit in the chain: FPS unlock's camera hook (which interpolates `g_CameraMatrix` before the store)
 may run before or after.
 

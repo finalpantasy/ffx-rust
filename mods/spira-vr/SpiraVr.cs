@@ -22,8 +22,8 @@ namespace Yuta.FfxMods.SpiraVr;
 ///         where the game starts drawing its UI, instead of telling them apart by their shaders.
 ///     </para>
 ///     <para>
-///         The hooks pass the game through untouched on the desktop, in pre-rendered rooms (with
-///         <c>flat_2d_rooms</c>), during movies, and with head look off: those frames go onto the screen in front.
+///         The hooks pass the game through untouched on the desktop, on maps drawn as 2D layers, during movies and
+///         with head look off: those frames go onto the screen in front.
 ///     </para>
 /// </remarks>
 public sealed class SpiraVr : Mod {
@@ -39,7 +39,10 @@ public sealed class SpiraVr : Mod {
     /// <summary><c>g_PhyreScene</c>: the scene; its camera world matrix is at <c>+0xfa04</c> (12 floats).</summary>
     private const uint PhyreScene = 0x00ccb9d8, CameraWorld = 0xfa04;
 
-    /// <summary><c>g_PhyreScene3D</c> (byte): the map is 3D (clear in the pre-rendered rooms).</summary>
+    /// <summary>
+    ///     <c>g_PhyreScene3D</c> (byte): clear on a map drawn as 2D layers (docs/formats/scene-maps.md, "How the game
+    ///     draws the 2D layers": the PS2's backgrounds through an orthographic camera, which no head turn moves).
+    /// </summary>
     private const uint Scene3D = 0x00ccb9c0;
 
     /// <summary>The movie byte: the frame shows a movie instead of the world.</summary>
@@ -106,9 +109,25 @@ public sealed class SpiraVr : Mod {
             + $"{s.Margin.ToString(CultureInfo.InvariantCulture)} % extra field of view ({ctx.Settings.Path})");
     }
 
-    /// <summary>Whether this frame keeps the game's own view (onto the screen in front).</summary>
-    private bool Flat(VrSettings s) =>
-        !Xr.Running || !s.HeadLook || Game.Read<byte>(MovieOn) != 0 || (s.Flat2dRooms && Game.Read<byte>(Scene3D) == 0);
+    /// <summary>Why this frame keeps the game's own view (onto the screen in front); null: head look.</summary>
+    private string? FlatReason(VrSettings s) =>
+        !Xr.Running ? "the headset isn't showing the game"
+        : !s.HeadLook ? "head look is off"
+        : Game.Read<byte>(MovieOn) != 0 ? "a movie"
+        : Game.Read<byte>(Scene3D) == 0 ? "a map drawn as 2D layers"
+        : null;
+
+    private string? _lastReason = "";
+
+    /// <summary>Whether this frame keeps the game's own view; a change is logged.</summary>
+    private bool Flat(VrSettings s) {
+        string? why = FlatReason(s);
+        if (why != _lastReason) {
+            _ctx.Log(why is null ? "head look" : $"the screen in front: {why}");
+            _lastReason = why;
+        }
+        return why is not null;
+    }
 
     private uint Scratch() {
         if (_scratch == 0) _scratch = Game.Alloc(8, 16);
@@ -213,7 +232,6 @@ public sealed record VrSettings {
     public bool HeadLook { get; init; } = true;
     public float UiDistance { get; init; } = 2f;
     public float Margin { get; init; } = 15f;
-    public bool Flat2dRooms { get; init; } = true;
     public bool Status { get; init; }
 
     public static VrSettings From(Func<string, string?> get) {
@@ -223,7 +241,6 @@ public sealed record VrSettings {
             HeadLook = Bool(get("vr.head_look"), d.HeadLook),
             UiDistance = Math.Clamp(Number(get("vr.ui_distance"), d.UiDistance), 0.8f, 6f),
             Margin = Math.Clamp(Number(get("vr.margin"), d.Margin), 0f, 60f),
-            Flat2dRooms = Bool(get("vr.flat_2d_rooms"), d.Flat2dRooms),
             Status = Bool(get("vr.status"), d.Status),
         };
     }
