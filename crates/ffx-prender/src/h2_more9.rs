@@ -778,15 +778,21 @@ pub mod bridge {
         loop {
             h.write(local(0xc), local_m + 0x20);
             let parent_index: u32 = h.read(parents);
-            for (row, raw, rounded) in JOINT_ROWS {
-                for k in 0..4u32 {
-                    let w: u32 = h.read(local_m + row + 4 * k);
-                    h.write(local(raw - 4 * k), w);
-                    if k < 3 {
-                        h.write(local(rounded - 4 * k), x87::store(x87::load(w)));
-                    }
-                }
+            // the joint's 16 local words in one read; the frame's slots
+            // take them as the original's per-word loop left them: each
+            // row raw (the four raw slots are one 64-byte run) and its
+            // first three words rounded for the callee
+            let words: [u32; 16] = h.read(local_m);
+            let mut raw = [0u32; 16];
+            for (row, raw_slot, rounded_slot) in JOINT_ROWS {
+                let row = (row / 4) as usize;
+                let at = ((0x10c - raw_slot - 0xc0) / 4) as usize;
+                raw[at..at + 4].copy_from_slice(&words[row..row + 4]);
+                let r =
+                    [words[row], words[row + 1], words[row + 2]].map(|w| x87::store(x87::load(w)));
+                h.write(local(rounded_slot), r);
             }
+            h.write(local(0x4c), raw);
             let parent = (parent_index << 6).wrapping_add(out);
             let t = h.call_sym(
                 TRANSFORM3,
@@ -798,10 +804,8 @@ pub mod bridge {
             let x = h.call_sym(ROTATE3, Conv::Thiscall(parent), &[local(0xec), local(0xac)]);
             let m = local(0x8c);
             h.call_sym(FROM_AXES, Conv::Thiscall(m), &[x, y, z, t]);
-            for k in 0..16 {
-                let w: u32 = h.read(m + 4 * k);
-                h.write(dst + 4 * k, x87::store(x87::load(w)));
-            }
+            let built: [u32; 16] = h.read(m);
+            h.write(dst, built.map(|w| x87::store(x87::load(w))));
             parents = parents.wrapping_add(4);
             local_m = local_m.wrapping_add(0x40);
             dst = dst.wrapping_add(0x40);
@@ -860,3 +864,207 @@ const MALLOC_ALIGNED: u32 = 0x0042_fb80;
 
 /// What the maps return when D3D11 fails.
 const FAILED: u32 = 9;
+
+#[cfg(test)]
+mod joint_matrix_tests {
+    use super::bridge::compute_joint_matrix;
+    use super::{FROM_AXES, JOINT_ROWS, ROTATE3, TRANSFORM3};
+    use ffx_bridge::{Mem, VecMem, x87};
+    use ffx_graphic::host::{Conv, Host};
+
+    const BASE: u32 = 0x1_0000;
+    const THIS: u32 = BASE;
+    const MESH: u32 = BASE + 0x100;
+    const PARENTS: u32 = BASE + 0x1000;
+    const LOCALS: u32 = BASE + 0x2000;
+    const OUT: u32 = BASE + 0x5000;
+    const FRAME: u32 = BASE + 0x8000;
+    const LEN: usize = 0x9000;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn float(&mut self) -> u32 {
+            let r = self.next();
+            let v = (r >> 8) as u32;
+            match r % 12 {
+                0 => v,
+                1 => 0x7f80_0000 | (v & 0x8000_0000),
+                2 => 0x8000_0000,
+                3 => 0x7fa0_0001 | (v & 0x8000_0000),
+                4 => v & 0x807f_ffff,
+                5 => 0x7f7f_ffff,
+                _ => (((v % 4001) as f32 - 2000.0) / 100.0).to_bits(),
+            }
+        }
+    }
+
+    struct T {
+        mem: VecMem,
+        calls: Vec<(u32, u32, Vec<u32>, u64)>,
+    }
+    impl Mem for T {
+        fn read_bytes(&self, addr: u32, out: &mut [u8]) {
+            self.mem.read_bytes(addr, out);
+        }
+        fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+            self.mem.write_bytes(addr, data);
+        }
+        fn image_base(&self) -> u32 {
+            self.mem.image_base()
+        }
+    }
+    impl T {
+        /// A hash of the whole frame, the callee's matrix and arguments.
+        fn digest(&self, this: u32, args: &[u32]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut feed = |b: &[u8]| {
+                for &x in b {
+                    h = (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3);
+                }
+            };
+            let mut buf = vec![0u8; 0x10c];
+            self.mem.read_bytes(FRAME, &mut buf);
+            feed(&buf);
+            let mut m = [0u8; 64];
+            self.mem.read_bytes(this, &mut m);
+            feed(&m);
+            for &a in args {
+                feed(&a.to_le_bytes());
+            }
+            h
+        }
+    }
+    impl Host for T {
+        fn call(&mut self, addr: u32, conv: Conv, args: &[u32]) -> u32 {
+            let Conv::Thiscall(this) = conv else {
+                panic!("thiscall")
+            };
+            let d = self.digest(this, args);
+            self.calls.push((addr, this, args.to_vec(), d));
+            let mut r = Rng(d | 1);
+            match addr {
+                TRANSFORM3 | ROTATE3 => {
+                    // reads three words at args[1]; writes three at args[0]
+                    for k in 0..3 {
+                        let _: u32 = self.read(args[1] + 4 * k);
+                        let o = r.float();
+                        self.write(args[0] + 4 * k, o);
+                    }
+                    args[0]
+                }
+                FROM_AXES => {
+                    for k in 0..16 {
+                        let o = r.float();
+                        self.write(this + 4 * k, o);
+                    }
+                    this
+                }
+                _ => panic!("unexpected call {addr:#x}"),
+            }
+        }
+        fn scratch(&mut self) -> u32 {
+            FRAME
+        }
+    }
+
+    /// The per-word code this replaced.
+    fn reference(h: &mut impl Host, this: u32, out: u32, frame: u32) {
+        let local = |off: u32| frame + 0x10c - off;
+        let mesh: u32 = h.read(this);
+        let mut local_m: u32 = h.read(this + 0xc);
+        let mut count = h.read::<u32>(mesh + 0x18) & 0x7fff_ffff;
+        let mut parents: u32 = h.read(mesh + 0x2c);
+        h.write(local(4), local_m);
+        h.write(local(8), parents);
+        if local_m == 0 || parents == 0 || count == 0 {
+            return;
+        }
+        let mut dst = out;
+        loop {
+            h.write(local(0xc), local_m + 0x20);
+            let parent_index: u32 = h.read(parents);
+            for (row, raw, rounded) in JOINT_ROWS {
+                for k in 0..4u32 {
+                    let w: u32 = h.read(local_m + row + 4 * k);
+                    h.write(local(raw - 4 * k), w);
+                    if k < 3 {
+                        h.write(local(rounded - 4 * k), x87::store(x87::load(w)));
+                    }
+                }
+            }
+            let parent = (parent_index << 6).wrapping_add(out);
+            let t = h.call_sym(
+                TRANSFORM3,
+                Conv::Thiscall(parent),
+                &[local(0x10c), local(0x9c)],
+            );
+            let z = h.call_sym(ROTATE3, Conv::Thiscall(parent), &[local(0xdc), local(0xbc)]);
+            let y = h.call_sym(ROTATE3, Conv::Thiscall(parent), &[local(0xfc), local(0xcc)]);
+            let x = h.call_sym(ROTATE3, Conv::Thiscall(parent), &[local(0xec), local(0xac)]);
+            let m = local(0x8c);
+            h.call_sym(FROM_AXES, Conv::Thiscall(m), &[x, y, z, t]);
+            for k in 0..16 {
+                let w: u32 = h.read(m + 4 * k);
+                h.write(dst + 4 * k, x87::store(x87::load(w)));
+            }
+            parents = parents.wrapping_add(4);
+            local_m = local_m.wrapping_add(0x40);
+            dst = dst.wrapping_add(0x40);
+            h.write(local(8), parents);
+            h.write(local(4), local_m);
+            count -= 1;
+            if count == 0 {
+                h.write(local(0xc), local_m + 0x20);
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn batched_frame_traffic_matches_the_per_word_original() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for case in 0..3000u32 {
+            let mut mem = VecMem::new(BASE, LEN);
+            let joints = match case % 6 {
+                0 => 0,
+                1 => 1,
+                2 => 130,
+                _ => (rng.next() % 131) as u32,
+            };
+            // garbage everywhere first: untouched frame words must match too
+            for off in (0..LEN as u32).step_by(4) {
+                let w = rng.float();
+                mem.write(BASE + off, w);
+            }
+            mem.write(THIS, MESH);
+            let (local_m, parents) = match case % 17 {
+                5 => (0, PARENTS),
+                6 => (LOCALS, 0),
+                _ => (LOCALS, PARENTS),
+            };
+            mem.write(THIS + 0xc, local_m);
+            let flag = if case % 2 == 0 { 0x8000_0000 } else { 0 };
+            mem.write(MESH + 0x18, joints | flag);
+            mem.write(MESH + 0x2c, parents);
+            for i in 0..joints.max(1) {
+                let p = (rng.next() % u64::from(joints.max(1))) as u32;
+                mem.write(PARENTS + 4 * i, p);
+            }
+            let mut old = T {
+                mem: mem.clone(),
+                calls: vec![],
+            };
+            let mut new = T { mem, calls: vec![] };
+            reference(&mut old, THIS, OUT, FRAME);
+            compute_joint_matrix(&mut new, THIS, OUT, FRAME);
+            assert_eq!(old.calls, new.calls, "case {case}: the callees' view");
+            assert!(old.mem.bytes == new.mem.bytes, "case {case}: memory after");
+        }
+    }
+}
