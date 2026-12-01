@@ -49,8 +49,7 @@ pub const WM_MOUSEMOVE: u32 = 0x0200;
 /// `WM_MOUSEWHEEL`.
 pub const WM_MOUSEWHEEL: u32 = 0x020a;
 
-/// The sent messages the game's procedure gets (the Windows platform's
-/// `host_wndproc` queues exactly these).
+/// The sent window messages synthesized by this platform for the game.
 pub const GAME_SENT: [u32; 3] = [WM_SIZE, WM_ACTIVATE, WM_CLOSE];
 
 /// One message: `WM_*`, `wParam`, `lParam`.

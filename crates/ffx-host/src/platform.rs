@@ -221,8 +221,8 @@ pub trait Platform: Send + Sync {
     /// `ClientToScreen(window, point)`, in place.
     fn client_to_screen(&self, window: u32, point: &mut Point) -> i32;
     /// The next message the system *sent* to the game's window since the
-    /// last call on this thread (`WM_SIZE`, `WM_ACTIVATE`, `WM_CLOSE`):
-    /// window, message, `wParam`, `lParam`. The game-facing side gives
+    /// last call on this thread. Returns the window, message, `wParam`,
+    /// and `lParam`. The game-facing side gives
     /// them to the game's procedure before and after each
     /// [`Platform::peek_message`]; `WM_CLOSE` ends the run.
     fn take_sent(&self) -> Option<[u32; 4]>;
@@ -245,6 +245,10 @@ pub trait Platform: Send + Sync {
     fn set_window_text(&self, window: u32, text: &[u8]) -> i32;
     /// `UpdateWindow`.
     fn update_window(&self, window: u32) -> i32;
+    /// Subscribe a real window to device arrivals for the game's input rescan.
+    fn register_device_notification(&self, _window: u32) -> bool {
+        true
+    }
     /// `DestroyWindow`.
     fn destroy_window(&self, window: u32) -> i32;
     /// `SetParent(child, parent)` (the embedded mode's host window): the

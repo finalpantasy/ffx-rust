@@ -400,6 +400,14 @@ fn get_window_long_a(_: &mut Exec, args: &Args) -> Ret {
     ret(platform::get().window_long(a(args, 0), index))
 }
 
+/// The game asks to hear device interface arrivals so it can rescan for pads.
+pub(crate) fn register_device_notification(e: &mut Exec, args: &Args) -> Ret {
+    if crate::input::real() && !platform::get().register_device_notification(a(args, 0)) {
+        return Ret::eax(0);
+    }
+    Ret::eax(e.new_handle())
+}
+
 /// `SetWindowTextA(hwnd, text)`.
 fn set_window_text_a(e: &mut Exec, args: &Args) -> Ret {
     let text = c_string(e, a(args, 1));

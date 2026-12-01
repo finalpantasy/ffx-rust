@@ -35,7 +35,7 @@
 //!   15.6 ms.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -80,6 +80,8 @@ thread_local! {
     /// Messages Windows sent to a game window on this thread, for the
     /// game's procedure at its next `PeekMessage`.
     static SENT: RefCell<VecDeque<[u32; 4]>> = const { RefCell::new(VecDeque::new()) };
+    /// Subscriptions are owned by their window's thread and released on destroy.
+    static DEVICE_NOTIFICATIONS: RefCell<HashMap<u32, wm::HDEVNOTIFY>> = RefCell::new(HashMap::new());
 }
 
 /// The real `HWND` of the game's 32-bit window handle, sign-extended as
@@ -177,6 +179,28 @@ unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             SENT.with(|q| q.borrow_mut().push_back(m));
             if msg == WM_CLOSE {
                 return 0;
+            }
+        }
+        wm::WM_DEVICECHANGE if w == wm::DBT_DEVICEARRIVAL as WPARAM => {
+            let window = hwnd_u32(h);
+            if DEVICE_NOTIFICATIONS
+                .with(|registrations| registrations.borrow().contains_key(&window))
+            {
+                // Keep the event code and clear the temporary native pointer.
+                SENT.with(|q| {
+                    q.borrow_mut()
+                        .push_back([window, msg, wm::DBT_DEVICEARRIVAL, 0])
+                });
+            }
+        }
+        wm::WM_NCDESTROY => {
+            let notification = DEVICE_NOTIFICATIONS
+                .try_with(|registrations| registrations.borrow_mut().remove(&hwnd_u32(h)))
+                .ok()
+                .flatten();
+            if let Some(notification) = notification {
+                // SAFETY: this is the handle the window registered on this thread.
+                unsafe { wm::UnregisterDeviceNotification(notification) };
             }
         }
         _ => {}
@@ -416,6 +440,40 @@ impl Platform for WindowsPlatform {
     fn update_window(&self, window: u32) -> i32 {
         // SAFETY: the game's window.
         unsafe { UpdateWindow(hwnd(window)) }
+    }
+
+    fn register_device_notification(&self, window: u32) -> bool {
+        if DEVICE_NOTIFICATIONS.with(|registrations| registrations.borrow().contains_key(&window)) {
+            return true;
+        }
+        // SAFETY: IsWindow accepts any handle value and checks the recipient.
+        if unsafe { wm::IsWindow(hwnd(window)) } == 0 {
+            return false;
+        }
+        let filter = wm::DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: u32::try_from(size_of::<wm::DEV_BROADCAST_DEVICEINTERFACE_W>())
+                .expect("the Win32 device notification filter fits in a DWORD"),
+            dbcc_devicetype: wm::DBT_DEVTYP_DEVICEINTERFACE,
+            dbcc_reserved: 0,
+            dbcc_classguid: windows_sys::core::GUID::from_u128(0),
+            dbcc_name: [0],
+        };
+        // SAFETY: the window and filter are valid for the call. The interface
+        // class in the filter is ignored with DEVICE_NOTIFY_ALL_INTERFACE_CLASSES.
+        let notification = unsafe {
+            wm::RegisterDeviceNotificationW(
+                hwnd(window),
+                (&raw const filter).cast(),
+                wm::DEVICE_NOTIFY_WINDOW_HANDLE | wm::DEVICE_NOTIFY_ALL_INTERFACE_CLASSES,
+            )
+        };
+        if notification.is_null() {
+            return false;
+        }
+        DEVICE_NOTIFICATIONS.with(|registrations| {
+            registrations.borrow_mut().insert(window, notification);
+        });
+        true
     }
 
     fn destroy_window(&self, window: u32) -> i32 {
@@ -719,7 +777,72 @@ pub fn attach_console() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Platform, WindowRequest, WindowsPlatform, hwnd, wm};
+    use super::{DEVICE_NOTIFICATIONS, Platform, WindowRequest, WindowsPlatform, hwnd, wm};
+
+    #[test]
+    fn controller_arrivals_reach_only_the_subscribed_window() {
+        let p = WindowsPlatform;
+        let class = b"ffx-rust-test-controller-arrival\0";
+        assert_ne!(p.register_class(0, class), 0);
+        let window = p.create_window(&WindowRequest {
+            ex_style: wm::WS_EX_NOACTIVATE,
+            class,
+            title: b"ffx-rust test\0",
+            style: wm::WS_POPUP,
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+        });
+        assert_ne!(window, 0);
+        while p.take_sent().is_some() {}
+
+        let device = wm::DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: u32::try_from(size_of::<wm::DEV_BROADCAST_DEVICEINTERFACE_W>()).unwrap(),
+            dbcc_devicetype: wm::DBT_DEVTYP_DEVICEINTERFACE,
+            dbcc_reserved: 0,
+            dbcc_classguid: windows_sys::core::GUID::from_u128(
+                0x4d1e55b2_f16f_11cf_88cb_001111000030,
+            ),
+            dbcc_name: [0],
+        };
+        let send_device_change = |event: u32| {
+            // SAFETY: synchronous delivery to our hidden window while device lives.
+            unsafe {
+                wm::SendMessageA(
+                    hwnd(window),
+                    wm::WM_DEVICECHANGE,
+                    event as usize,
+                    (&raw const device) as isize,
+                )
+            };
+        };
+        send_device_change(wm::DBT_DEVICEARRIVAL);
+        let before = p.take_sent();
+        let rejected_invalid_window = !p.register_device_notification(0);
+        let registered = p.register_device_notification(window);
+        let duplicate_ok = p.register_device_notification(window);
+
+        send_device_change(wm::DBT_DEVICEREMOVECOMPLETE);
+        send_device_change(wm::DBT_DEVICEARRIVAL);
+        let delivered: Vec<_> = std::iter::from_fn(|| p.take_sent()).collect();
+        // SAFETY: our hidden window still exists.
+        let visible = unsafe { wm::IsWindowVisible(hwnd(window)) };
+        let destroyed = p.destroy_window(window);
+        let retained = DEVICE_NOTIFICATIONS.with(|handles| handles.borrow().contains_key(&window));
+
+        assert_eq!(visible, 0);
+        assert_ne!(destroyed, 0);
+        assert!(!retained);
+        assert!(rejected_invalid_window);
+        assert!(registered);
+        assert!(duplicate_ok);
+        assert_eq!(before, None);
+        assert_eq!(
+            delivered,
+            [[window, wm::WM_DEVICECHANGE, wm::DBT_DEVICEARRIVAL, 0]]
+        );
+    }
 
     /// The game's switch to windowed mode (`0x0062bf00`, the window mode
     /// 0): the style without `WS_VISIBLE` (which hides the window), then
