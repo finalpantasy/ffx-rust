@@ -37,9 +37,11 @@ macro_rules! value {
     ($($t:ty),*) => {$(
         impl Value for $t {
             const SIZE: usize = size_of::<$t>();
+            #[inline]
             fn from_bytes(b: &[u8]) -> Self {
                 <$t>::from_le_bytes(b.try_into().expect("size checked by the caller"))
             }
+            #[inline]
             fn to_bytes(self, out: &mut [u8]) {
                 out.copy_from_slice(&self.to_le_bytes());
             }
@@ -50,9 +52,11 @@ value!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
 
 impl<T: Value, const N: usize> Value for [T; N] {
     const SIZE: usize = T::SIZE * N;
+    #[inline]
     fn from_bytes(b: &[u8]) -> Self {
         std::array::from_fn(|i| T::from_bytes(&b[i * T::SIZE..(i + 1) * T::SIZE]))
     }
+    #[inline]
     fn to_bytes(self, out: &mut [u8]) {
         for (i, v) in self.into_iter().enumerate() {
             v.to_bytes(&mut out[i * T::SIZE..(i + 1) * T::SIZE]);
@@ -79,6 +83,11 @@ pub trait Mem {
             self.read_bytes(addr, &mut b[..T::SIZE]);
             return T::from_bytes(&b[..T::SIZE]);
         }
+        if T::SIZE <= 16 {
+            let mut b = [0u8; 16];
+            self.read_bytes(addr, &mut b[..T::SIZE]);
+            return T::from_bytes(&b[..T::SIZE]);
+        }
         let mut b = [0u8; 64];
         if T::SIZE <= b.len() {
             self.read_bytes(addr, &mut b[..T::SIZE]);
@@ -95,6 +104,12 @@ pub trait Mem {
     fn write<T: Value>(&mut self, addr: u32, value: T) {
         if T::SIZE <= 8 {
             let mut b = [0u8; 8];
+            value.to_bytes(&mut b[..T::SIZE]);
+            self.write_bytes(addr, &b[..T::SIZE]);
+            return;
+        }
+        if T::SIZE <= 16 {
+            let mut b = [0u8; 16];
             value.to_bytes(&mut b[..T::SIZE]);
             self.write_bytes(addr, &b[..T::SIZE]);
             return;
@@ -168,6 +183,7 @@ impl<T> Ptr<T> {
 
 impl<T: Value> Ptr<T> {
     /// The pointed-to value.
+    #[inline]
     pub fn get(self, mem: &impl Mem) -> T {
         mem.read(self.addr)
     }
@@ -280,6 +296,7 @@ impl Mem for VecMem {
         let r = self.range(addr, data.len());
         self.bytes[r].copy_from_slice(data);
     }
+    #[inline]
     fn image_base(&self) -> u32 {
         self.image
     }
@@ -325,6 +342,7 @@ impl Mem for RawMem {
             std::ptr::copy_nonoverlapping(data.as_ptr(), addr as usize as *mut u8, data.len());
         }
     }
+    #[inline]
     fn image_base(&self) -> u32 {
         self.image
     }
@@ -366,6 +384,7 @@ impl Mem for RawMem {
             Self::write_routed(addr, data);
         }
     }
+    #[inline]
     fn image_base(&self) -> u32 {
         self.image
     }
