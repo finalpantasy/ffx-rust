@@ -3036,6 +3036,8 @@ impl Wgpu {
         prof::end(C::UploadNs, t);
         self.uniform_memo.clear();
         let cmds = std::mem::take(&mut self.cmds);
+        // the next list is about as long: one allocation, not a growth
+        self.cmds.reserve(cmds.len());
         self.epoch += 1;
         if cmds.is_empty() {
             return Some(queue.submit([]));
