@@ -23,7 +23,14 @@ pub mod bridge {
     /// first; a NaN sets nothing).
     pub fn clip_outcode(m: &impl Mem, v: u32) -> u32 {
         let f = |i: u32| x87::load(x87::store(x87::load(m.read(v + 4 * i))));
-        let (x, y, z, w) = (f(0), f(1), f(2), f(3));
+        outcode_f64([f(0), f(1), f(2), f(3)])
+    }
+
+    /// [`clip_outcode`] of a point already in registers: `p` is what
+    /// the original's four `fld dword` loads leave (a float or a quiet
+    /// NaN, as `x87::load` returns it).
+    fn outcode_f64(p: [f64; 4]) -> u32 {
+        let [x, y, z, w] = p;
         let st = |a: f64| x87::load(x87::store(a));
         let above = [st(x87::sub(x, w)), st(x87::sub(y, w)), st(x87::sub(z, w))];
         let below = [st(x87::add(w, x)), st(x87::add(w, y)), st(x87::add(w, z))];
@@ -1807,15 +1814,17 @@ pub mod bridge {
             BoxTest::Inside => 0,
         };
         for p in corners {
-            for (k, v) in (0u32..).zip(p) {
-                h.write(at + 4 * k, x87::store(v));
-            }
-            let code = clip_outcode(h, at);
+            // what the original's four stores and loads of the corner
+            // give `ClipOutcode` (the slot is written once, below)
+            let f = |v: f64| x87::load(x87::store(x87::load(x87::store(v))));
+            let code = outcode_f64([f(p[0]), f(p[1]), f(p[2]), f(p[3])]);
             acc = match test {
                 BoxTest::Visible => acc & code,
                 BoxTest::Inside => acc | code,
             };
         }
+        // the slot holds the last corner (`t`), as the loop left it
+        h.write(at, t.map(x87::store));
         u32::from(acc == 0)
     }
 
@@ -3103,5 +3112,194 @@ pub mod bridge24 {
             *v = f32::from(w).to_bits();
         }
         graphic_tex_anim_set_animated_materials_char(h, frame, q)
+    }
+}
+
+#[cfg(test)]
+mod box_clip_tests {
+    use super::bridge::{BoxTest, TRANSFORM_POINT, box_clip_test, clip_outcode};
+    use crate::host::{Conv, Host};
+    use ffx_bridge::{Mem, VecMem, x87};
+
+    const BASE: u32 = 0x2000;
+    const SCRATCH: u32 = BASE + 0x400;
+    const BOX: u32 = BASE;
+    const MAT: u32 = BASE + 0x100;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        /// Float bits: mostly small numbers around the clip boundary,
+        /// some specials, some any bit pattern (signalling NaNs too).
+        fn float(&mut self) -> u32 {
+            let r = self.next();
+            let v = (r >> 8) as u32;
+            match r % 16 {
+                0 => v,
+                1 => 0x7f80_0000,
+                2 => 0xff80_0000,
+                3 => 0x8000_0000,
+                4 => 0x7fa0_0001 | (v & 0x8000_0000),
+                5 => 0x7f7f_ffff,
+                6 => v & 0x807f_ffff,
+                7..=9 => (((v % 9) as f32) - 4.0).to_bits(),
+                _ => (((v % 4001) as f32 - 2000.0) / 1000.0).to_bits(),
+            }
+        }
+    }
+
+    struct T {
+        mem: VecMem,
+        calls: Vec<(u32, Vec<u32>)>,
+        rng: Rng,
+    }
+    impl Mem for T {
+        fn read_bytes(&self, addr: u32, out: &mut [u8]) {
+            self.mem.read_bytes(addr, out);
+        }
+        fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+            self.mem.write_bytes(addr, data);
+        }
+        fn image_base(&self) -> u32 {
+            self.mem.image_base()
+        }
+    }
+    impl Host for T {
+        fn call(&mut self, addr: u32, conv: Conv, args: &[u32]) -> u32 {
+            assert_eq!(addr, TRANSFORM_POINT);
+            assert!(matches!(conv, Conv::Thiscall(m) if m == MAT));
+            self.calls.push((addr, args.to_vec()));
+            // out = a function of the matrix and the point
+            for k in 0..4 {
+                let w = self.rng.float();
+                self.write(args[0] + 4 * k, w);
+            }
+            args[0]
+        }
+        fn scratch(&mut self) -> u32 {
+            SCRATCH
+        }
+    }
+
+    /// The code before the single write: every corner through memory.
+    fn reference(h: &mut impl Host, bx: u32, m: u32, test: BoxTest) -> u32 {
+        let rt = |bits: u32| x87::round_trip(f32::from_bits(bits)).to_bits();
+        let st = |x: f64| x87::load(x87::store(x));
+        let ext: [f64; 3] =
+            std::array::from_fn(|k| x87::load(rt(h.read(bx + 0x10 + 4 * k as u32))));
+        let mut rows = [[0f64; 4]; 3];
+        for (r, out) in (0u32..).zip(rows.iter_mut()) {
+            for (k, v) in (0u32..).zip(out.iter_mut()) {
+                *v = st(x87::mul(
+                    ext[r as usize],
+                    x87::load(h.read(m + 0x10 * r + 4 * k)),
+                ));
+            }
+        }
+        let [a, b, c] = rows;
+        let s = h.scratch();
+        let (centre, tp) = (s, s + 0x10);
+        for k in 0..3 {
+            let v = rt(h.read(bx + 4 * k));
+            h.write(centre + 4 * k, v);
+        }
+        h.call_sym(TRANSFORM_POINT, Conv::Thiscall(m), &[tp, centre]);
+        let t: [f64; 4] = std::array::from_fn(|k| x87::load(h.read(tp + 4 * k as u32)));
+        let add = |p: [f64; 4], q: [f64; 4]| -> [f64; 4] {
+            std::array::from_fn(|k| st(x87::add(p[k], q[k])))
+        };
+        let ta = add(t, a);
+        let tb = add(t, b);
+        let tab = add(ta, b);
+        let corners = [
+            add(tab, c),
+            add(tb, c),
+            add(ta, c),
+            add(t, c),
+            tab,
+            tb,
+            ta,
+            t,
+        ];
+        let at = s + 0x20;
+        let mut acc = match test {
+            BoxTest::Visible => u32::MAX,
+            BoxTest::Inside => 0,
+        };
+        for p in corners {
+            for (k, v) in (0u32..).zip(p) {
+                h.write(at + 4 * k, x87::store(v));
+            }
+            let code = clip_outcode(h, at);
+            acc = match test {
+                BoxTest::Visible => acc & code,
+                BoxTest::Inside => acc | code,
+            };
+        }
+        u32::from(acc == 0)
+    }
+
+    #[test]
+    fn single_slot_write_matches_the_per_corner_round_trip() {
+        let mut seen = [[0u32; 2]; 2];
+        for (ti, test) in [BoxTest::Visible, BoxTest::Inside].into_iter().enumerate() {
+            let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ ti as u64);
+            for _ in 0..30_000 {
+                let mut mem = VecMem::new(BASE, 0x800);
+                for off in (0..0x400).step_by(4) {
+                    let w = rng.float();
+                    mem.write(BASE + off, w);
+                }
+                let seed = rng.next() | 1;
+                let mk = |mem: VecMem| T {
+                    mem,
+                    calls: Vec::new(),
+                    rng: Rng(seed),
+                };
+                let (mut old, mut new) = (mk(mem.clone()), mk(mem));
+                let a = reference(&mut old, BOX, MAT, test);
+                let b = box_clip_test(&mut new, BOX, MAT, test);
+                assert_eq!(a, b);
+                assert_eq!(old.mem.bytes, new.mem.bytes, "memory after the test");
+                assert_eq!(old.calls, new.calls);
+                seen[ti][a as usize] += 1;
+            }
+        }
+        for s in seen.iter().flatten() {
+            assert!(*s > 50, "both answers must occur: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn clip_outcode_over_memory_still_reads_its_four_words() {
+        let mut rng = Rng(7);
+        let mut mem = VecMem::new(BASE, 0x40);
+        for _ in 0..50_000 {
+            for k in 0..4 {
+                let w = rng.float();
+                mem.write(BASE + 4 * k, w);
+            }
+            let f = |i: u32| {
+                let w: u32 = mem.read(BASE + 4 * i);
+                x87::load(x87::store(x87::load(w)))
+            };
+            let (x, y, z, w) = (f(0), f(1), f(2), f(3));
+            let mut code = 0;
+            let st = |a: f64| x87::load(x87::store(a));
+            for (i, d) in [x, y, z].into_iter().enumerate() {
+                if st(x87::sub(d, w)) > 0.0 {
+                    code |= 1 << i;
+                }
+                if st(x87::add(w, d)) < 0.0 {
+                    code |= 1 << (i + 3);
+                }
+            }
+            assert_eq!(clip_outcode(&mem, BASE), code);
+        }
     }
 }
