@@ -418,9 +418,7 @@ pub trait Platform: Send + Sync {
     /// none. `ffx-launch` asks Windows the same and passes it as
     /// `--documents`; a frontend that starts the game itself asks here.
     fn documents_folder(&self) -> Option<std::path::PathBuf>;
-    /// A problem shown to the player, in the player's words (the program's
-    /// own; the game's `MessageBoxW` stays a note, as it is in a run of
-    /// `FFX.exe` nobody watches). Returns when the player closed it.
+    /// A host problem shown to the player. Returns when the player closes it.
     fn message_box(&self, title: &str, text: &str, warning: bool);
 
     // ---- the process (any thread) ----------------------------------------

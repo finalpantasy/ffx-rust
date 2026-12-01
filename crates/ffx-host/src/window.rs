@@ -80,6 +80,30 @@ fn game_proc(h: u32) -> Option<u32> {
         .and_then(|w| w.iter().find(|&&(x, _)| x == h).map(|&(_, p)| p))
 }
 
+/// Shows the game's owner-bound quit confirmation during interactive Windows play.
+#[cfg(windows)]
+pub(crate) fn quit_confirmation(owner: u32, text: &str, caption: &str, style: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONEXCLAMATION, MB_OKCANCEL, MessageBoxW,
+    };
+
+    if style != (MB_OKCANCEL | MB_ICONEXCLAMATION)
+        || crate::harness::enabled()
+        || crate::harness::background()
+        || !platform::get().windowed()
+        || game_proc(owner).is_none()
+    {
+        return None;
+    }
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let caption: Vec<u16> = caption.encode_utf16().chain([0]).collect();
+    let owner = platform::windows::hwnd(owner);
+    // SAFETY: the live game window is the owner and both strings are terminated.
+    // No window registry lock is held while the dialog pumps native messages.
+    let result = unsafe { MessageBoxW(owner, text.as_ptr(), caption.as_ptr(), style) };
+    Some(result.cast_unsigned())
+}
+
 /// Calls the game's window procedure.
 fn call_game(e: &mut Exec, proc_: u32, m: [u32; 4]) -> u32 {
     let args = Args {

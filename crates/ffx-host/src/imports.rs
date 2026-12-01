@@ -809,7 +809,8 @@ fn command_line_to_argv(e: &mut Exec, args: &Args) -> Ret {
     Ret::eax(p)
 }
 
-/// `MessageBoxW/A(hwnd, text, caption, type)`: logged, `IDOK`.
+/// `MessageBoxW/A(hwnd, text, caption, type)`: confirms an interactive Windows
+/// quit, otherwise logs the message and returns `IDOK`.
 fn message_box(e: &mut Exec, args: &Args, wide: bool) -> Ret {
     let mem = e.mem();
     let text = read_str(&mem, a(args, 1), wide);
@@ -818,6 +819,13 @@ fn message_box(e: &mut Exec, args: &Args, wide: bool) -> Ret {
     // report that lists the messages
     crate::log::note(&format!("message box {caption:?}: {text:?}"));
     e.stats.messages.push(format!("{caption}: {text}"));
+    #[cfg(windows)]
+    if wide
+        && let Some(result) =
+            crate::window::quit_confirmation(a(args, 0), &text, &caption, a(args, 3))
+    {
+        return Ret::eax(result);
+    }
     Ret::eax(1)
 }
 

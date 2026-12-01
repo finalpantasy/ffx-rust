@@ -2007,8 +2007,10 @@ devices or sound; its default graphics is the null device.
 What stays outside the trait: the arena (`VirtualAlloc` with write watch
 on Windows, `mmap` elsewhere: not player-facing), the development-only
 code (Unicorn and `tcg_commit.rs`, the sampler) and the files (`std::fs`
-already). The game's own `MessageBoxW` stays a note answered OK; the
-platform's `message_box` is for the program's own problems.
+already). In interactive Windows play, the game's Alt+F4 `MessageBoxW`
+opens over the game window and returns the player's choice to the game.
+Other game message boxes are logged and answered OK. The platform's
+`message_box` presents host errors.
 
 ### The contract
 

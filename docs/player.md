@@ -178,6 +178,10 @@ the same pictures and results as the normal game. The PC menus (settings,
 save and load) are drawn by a different player for their animations and
 look very close to the normal game's, but not identical.
 
+On Windows, Alt+F4 asks before quitting. The window's close button quits
+immediately. Both return to the Rust launcher when it is installed beside
+the game.
+
 Not yet, in this version:
 
 - **Speed.** Many scenes run far too slowly (a few frames per second),
@@ -191,8 +195,6 @@ Not yet, in this version:
   look slightly different.
 - **Full Screen** mode does not change your screen's resolution. The game
   stays in a window.
-- The Windows close button quits and returns to the Rust launcher when it
-  is installed beside the game. Alt+F4 confirmation is still missing.
 - A game started outside the test tools can stop with an "error" message
   while loading. This is known and being looked into.
 - Only FINAL FANTASY X. X-2 and Last Mission aren't part of it.
