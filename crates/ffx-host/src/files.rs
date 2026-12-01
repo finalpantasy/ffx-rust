@@ -49,6 +49,55 @@ fn atomic_target(path: &Path, docs: bool, write: bool, disposition: u32) -> bool
         })
 }
 
+/// Whether a save's write goes through a temporary file: the fix is on and
+/// this is not a harness run (the harness compares file bytes).
+fn atomic_wanted(fix: bool, harness: bool) -> bool {
+    fix && !harness
+}
+
+/// How often and how far apart the host retries the rename that puts a
+/// finished save in place: a virus scanner, `OneDrive` or Steam Cloud can
+/// hold the old file for a moment without `FILE_SHARE_DELETE`.
+const RENAME_TRIES: u32 = 20;
+const RENAME_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Puts the finished `tmp` in place of `fin`: a rename, retried `tries`
+/// times `wait` apart; if it never goes through, `tmp`'s bytes are copied
+/// over `fin` in place, which is what the original's `"wb"` write did (and
+/// the old file is then no longer whole while the copy runs). `tmp` is
+/// removed either way. An error: neither worked, the old file is kept.
+fn replace_file(
+    tmp: &Path,
+    fin: &Path,
+    tries: u32,
+    wait: std::time::Duration,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut last = Ok(());
+    for i in 0..tries.max(1) {
+        if i > 0 {
+            std::thread::sleep(wait);
+        }
+        last = rename(tmp, fin);
+        if last.is_ok() {
+            return Ok(());
+        }
+    }
+    let copied = std::fs::copy(tmp, fin).map(|_| ());
+    let _ = std::fs::remove_file(tmp);
+    match copied {
+        Ok(()) => {
+            crate::log::note(&format!(
+                "files: {} replaced in place after the rename failed ({})",
+                fin.display(),
+                last.err().map_or_else(String::new, |e| e.to_string())
+            ));
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// `<path>.tmp`, beside the file.
 fn tmp_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
@@ -135,7 +184,7 @@ impl Files {
     pub fn open(&mut self, name: &str, write: bool, disposition: u32) -> Option<u32> {
         let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::SaveAtomicWrite);
         let harness = std::env::var_os("FFX_HARNESS").is_some();
-        self.open_with(name, write, disposition, fix && !harness)
+        self.open_with(name, write, disposition, atomic_wanted(fix, harness))
     }
 
     /// [`Files::open`] with the `save-atomic-write` fix as `atomic`.
@@ -303,18 +352,28 @@ impl Files {
     /// Closes a handle (unknown handles are fine: events, threads).
     ///
     /// A file written through a temporary file (`save-atomic-write`) is
-    /// flushed to disk and moved over the final file; if that fails the
-    /// temporary file is removed and the old file stays.
+    /// flushed to disk and moved over the final file ([`replace_file`]: the
+    /// rename retried for about 2 s, then a copy in place); if even that
+    /// fails the temporary file is removed and the old file stays.
     pub fn close(&mut self, h: u32) {
         let file = self.open.remove(&h);
         let Some((tmp, fin)) = self.atomic.remove(&h) else {
             return;
         };
         let synced = file.is_some_and(|f| f.sync_all().is_ok());
-        if !synced || std::fs::rename(&tmp, &fin).is_err() {
+        if !synced {
             let _ = std::fs::remove_file(&tmp);
             crate::log::note(&format!(
-                "files: {} not replaced; the old file is kept",
+                "files: {} not flushed; the old file is kept",
+                fin.display()
+            ));
+            return;
+        }
+        if let Err(e) = replace_file(&tmp, &fin, RENAME_TRIES, RENAME_WAIT, |a, b| {
+            std::fs::rename(a, b)
+        }) {
+            crate::log::note(&format!(
+                "files: {} not replaced ({e}); the old file is kept",
                 fin.display()
             ));
         }
@@ -450,6 +509,57 @@ mod tests {
         assert!(save.is_dir());
         assert!(!d.join("docs/ffx_001.tmp").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_blocked_rename_falls_back_to_a_copy_in_place() {
+        use std::time::Duration;
+        let d = saves_dir("atomic-copy");
+        let (tmp, fin) = (d.join("docs/ffx_001.tmp"), d.join("docs/ffx_001"));
+        std::fs::write(&fin, b"old save").unwrap();
+        std::fs::write(&tmp, b"new save").unwrap();
+        let mut calls = 0;
+        let r = replace_file(&tmp, &fin, 3, Duration::ZERO, |_, _| {
+            calls += 1;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(r.is_ok());
+        assert_eq!(calls, 3, "the rename is retried");
+        assert_eq!(std::fs::read(&fin).unwrap(), b"new save");
+        assert!(!tmp.exists());
+        // a rename that works on the third try needs no copy
+        std::fs::write(&tmp, b"third").unwrap();
+        let mut calls = 0;
+        let r = replace_file(&tmp, &fin, 5, Duration::ZERO, |a, b| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                std::fs::rename(a, b)
+            }
+        });
+        assert!(r.is_ok());
+        assert_eq!(calls, 3);
+        assert_eq!(std::fs::read(&fin).unwrap(), b"third");
+        assert!(!tmp.exists());
+        // neither works (the final path is a non-empty directory): an error
+        std::fs::write(&tmp, b"lost").unwrap();
+        std::fs::remove_file(&fin).unwrap();
+        std::fs::create_dir(&fin).unwrap();
+        std::fs::write(fin.join("x"), b"x").unwrap();
+        let r = replace_file(&tmp, &fin, 2, Duration::ZERO, |a, b| std::fs::rename(a, b));
+        assert!(r.is_err());
+        assert!(fin.is_dir());
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_harness_run_writes_in_place() {
+        assert!(atomic_wanted(true, false));
+        assert!(!atomic_wanted(true, true), "FFX_HARNESS set");
+        assert!(!atomic_wanted(false, false), "fix off");
+        assert!(!atomic_wanted(false, true));
     }
 
     #[test]

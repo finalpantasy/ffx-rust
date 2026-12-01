@@ -879,24 +879,47 @@ pub fn slot_for(connected: [bool; 4], logical: u32) -> Option<u32> {
         .nth(logical as usize)
 }
 
+/// How long a slot found empty is left alone before it is probed again:
+/// polling an empty `XInput` slot is slow on Windows, and the game polls
+/// every index at every frame.
+const EMPTY_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When each slot was last found empty (`None`: connected, or not probed).
+type EmptySince = [Option<std::time::Instant>; 4];
+
 /// The slot the platform is asked about for the game's index `user`:
 /// `user` itself without the fix (the original), else [`slot_for`] over the
-/// slots `connected` answers for, probed at each call and only as far as
-/// needed (a pad in slot 0 costs no more than the original's poll). `None`:
-/// no such pad.
-fn real_slot(fix: bool, user: u32, mut connected: impl FnMut(u32) -> bool) -> Option<u32> {
+/// slots `connected` answers for, probed only as far as needed (a pad in
+/// slot 0 costs no more than the original's poll). A slot found empty is
+/// not probed again for [`EMPTY_RECHECK`] (`empty`, read at `now`), so with
+/// no pad the fix costs less than the original's four polls; a pad plugged
+/// in is seen within that second. `None`: no such pad.
+fn real_slot(
+    fix: bool,
+    user: u32,
+    empty: &mut EmptySince,
+    now: std::time::Instant,
+    mut connected: impl FnMut(u32) -> bool,
+) -> Option<u32> {
     if !fix {
         return Some(user);
     }
     let mut mask = [false; 4];
     let mut seen = 0;
     for s in 0..XINPUT_SLOTS {
+        let i = s as usize;
+        if empty[i].is_some_and(|t| now.saturating_duration_since(t) < EMPTY_RECHECK) {
+            continue;
+        }
         if connected(s) {
-            mask[s as usize] = true;
+            empty[i] = None;
+            mask[i] = true;
             seen += 1;
             if seen > user {
                 break;
             }
+        } else {
+            empty[i] = Some(now);
         }
     }
     slot_for(mask, user)
@@ -904,8 +927,14 @@ fn real_slot(fix: bool, user: u32, mut connected: impl FnMut(u32) -> bool) -> Op
 
 /// [`real_slot`] against the platform's pads, with the fix's flag.
 fn platform_slot(user: u32) -> Option<u32> {
+    static EMPTY: std::sync::Mutex<EmptySince> = std::sync::Mutex::new([None; 4]);
     let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::XinputSlotOrder);
-    real_slot(fix, user, |s| platform::get().xinput_state(s).is_ok())
+    let mut empty = EMPTY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    real_slot(fix, user, &mut empty, std::time::Instant::now(), |s| {
+        platform::get().xinput_state(s).is_ok()
+    })
 }
 
 /// `XInputGetState(user, &state)`: the host's pad (`XINPUT_STATE`, 16
@@ -1091,9 +1120,10 @@ mod tests {
 
     #[test]
     fn real_slot_follows_the_connected_pad_with_the_fix() {
+        let now = std::time::Instant::now();
         let mut probed = Vec::new();
         let on = |present: [bool; 4], user, probed: &mut Vec<u32>| {
-            real_slot(true, user, |s| {
+            real_slot(true, user, &mut [None; 4], now, |s| {
                 probed.push(s);
                 present[s as usize]
             })
@@ -1110,13 +1140,60 @@ mod tests {
     }
 
     #[test]
+    fn real_slot_leaves_empty_slots_alone_for_a_second() {
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let mut empty = [None; 4];
+        let mut probes = 0;
+        // no pad, the game polls users 0 to 3: the first call probes all four
+        for user in 0..4 {
+            let got = real_slot(true, user, &mut empty, t0, |_| {
+                probes += 1;
+                false
+            });
+            assert_eq!(got, None);
+        }
+        assert_eq!(probes, 4, "one probe per slot, as many as the original");
+        // within the second: no probes at all
+        let soon = t0 + Duration::from_millis(900);
+        for user in 0..4 {
+            assert_eq!(
+                real_slot(true, user, &mut empty, soon, |_| {
+                    probes += 1;
+                    false
+                }),
+                None
+            );
+        }
+        assert_eq!(probes, 4, "empty slots are not probed again at once");
+        // a pad plugged into slot 2 is seen after the second
+        let later = t0 + Duration::from_millis(1100);
+        let got = real_slot(true, 0, &mut empty, later, |s| s == 2);
+        assert_eq!(got, Some(2));
+        // and a connected slot is probed at every call
+        let mut again = 0;
+        let got = real_slot(true, 0, &mut empty, later, |s| {
+            again += 1;
+            s == 2
+        });
+        assert_eq!(got, Some(2));
+        assert_eq!(again, 1, "slots 0 and 1 were just found empty");
+    }
+
+    #[test]
     fn real_slot_is_the_index_without_the_fix() {
         let mut probes = 0;
         for user in 0..4 {
-            let got = real_slot(false, user, |_| {
-                probes += 1;
-                true
-            });
+            let got = real_slot(
+                false,
+                user,
+                &mut [None; 4],
+                std::time::Instant::now(),
+                |_| {
+                    probes += 1;
+                    true
+                },
+            );
             assert_eq!(got, Some(user), "the original passes the index on");
         }
         assert_eq!(probes, 0, "no probing without the fix");
