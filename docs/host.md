@@ -2730,38 +2730,56 @@ python3 -I tools/release-files.py check DIR [--target T] [--dev] [--without-stea
 A line in a run's log is not a port bug until the original machine code
 is shown to stay quiet on the same data. The check is a state taken from
 the run, rebuilt in the oracle (`docs/porting.md`) and run through the
-original and the port.
+original and the port, and the data itself read from the file.
 
 `Failed to find data block/vertex stream to satisfy RDT Color for stream 2`
 (`PRendererBase::populateContextParameterCaptureBufferWithStreams`,
 `0x005b94b0`, format at `0x00b36800`): the save in slot 35 (map 96, story
-333) logged it about 1,500 times in 10 s, no other save in the 2026-11-30
-sweep did. A dump of the failing call (2026-12-01) showed one mesh, the
-node `124Shape` (`FBXASC04924Shape` in the file), with a Vertex and a
-Normal data block and nothing else, drawn with a material whose stream
-table is Vertex, Normal, Color, ST. No named inputs, no second source. The
-function walks the streams in order, finds no item for key `Color` and
-returns 0x13; its caller drops the draw. So the mesh is never drawn, and
-the screenshots of the same spot before and after agree to the animation
-noise (mean absolute difference 1.0 of 255 between runs, 1.2 to 1.5
-between two shots of one run).
+333, level `/map/klyt/klyt05/`) logged it about 1,500 times in 10 s, no
+other save in the 2026-11-30 sweep did. A dump of the failing call
+(2026-12-01) showed one mesh, the node `124Shape` (`FBXASC04924Shape` in
+the file), with a Vertex and a Normal data block and nothing else, drawn
+with a material whose stream table is Vertex, Normal, Color, ST. No named
+inputs, no second source. The function walks the streams in order, finds
+no item for key `Color` and returns 0x13; its caller drops the draw.
 
-The original takes the same path: the oracle test
-`populate_with_streams_matches_the_original` (`missing_color_block`) builds
-that layout and runs the original's machine code and the port over it; both
-return 0x13 and print the warning once per call with `Color` and 2. The
-original prints it on every call, which is on every draw of the mesh. On the
-PC the line goes to `PhyrePrintf`, so a player never sees it. The block list is what
-the loader built from the map's file; no other mesh of the map warned in the
-run, so a loader fault that dropped streams would have to hit this mesh alone
-(the file itself was not read for this, so that stays unproven).
+The file agrees with the loader's block list. `ffx phyre dump
+ffx_data/gamedata/ps3data/map/klyt/klyt05/mdl/d3d11/klyt05.dae.phyre`
+(2026-12-01): `PMeshInstance` #23 (`m_name` `FBXASC04924Shape`) is `PMesh`
+#23, which has the single `PMeshSegment` #179, and that segment's
+`m_vertexData` is two `PDataBlock`s, #1202 and #1203 (125 vertices, stride
+12), whose `PVertexStream`s are `Vertex` and `Normal`. Of the file's 180
+segments it is the only one with fewer than six blocks (51 have six, 128
+have seven: Vertex, Normal, ST, Tangent, Binormal and one or two Color).
+The data the original's loader reads has no Color or ST block for this
+mesh, so no loader fault is involved, and the original's function on this
+layout returns 0x13 (below).
 
-The port prints the warning once per mesh (the geometry's input entry) and
-stream (`ffx_prender::p6_targets` `first_warning`, 256 pairs, then the list
-starts over). The return value is the original's. The oracle test calls
-`forget_stream_warnings()` before each comparison, since the original warns
-every time, and checks that the second call on one mesh is quiet and another
-mesh is warned about.
+What stays unchecked: the original was not run on this save, so that it
+does not draw the mesh (and the screenshots of the same spot before and
+after the port's change agree to the animation noise, mean absolute
+difference 1.0 of 255 between runs, 1.2 to 1.5 between two shots of one
+run) follows from its machine code on this layout, not from a run. Whether
+the original's `PhyrePrintf` (`0x004352f0`) shows the line to a player was
+not checked either.
+
+The oracle test `populate_with_streams_matches_the_original`
+(`missing_color_block`) builds the layout above and runs the original's
+machine code and the port over it; both return 0x13 and print the warning
+with `Color` and 2. Its control, the same layout with Color and ST blocks
+added, returns 0 on both with no warning. The original prints the warning
+on every call, which is on every draw of the mesh.
+
+The port prints it on the 1st, 4th, 16th, 64th, ... call for a mesh (the
+geometry's input entry) and stream (`ffx_prender::p6_targets`
+`warning_due`; the 256 newest pairs are kept), not once for good: a guest
+address reused after a map change, or a new fault at an address that
+warned before, shows again within a few calls. The return value is the
+original's. The oracle test calls `forget_stream_warnings()` before each
+comparison, since the original warns every time, checks the 2nd, 3rd, 5th
+to 15th calls are quiet and the 4th and 16th are not, and that another mesh
+is warned about at once. It holds a mutex for its run, because the warned
+list is process-wide.
 
 ## Status (2026-10-29, the device round)
 
