@@ -108,6 +108,155 @@ pub fn keyboard(
     (0, Some(state))
 }
 
+/// What the input path tells the player's log (`log::note_always`): each
+/// decision once, a change of a result when it changes, all capped, so a
+/// run that has no working keyboard or pad says why.
+pub(crate) mod trace {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+
+    /// A note per key at most this many times.
+    const CAP: u32 = 12;
+
+    struct State {
+        last: HashMap<String, (i64, u32)>,
+        keys: HashSet<usize>,
+        presses: u32,
+        window_keys: HashSet<u32>,
+        kb_ok: u64,
+        kb_failed: u64,
+        pad_polls: u64,
+        pad_packets: u64,
+        pad_last: u32,
+        summaries: u32,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
+        let mut g = STATE.lock().ok()?;
+        let s = g.get_or_insert_with(|| State {
+            last: HashMap::new(),
+            keys: HashSet::new(),
+            presses: 0,
+            window_keys: HashSet::new(),
+            kb_ok: 0,
+            kb_failed: 0,
+            pad_polls: 0,
+            pad_packets: 0,
+            pad_last: 0,
+            summaries: 0,
+        });
+        Some(f(s))
+    }
+
+    /// Notes `text` when `value` is not what `key` last had (the first time
+    /// included), at most [`CAP`] times per key.
+    pub fn changed(key: &str, value: i64, text: impl FnOnce() -> String) {
+        let say = with(|s| {
+            let e = s.last.entry(key.to_owned()).or_insert((i64::MIN, 0));
+            if e.0 == value || e.1 >= CAP {
+                return false;
+            }
+            *e = (value, e.1 + 1);
+            true
+        })
+        .unwrap_or(false);
+        if say {
+            crate::log::note_always(&format!("input: {}", text()));
+        }
+    }
+
+    /// The window's activation (`WM_ACTIVATE`): each change, the first
+    /// few times.
+    pub fn activation(window: u32, state: u32) {
+        changed("activate", i64::from(state), || {
+            let what = match state {
+                0 => "inactive",
+                1 => "active",
+                2 => "active by a click",
+                _ => "unknown",
+            };
+            format!("window {window:#x} WM_ACTIVATE: {what}")
+        });
+    }
+
+    /// A key the game's window got as a message (`WM_KEYDOWN`), each virtual
+    /// key noted the first time, 64 at most: the route the keys of the
+    /// mod window and the window's own handling take, not the game's
+    /// (`DirectInput`).
+    pub fn window_key(vk: u32) {
+        let new = with(|s| s.window_keys.insert(vk) && s.window_keys.len() <= 64).unwrap_or(false);
+        if new {
+            crate::log::note_always(&format!(
+                "input: window message: key {vk:#04x} down for the first time"
+            ));
+        }
+    }
+
+    /// One keyboard poll's outcome; every 1,200th poll (about 20 s at 60
+    /// updates a second) a summary line, 30 at most, with `context`.
+    pub fn keyboard_polled(ok: bool, context: impl FnOnce() -> String) {
+        let line = with(|s| {
+            if ok {
+                s.kb_ok += 1;
+            } else {
+                s.kb_failed += 1;
+            }
+            let n = s.kb_ok + s.kb_failed;
+            if n % 1200 != 0 || s.summaries >= 30 {
+                return None;
+            }
+            s.summaries += 1;
+            Some(format!(
+                "input: summary after {n} keyboard polls: {} ok, {} failed, {} distinct keys seen down, {} pad polls with {} state changes; {}",
+                s.kb_ok,
+                s.kb_failed,
+                s.keys.len(),
+                s.pad_polls,
+                s.pad_packets,
+                context()
+            ))
+        })
+        .flatten();
+        if let Some(line) = line {
+            crate::log::note_always(&line);
+        }
+    }
+
+    /// One `XInputGetState` that found a pad, with its packet number.
+    pub fn pad_polled(packet: u32) {
+        let _ = with(|s| {
+            s.pad_polls += 1;
+            if packet != s.pad_last {
+                s.pad_last = packet;
+                s.pad_packets += 1;
+            }
+        });
+    }
+
+    /// The keys a keyboard state has down: each key is noted the first
+    /// time it is seen (its `DIK_*` code), 64 at most.
+    pub fn keys(state: &[u8]) {
+        let new: Vec<usize> = with(|s| {
+            let mut new = Vec::new();
+            for (i, &b) in state.iter().enumerate() {
+                if b & 0x80 != 0 && s.keys.insert(i) && s.keys.len() <= 64 {
+                    new.push(i);
+                }
+            }
+            s.presses += u32::try_from(new.len()).unwrap_or(0);
+            new
+        })
+        .unwrap_or_default();
+        for k in new {
+            crate::log::note_always(&format!(
+                "input: keyboard key {k:#04x} down for the first time"
+            ));
+        }
+    }
+}
+
 /// The game's `DIDATAFORMAT` (32-bit: size, object size, flags, data
 /// size, object count, objects; each object 16 bytes: `pguid`, offset,
 /// type, flags).
@@ -200,10 +349,40 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
     let mut mem = e.mem();
     let r = match name {
         "SetDataFormat" => {
-            let f = read_format(&mem, a[1])?;
-            host.input_set_format(dev, &f)?
+            let Some(f) = read_format(&mem, a[1]) else {
+                trace::changed(&format!("fmt{dev}"), -1, || {
+                    format!(
+                        "device {dev:#x} SetDataFormat: the game's format at {:#x} is unreadable",
+                        a[1]
+                    )
+                });
+                return None;
+            };
+            let r = host.input_set_format(dev, &f)?;
+            trace::changed(&format!("fmt{dev}"), i64::from(r), || {
+                format!(
+                    "device {dev:#x} SetDataFormat: {} objects, {} bytes, flags {:#x}: {:#x}",
+                    f.objects.len(),
+                    f.data_size,
+                    f.flags,
+                    hr(r)
+                )
+            });
+            r
         }
-        "SetCooperativeLevel" => host.input_set_cooperative_level(dev, a[1], a[2])?,
+        "SetCooperativeLevel" => {
+            let r = host.input_set_cooperative_level(dev, a[1], a[2])?;
+            trace::changed(&format!("coop{dev}"), i64::from(r), || {
+                format!(
+                    "device {dev:#x} SetCooperativeLevel(window {:#x}, flags {:#x}): {:#x}; {}",
+                    a[1],
+                    a[2],
+                    hr(r),
+                    host.input_context(a[1])
+                )
+            });
+            r
+        }
         "SetProperty" | "GetProperty" => {
             if a[2] == 0 {
                 return Some(0x8007_0057);
@@ -224,13 +403,44 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
             }
             r
         }
-        "Acquire" | "Unacquire" | "Poll" => host.input_call(dev, call_of(name))?,
+        "Acquire" | "Unacquire" | "Poll" => {
+            let r = host.input_call(dev, call_of(name))?;
+            if name != "Poll" {
+                trace::changed(&format!("{name}{dev}"), i64::from(r), || {
+                    format!(
+                        "device {dev:#x} {name}: {:#x}; {}",
+                        hr(r),
+                        host.input_context(0)
+                    )
+                });
+            }
+            r
+        }
         "GetDeviceState" => {
             let size = a[1].min(4096) as usize;
             let state = host.input_state(dev, size)?;
             if size == 256 {
                 let mut held = [0u8; 256];
                 crate::harness::keyboard_state(&mut held);
+                match &state {
+                    Ok(s) => {
+                        trace::changed(&format!("kb{dev}"), 0, || {
+                            format!("keyboard {dev:#x} GetDeviceState: ok")
+                        });
+                        trace::keys(s);
+                        trace::keyboard_polled(true, || host.input_context(0));
+                    }
+                    Err(r) => {
+                        trace::changed(&format!("kb{dev}"), i64::from(*r), || {
+                            format!(
+                                "keyboard {dev:#x} GetDeviceState failed: {:#x}; {}",
+                                hr(*r),
+                                host.input_context(0)
+                            )
+                        });
+                        trace::keyboard_polled(false, || host.input_context(0));
+                    }
+                }
                 let (r, mut out) =
                     keyboard(Some(state.as_deref().map_err(|&r| r)), &held, harness());
                 // the mods' window types into a text field: the game reads
@@ -245,6 +455,18 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
                 }
                 r
             } else {
+                let key = format!("state{dev}");
+                match &state {
+                    Ok(_) => trace::changed(&key, 0, || {
+                        format!("device {dev:#x} GetDeviceState ({size} bytes): ok")
+                    }),
+                    Err(r) => trace::changed(&key, i64::from(*r), || {
+                        format!(
+                            "device {dev:#x} GetDeviceState ({size} bytes) failed: {:#x}",
+                            hr(*r)
+                        )
+                    }),
+                }
                 match state {
                     Ok(s) => {
                         if a[2] != 0 {
@@ -317,15 +539,15 @@ pub fn create_device(handle: u32, guid: u128) -> Result<(), u32> {
     }
     match platform::get().input_open(handle, guid) {
         Ok(name) => {
-            crate::log::note(&format!(
-                "input: {name} {} on the host's DirectInput",
+            crate::log::note_always(&format!(
+                "input: device {handle:#x} {name} {} on the host's DirectInput",
                 crate::com::iid_text(guid)
             ));
             Ok(())
         }
         Err(r) => {
-            crate::log::note(&format!(
-                "input: no host device for {}: {:#x}",
+            crate::log::note_always(&format!(
+                "input: device {handle:#x}: no host device for {}: {:#x}",
                 crate::com::iid_text(guid),
                 hr(r)
             ));
@@ -367,7 +589,27 @@ pub fn controllers(class: u32, flags: u32) -> Vec<Vec<u8>> {
     if !real() || (class != 0 && class != CLASS_GAME_CONTROLLERS) {
         return Vec::new();
     }
-    platform::get().input_controllers(flags)
+    let pads = platform::get().input_controllers(flags);
+    trace::changed("enum", i64::try_from(pads.len()).unwrap_or(0), || {
+        let list: Vec<String> = pads
+            .iter()
+            .map(|p| {
+                let w = |at: usize| u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
+                format!(
+                    "type {:#x} vendor {:#06x} product {:#06x}",
+                    w(0x24) & 0xff,
+                    w(0x14) & 0xffff,
+                    w(0x14) >> 16
+                )
+            })
+            .collect();
+        format!(
+            "EnumDevices(class {class}, flags {flags:#x}) offers {} game controllers: {}",
+            pads.len(),
+            list.join("; ")
+        )
+    });
+    pads
 }
 
 /// `IDirectInputDevice8A::EnumObjects(this, callback, ref, flags)`: the
@@ -405,7 +647,30 @@ pub fn xinput_get_state(e: &mut Exec, args: &Args) -> Ret {
     if !real() {
         return Ret::eax(NOT_CONNECTED);
     }
-    match platform::get().xinput_state(a(args, 0)) {
+    let user = a(args, 0);
+    let result = platform::get().xinput_state(user);
+    trace::changed(
+        &format!("xinput{user}"),
+        result.as_ref().map_or_else(|&r| i64::from(r), |_| 0),
+        || match &result {
+            Ok(_) => format!("XInputGetState({user}): connected"),
+            Err(r) => format!("XInputGetState({user}): {r}"),
+        },
+    );
+    if let Ok(s) = &result {
+        trace::pad_polled(u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+        // the pad's buttons: each new combination, a few
+        let buttons = i64::from(u16::from_le_bytes([s[4], s[5]]));
+        let far =
+            |at: usize| i64::from(i16::from_le_bytes([s[at], s[at + 1]]).unsigned_abs() > 8000);
+        let sticks = far(8) | far(10) << 1;
+        trace::changed(&format!("xbuttons{user}"), buttons | sticks << 16, || {
+            format!(
+                "XInputGetState({user}): buttons {buttons:#06x}, left stick off centre bits {sticks}"
+            )
+        });
+    }
+    match result {
         Ok(state) => {
             if a(args, 1) != 0 {
                 e.mem().write_bytes(a(args, 1), &state);
@@ -443,10 +708,19 @@ fn is_xinput_device(e: &mut Exec, args: &Args) -> Ret {
     } else {
         e.mem().read::<u32>(guid)
     };
-    let yes = data1 != 0
-        && platform::get()
-            .xinput_ids()
-            .contains(&(data1 & 0xffff, data1 >> 16));
+    let ids = platform::get().xinput_ids();
+    let yes = data1 != 0 && ids.contains(&(data1 & 0xffff, data1 >> 16));
+    trace::changed(&format!("isx{data1:08x}"), i64::from(yes), || {
+        format!(
+            "Input_IsXInputDevice(vendor {:#06x}, product {:#06x}) -> {yes}; the host's XInput devices: {}",
+            data1 & 0xffff,
+            data1 >> 16,
+            ids.iter()
+                .map(|(v, p)| format!("{v:#06x}/{p:#06x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    });
     Ret::eax(u32::from(yes))
 }
 
@@ -533,6 +807,36 @@ mod tests {
         // no real device (the stand-in): the test's keys, as before
         let (hr, out) = keyboard(None, &held, false);
         assert_eq!((hr, out.unwrap()), (0, held.to_vec()));
+    }
+
+    #[test]
+    fn the_input_notes_say_each_change_once_and_stop_at_the_cap() {
+        let said = |text: &str| {
+            crate::log::notes()
+                .iter()
+                .filter(|n| n.ends_with(text))
+                .count()
+        };
+        trace::changed("test-change", 1, || "test-change one".into());
+        trace::changed("test-change", 1, || "test-change one".into());
+        trace::changed("test-change", 2, || "test-change two".into());
+        trace::changed("test-change", 1, || "test-change one".into());
+        assert_eq!(said("test-change one"), 2);
+        assert_eq!(said("test-change two"), 1);
+        for v in 0..40 {
+            trace::changed("test-cap", v, || format!("test-cap {v}"));
+        }
+        let capped = crate::log::notes()
+            .iter()
+            .filter(|n| n.contains("input: test-cap "))
+            .count();
+        assert_eq!(capped, 12);
+        // a key is noted the first time it is down
+        let mut state = [0u8; 256];
+        state[0x2e] = 0x80;
+        trace::keys(&state);
+        trace::keys(&state);
+        assert_eq!(said("keyboard key 0x2e down for the first time"), 1);
     }
 
     #[test]

@@ -183,6 +183,12 @@ unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_SIZE | WM_ACTIVATE | WM_CLOSE => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 32-bit words
             let m = [hwnd_u32(h), msg, w as u32, l as u32];
+            if msg == WM_ACTIVATE {
+                // WA_INACTIVE 0, WA_ACTIVE 1, WA_CLICKACTIVE 2 (the keyboard
+                // reads while the window is active: the input notes)
+                let state = w & 0xffff;
+                crate::input::trace::activation(hwnd_u32(h), state as u32);
+            }
             SENT.with(|q| q.borrow_mut().push_back(m));
             if msg == WM_CLOSE {
                 return 0;
@@ -612,6 +618,10 @@ impl Platform for WindowsPlatform {
         set: bool,
     ) -> Option<i32> {
         input::property(handle, prop, data, set)
+    }
+
+    fn input_context(&self, window: u32) -> String {
+        input::context(window)
     }
 
     fn input_call(&self, handle: u32, call: DeviceCall) -> Option<i32> {

@@ -343,6 +343,11 @@ pub trait Platform: Send + Sync {
     ) -> Option<i32>;
     /// `Acquire`, `Unacquire`, `Poll`.
     fn input_call(&self, handle: u32, call: DeviceCall) -> Option<i32>;
+    /// Where the window and the foreground stand, for the input notes
+    /// (`window` 0: the game's last window; empty where it means nothing).
+    fn input_context(&self, _window: u32) -> String {
+        String::new()
+    }
     /// `GetDeviceState(size)`: the state, or the `HRESULT`.
     fn input_state(&self, handle: u32, size: usize) -> Option<Result<Vec<u8>, i32>>;
     /// `GetDeviceData(flags, max)`: buffered items (offset, data, time

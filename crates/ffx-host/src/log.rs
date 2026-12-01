@@ -102,6 +102,16 @@ pub fn note(line: &str) {
     }
 }
 
+/// An input note: a note that also reaches stderr without
+/// `FFX_HOST_NOTES`, so a player's log tells what the devices did (each
+/// caller prints once or a few times).
+pub fn note_always(line: &str) {
+    if std::env::var_os("FFX_HOST_NOTES").is_none() {
+        eprintln!("{line}");
+    }
+    note(line);
+}
+
 /// The hook's log line, as a note: what `crates/ffx-hook` code compiled
 /// into this crate (`audio::device`, the hook's `rust_audio_out.rs`) logs.
 pub fn log(line: &str) {
