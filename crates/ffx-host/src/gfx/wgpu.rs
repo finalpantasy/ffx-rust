@@ -651,6 +651,12 @@ impl Wgpu {
         *self.intern.entry((kind, desc.to_vec())).or_insert(next)
     }
 
+    /// The logical client size of this windowed swap chain, when opted in.
+    fn fixed_client_size(&self) -> Option<(u32, u32)> {
+        self.window.as_ref()?;
+        crate::window::fixed_client_size(SwapChainDesc(self.swap_desc).window())
+    }
+
     /// Makes the device (and the surface on the platform's window).
     fn open(&mut self, desc: &SwapChainDesc) -> Result<(), String> {
         let backends = present::backends();
@@ -741,8 +747,11 @@ impl Wgpu {
             desc.height(),
             desc.format()
         ));
+        let mut present = present::State::new(instance, &device);
+        present.aspect_fit =
+            self.window.is_some() && crate::window::fixed_client_size(desc.window()).is_some();
         self.dev = Some(Dev {
-            present: present::State::new(instance, &device),
+            present,
             adapter,
             device,
             queue,
@@ -3240,6 +3249,16 @@ impl Wgpu {
         let (Some(surface), Some((_, pipeline, bgl, sampler))) = (&dev.surface, &dev.blit) else {
             return;
         };
+        let fit = if dev.present.aspect_fit {
+            dev.config.as_ref().and_then(|config| {
+                super::present_viewport::Viewport::fit(
+                    (back.width(), back.height()),
+                    (config.width, config.height),
+                )
+            })
+        } else {
+            None
+        };
         let frame = match surface.get_current_texture() {
             w::CurrentSurfaceTexture::Success(t) | w::CurrentSurfaceTexture::Suboptimal(t) => t,
             w::CurrentSurfaceTexture::Outdated => return self.surface_stale(false),
@@ -3292,6 +3311,9 @@ impl Wgpu {
             });
             rp.set_pipeline(pipeline);
             rp.set_bind_group(0, &bg, &[]);
+            if let Some(fit) = fit {
+                rp.set_viewport(fit.x, fit.y, fit.width, fit.height, 0.0, 1.0);
+            }
             rp.draw(0..3, 0..1);
         }
         dev.queue.submit([enc.finish()]);
@@ -3486,6 +3508,33 @@ fn put(out: &mut [u8], at: usize, b: &[u8]) {
     out[at..at + n].copy_from_slice(&b[..n]);
 }
 
+/// Resolves a windowed swap-chain resize. Zero-sized requests on a
+/// minimized window leave the existing buffer in place.
+fn windowed_resize_extent(
+    requested: (u32, u32),
+    surface: (u32, u32),
+    fixed: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if (surface.0 == 0 || surface.1 == 0)
+        && (requested.0 == 0 || requested.1 == 0)
+        && fixed.is_some()
+    {
+        return None;
+    }
+    let (fallback_w, fallback_h) = fixed.unwrap_or(surface);
+    let w = if requested.0 == 0 {
+        fallback_w
+    } else {
+        requested.0
+    };
+    let h = if requested.1 == 0 {
+        fallback_h
+    } else {
+        requested.1
+    };
+    (w != 0 && h != 0).then_some((w, h))
+}
+
 impl Backend for Wgpu {
     fn name(&self) -> &'static str {
         "wgpu"
@@ -3497,6 +3546,7 @@ impl Backend for Wgpu {
         if let Some(dev) = &mut self.dev {
             dev.config = None;
             dev.present.caps = None;
+            dev.present.aspect_fit = false;
             if let Some(surface) = dev.surface.take() {
                 drop(surface);
                 crate::log::note("gfx wgpu: detached the game's window surface");
@@ -3526,7 +3576,9 @@ impl Backend for Wgpu {
         let sc = SwapChainDesc(self.swap_desc);
         let mut d = sc.back_buffer();
         if d[0] == 0 || d[1] == 0 {
-            let (ww, wh) = self.window.as_ref().map_or((1920, 1080), |w| w.size());
+            let (ww, wh) = self
+                .fixed_client_size()
+                .unwrap_or_else(|| self.window.as_ref().map_or((1920, 1080), |w| w.size()));
             d[0] = if ww == 0 { 1920 } else { ww };
             d[1] = if wh == 0 { 1080 } else { wh };
         }
@@ -3549,13 +3601,12 @@ impl Backend for Wgpu {
         format: u32,
     ) -> Option<(u32, u32)> {
         // offscreen (traces, headless): the buffer stays as it is
-        let (ww, wh) = self.window.as_ref()?.size();
-        let w = if width == 0 { ww } else { width };
-        let h = if height == 0 { wh } else { height };
-        if w == 0 || h == 0 {
+        let physical = self.window.as_ref()?.size();
+        let fixed = self.fixed_client_size();
+        let Some((w, h)) = windowed_resize_extent((width, height), physical, fixed) else {
             // minimised: keep the buffer (DXGI keeps a size of at least 1)
             return Some((self.swap_desc[0], self.swap_desc[1]));
-        }
+        };
         self.swap_desc[0] = w;
         self.swap_desc[1] = h;
         if format != 0 {
@@ -3566,6 +3617,9 @@ impl Backend for Wgpu {
         if id == self.back_buffer {
             self.objects.remove(&id);
             self.back = None;
+        }
+        if fixed.is_some() {
+            crate::window::update_fixed_client_size(SwapChainDesc(self.swap_desc).window(), (w, h));
         }
         Some((w, h))
     }
@@ -3845,6 +3899,10 @@ impl Backend for Wgpu {
         self.back.as_ref().map(|t| (t.width(), t.height()))
     }
 
+    fn preserves_present_aspect(&self) -> bool {
+        self.dev.as_ref().is_some_and(|dev| dev.present.aspect_fit)
+    }
+
     fn back_buffer_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         let back = self.back.clone()?;
         let format = back.format();
@@ -3906,6 +3964,25 @@ impl Backend for Wgpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windowed_resize_policy_keeps_fixed_extent_and_minimized_buffer() {
+        let fixed = Some((3840, 2160));
+        assert_eq!(
+            windowed_resize_extent((0, 0), (1280, 720), fixed),
+            Some((3840, 2160))
+        );
+        assert_eq!(
+            windowed_resize_extent((800, 0), (1280, 720), fixed),
+            Some((800, 2160))
+        );
+        assert_eq!(windowed_resize_extent((800, 0), (0, 0), fixed), None);
+        assert_eq!(windowed_resize_extent((0, 0), (0, 0), fixed), None);
+        assert_eq!(
+            windowed_resize_extent((0, 0), (1280, 720), None),
+            Some((1280, 720))
+        );
+    }
 
     /// A device on any adapter (lavapipe on a machine without a GPU);
     /// `None` skips the test where there is none.
