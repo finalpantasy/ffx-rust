@@ -944,6 +944,10 @@ fn texture_subs(dims: u8, d: &[u32]) -> Vec<(u32, u32, u32)> {
     out
 }
 
+/// How often the game read an immutable buffer the layer keeps no copy of
+/// (`CopyResource` from it, `Map`): the harness's `heap` (`uncopied`).
+static UNCOPIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// A buffer's description and its bytes now (its arena copy).
 fn buffer_now(
     mem: &impl ffx_bridge::Mem,
@@ -1149,6 +1153,48 @@ impl Gfx {
         !self.config.no_record
     }
 
+    /// What the layer holds, for statistics (the harness's `heap`): its
+    /// tables' sizes, the COM objects ever made and those still
+    /// referenced, and the arena copies (count and bytes) of resources
+    /// still referenced (`copies`) and released (`dead`), of both the
+    /// immutable buffers' (`imm`), and how often the game read an
+    /// immutable buffer kept without one (`uncopied`).
+    #[must_use]
+    pub fn held(&self) -> String {
+        let (objects, live) = self.com.counts();
+        // (count, bytes) of copies: live, dead, immutable buffers'
+        let mut c = [(0u32, 0u64); 3];
+        let mut seen = 0usize;
+        for (id, r) in &self.resources {
+            seen += r.seen.len();
+            if r.copy == 0 {
+                continue;
+            }
+            let dead = self.com.get(*id).is_some_and(|o| o.refs == 0);
+            let immutable = r.dims == 0 && r.desc.get(1) == Some(&1);
+            for (i, on) in [!dead, dead, immutable].into_iter().enumerate() {
+                if on {
+                    c[i].0 += 1;
+                    c[i].1 += u64::from(r.size.max(16));
+                }
+            }
+        }
+        format!(
+            "resources {} views {} descs {} objects {objects} live {live} copies {} copy_bytes {} \
+             dead {} dead_bytes {} imm {} imm_bytes {} seen_bytes {seen} uncopied {}",
+            self.resources.len(),
+            self.views.len(),
+            self.descs.len(),
+            c[0].0,
+            c[0].1,
+            c[1].0,
+            c[1].1,
+            c[2].0,
+            c[2].1,
+            UNCOPIED.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// Hands `h` out through `out` with a reference (`GetDevice`,
     /// `GetImmediateContext`, ...).
     fn hand_out(&mut self, e: &Exec, h: u32, out: u32) -> u32 {
@@ -1242,6 +1288,15 @@ impl Gfx {
         (S_OK, h)
     }
 
+    /// Takes back the object [`Gfx::make`] made at `h` when the heap has no
+    /// room for its copy: `E_OUTOFMEMORY`, no object through `out`.
+    fn unmake(&mut self, e: &Exec, h: u32, out: u32) -> u32 {
+        self.backend.release(h);
+        self.com.release(h);
+        e.mem().write(out, 0u32);
+        E_OUTOFMEMORY
+    }
+
     /// `CreateBuffer(this, desc, init, out)`.
     fn create_buffer(&mut self, e: &Exec, a: &[u32]) -> u32 {
         let mem = e.mem();
@@ -1256,8 +1311,18 @@ impl Gfx {
         };
         let (hr, h) = self.make(e, class::BUFFER, &what, a[3]);
         if h != 0 {
-            let copy = e.alloc(desc[0].max(16));
-            if let Some(b) = &init {
+            // an immutable buffer (`D3D11_USAGE_IMMUTABLE`) can be neither
+            // mapped nor updated: its bytes are the back end's, and the
+            // layer keeps its own only for the recording or a gate
+            // capture's snapshots (w4-heap: nothing gave these copies
+            // back, and every map change left its models' in the heap)
+            let keep = desc[1] != 1 || !self.config.no_record || self.gate.is_some();
+            let copy = if keep { e.alloc(desc[0].max(16)) } else { 0 };
+            if keep && copy == 0 {
+                // the heap is full: no buffer
+                return self.unmake(e, h, a[3]);
+            }
+            if let Some(b) = init.as_ref().filter(|_| keep) {
                 e.mem().write_bytes(copy, b);
             }
             let cb = desc[2] & 0x4 != 0;
@@ -1269,7 +1334,7 @@ impl Gfx {
                     subs: vec![(0, desc[0], desc[0], desc[0])],
                     copy,
                     size: desc[0],
-                    seen: if cb {
+                    seen: if cb || !keep {
                         Vec::new()
                     } else {
                         init.clone().unwrap_or_default()
@@ -1357,6 +1422,10 @@ impl Gfx {
             };
             if r.desc.get(usage).is_some_and(|&u| u >= 2) {
                 r.copy = e.alloc(size.max(16));
+                if r.copy == 0 {
+                    // the heap is full: no texture
+                    return self.unmake(e, h, a[3]);
+                }
                 let mut mem = e.mem();
                 for (i, (pitch, slice, data)) in init.iter().enumerate() {
                     let (off, row, rslice, _) = r.subs[i];
@@ -1692,6 +1761,11 @@ impl Gfx {
             r.copy = e.alloc(r.size.max(16));
             if r.copy == 0 {
                 return E_OUTOFMEMORY;
+            }
+            // D3D11 refuses to map an immutable buffer; counted, since
+            // the layer no longer has its bytes ([`Gfx::create_buffer`])
+            if r.dims == 0 {
+                UNCOPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         let Some(&(off, row, slice, size)) = r.subs.get(sub as usize) else {
@@ -2631,6 +2705,21 @@ impl Gfx {
         if d.copy != 0 && s.copy != 0 {
             let data = bytes(&e.mem(), s.copy, s.size.min(d.size));
             e.mem().write_bytes(d.copy, &data);
+        } else if d.copy != 0 && s.dims == 0 {
+            // from an immutable buffer the layer keeps no copy of
+            // ([`Gfx::create_buffer`]): what the back end holds
+            let (to, n) = (d.copy, s.size.min(d.size));
+            let mut data = vec![0u8; n as usize];
+            let read = self.backend.read(src, 0, 0, &mut data);
+            if read {
+                e.mem().write_bytes(to, &data);
+            }
+            if UNCOPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                crate::log::note(&format!(
+                    "gfx: CopyResource from immutable buffer {src:#x}, kept without a copy \
+                     (read from the back end: {read})"
+                ));
+            }
         }
     }
 }
@@ -2993,6 +3082,68 @@ mod tests {
         g.update(&e, &[g.context, fixed, 0, 0, at, 0, 0]);
         assert_eq!(updates(&g).len(), 1);
         drop(rx);
+    }
+
+    /// w4-heap (2026-11-30): every `CreateBuffer` took a copy of the
+    /// buffer from the game's heap and nothing gave it back, so each map
+    /// change left its models' vertex and index buffers there. An
+    /// immutable buffer now has no copy unless the recording or a gate
+    /// store reads it: creating and releasing one moves the heap by its
+    /// COM block alone. Other buffers keep theirs, with the first bytes.
+    /// Needs `FFX_GAME_DIR` (the arena of a booted image).
+    #[test]
+    fn an_immutable_buffer_takes_no_heap_for_its_bytes() {
+        const SIZE: u32 = 0x1_0010;
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        for gate in [false, true] {
+            let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+            let config = Config {
+                backend: Choice::Null,
+                no_record: true,
+                gate,
+                ..Config::default()
+            };
+            let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+            let at = e.alloc(64);
+            let init = e.alloc(SIZE);
+            e.mem().write_bytes(init, &vec![7u8; SIZE as usize]);
+            e.mem().write(at + 24, [init, 0u32, 0]);
+            let used = || e.shared().heap.lock().unwrap().stats().0;
+            let make = |g: &mut Gfx, usage: u32| -> u32 {
+                e.mem().write(at, [SIZE, usage, 1, 0, 0, 0]);
+                assert_eq!(g.create_buffer(&e, &[g.device, at, at + 24, at + 40]), S_OK);
+                e.mem().read(at + 40)
+            };
+            let before = used();
+            let fixed = make(&mut g, 1);
+            let r = &g.resources[&fixed];
+            if gate {
+                // a gate capture snapshots it: the copy stays
+                assert!(used() - before >= SIZE);
+                assert_eq!(bytes(&e.mem(), r.copy, SIZE), vec![7u8; SIZE as usize]);
+                continue;
+            }
+            assert_eq!((r.copy, r.seen.len()), (0, 0));
+            // its COM object's block at most
+            assert!(used() - before <= 32, "{}", used() - before);
+            // a default buffer: its copy, with the first bytes
+            let plain = make(&mut g, 0);
+            let copy = g.resources[&plain].copy;
+            assert!(used() - before >= SIZE);
+            assert_eq!(bytes(&e.mem(), copy, SIZE), vec![7u8; SIZE as usize]);
+            // copying from the immutable one leaves that copy alone here
+            // (the null device has nothing to read) and writes nowhere else
+            let before = used();
+            e.mem().write_bytes(copy, &[9u8; 16]);
+            g.copy_contents(&e, plain, fixed);
+            assert_eq!(bytes(&e.mem(), copy, 16), vec![9u8; 16]);
+            assert_eq!(g.release(fixed), 0);
+            assert_eq!(used(), before);
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@
 //! | `pad`, `press` | the buttons the clock's `Input_KeyHeld` wrapper answers for |
 //! | `shot <path>` | the back buffer of the update the main thread stands after, as a 32-bit BMP |
 //! | `gfxcapture <dir>` | the layer's recording so far (`capture.ffxgfx`, `calls.txt`) |
+//! | `heap` | the arena heap (`used` bytes below its bump pointer, `left` above it, the free lists' blocks and bytes) and what the D3D11 layer holds ([`crate::gfx::Gfx::held`]) |
 //! | `timing` | since the last `timing`: updates and flips, the host time an update spends in `FFXApplication_animate` and a flip in `Renderer_PresentFlip` (average, longest; ms) |
 //! | `notes` | the run's notes so far (`crate::log::note`: turns, failed threads), as `events` lists |
 //! | `quit` | ends the process (after writing the `--profile` file: [`profile_at_quit`]) |
@@ -1226,6 +1227,21 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             SEEDED_JOBS.load(Ordering::Relaxed),
             CLOTH_WAITS.load(Ordering::Relaxed),
         )),
+        // the heap's and the D3D11 layer's holdings (read only): a leak
+        // shows as `used` growing from one map change to the next
+        "heap" => {
+            let (used, left, blocks, bytes) = shared
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stats();
+            let held = shared.gfx.lock().as_ref().map(crate::gfx::Gfx::held);
+            Ok(format!(
+                "ok frame {} used {used} left {left} free_blocks {blocks} free_bytes {bytes} {}",
+                now(),
+                held.unwrap_or_default(),
+            ))
+        }
         "wait" => {
             let until = now() + parse(arg(1)?)?;
             ALLOWED.fetch_max(until, Ordering::AcqRel);
