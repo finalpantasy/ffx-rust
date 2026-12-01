@@ -280,11 +280,21 @@ impl MemView {
     }
 }
 
+/// What this thread has entered: its router and the router's
+/// [`Router::mem_view`] ([`MemView::NONE`] without one), side by side so
+/// that entering, leaving and a call find both at one thread-local lookup.
+struct Entry {
+    router: Cell<Option<NonNull<dyn Router>>>,
+    view: Cell<MemView>,
+}
+
 thread_local! {
-    static ROUTER: Cell<Option<NonNull<dyn Router>>> = const { Cell::new(None) };
-    /// The entered router's [`Router::mem_view`] ([`MemView::NONE`]
-    /// without one), beside it so a memory access loads only this.
-    static VIEW: Cell<MemView> = const { Cell::new(MemView::NONE) };
+    static ENTRY: Entry = const {
+        Entry {
+            router: Cell::new(None),
+            view: Cell::new(MemView::NONE),
+        }
+    };
 }
 
 /// The previous router and its view, put back when dropped ([`enter`]).
@@ -297,8 +307,10 @@ pub struct Entered {
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        ROUTER.with(|r| r.set(self.prev));
-        VIEW.with(|v| v.set(self.prev_view));
+        ENTRY.with(|e| {
+            e.router.set(self.prev);
+            e.view.set(self.prev_view);
+        });
     }
 }
 
@@ -321,10 +333,10 @@ pub unsafe fn enter(router: NonNull<dyn Router>) -> Entered {
 /// # Safety
 /// As [`enter`]; `view` is what `router.mem_view()` answers.
 pub unsafe fn enter_viewed(router: NonNull<dyn Router>, view: Option<MemView>) -> Entered {
-    Entered {
-        prev: ROUTER.with(|r| r.replace(Some(router))),
-        prev_view: VIEW.with(|v| v.replace(view.unwrap_or(MemView::NONE))),
-    }
+    ENTRY.with(|e| Entered {
+        prev: e.router.replace(Some(router)),
+        prev_view: e.view.replace(view.unwrap_or(MemView::NONE)),
+    })
 }
 
 /// This thread's entered router's view ([`MemView::NONE`] without a
@@ -334,7 +346,7 @@ pub unsafe fn enter_viewed(router: NonNull<dyn Router>, view: Option<MemView>) -
 #[inline]
 #[cfg(not(target_pointer_width = "32"))]
 pub(crate) fn current_view() -> MemView {
-    VIEW.with(Cell::get)
+    ENTRY.with(|e| e.view.get())
 }
 
 #[cfg(not(target_pointer_width = "32"))]
@@ -456,12 +468,12 @@ impl MemView {
 /// Whether this thread has a router (runs in `ffx-host`).
 #[must_use]
 pub fn active() -> bool {
-    ROUTER.with(Cell::get).is_some()
+    ENTRY.with(|e| e.router.get()).is_some()
 }
 
 /// Runs `f` on this thread's router, if it has one.
 pub fn with<R>(f: impl FnOnce(&mut (dyn Router + 'static)) -> R) -> Option<R> {
-    let p = ROUTER.with(Cell::get)?;
+    let p = ENTRY.with(|e| e.router.get())?;
     // SAFETY: `enter`'s caller keeps the router valid and unaliased while
     // it is set; calls nest, so this borrow ends before the router's own
     // frame resumes.
@@ -478,7 +490,7 @@ pub fn with_slots(args: &Args, run: fn(&Args) -> Ret) -> Option<Ret> {
 /// takes them (ignored otherwise), `float` saying what to pop from `ST0`.
 #[allow(clippy::must_use_candidate)] // a void original's result goes unread
 pub fn call(addr: u32, conv: Conv, ecx: u32, edx: u32, stack: &[u32], float: Float) -> Raw {
-    let Some(p) = ROUTER.with(Cell::get) else {
+    let Some(p) = ENTRY.with(|e| e.router.get()) else {
         return native(addr, ecx, edx, stack, &[], float);
     };
     // (the words in a buffer kept from an earlier call: the `to_vec` here
