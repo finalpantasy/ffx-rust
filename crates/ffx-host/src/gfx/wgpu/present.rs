@@ -189,12 +189,23 @@ impl State {
         let device_lost = Arc::new(AtomicBool::new(false));
         let flag = device_lost.clone();
         device.set_device_lost_callback(move |reason, message| {
-            // the device's own end at shutdown is no loss
-            if reason != w::DeviceLostReason::Destroyed {
-                flag.store(true, Ordering::Relaxed);
-                crate::log::note(&format!(
-                    "gfx wgpu: the device was lost ({reason:?}): {message}; nothing more is shown"
-                ));
+            let plan = loss_plan(
+                reason == w::DeviceLostReason::Destroyed,
+                std::env::var_os("FFX_HARNESS").is_some(),
+                std::env::var("FFX_HARNESS_BACKGROUND").is_ok_and(|v| v == "1"),
+            );
+            let Some(plan) = plan else {
+                // the device's own end at shutdown is no loss
+                return;
+            };
+            flag.store(true, Ordering::Relaxed);
+            crate::log::note(&format!(
+                "gfx wgpu: the device was lost ({reason:?}): {message}; the game stops"
+            ));
+            // the main loop ends the run (no work in this callback)
+            crate::gfx::request_stop();
+            if plan.message_box {
+                show_loss_box();
             }
         });
         let var = |name: &str| std::env::var(name).unwrap_or_default();
@@ -410,9 +421,71 @@ impl Wgpu {
     }
 }
 
+/// What a lost device asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct LossPlan {
+    /// A message box tells the player (a person is at the game).
+    message_box: bool,
+}
+
+/// The answer to a lost device: none for the device's own end
+/// (`destroyed`), else the game stops, with a box unless a harness or a
+/// background run has no one to read it.
+fn loss_plan(destroyed: bool, harness: bool, background: bool) -> Option<LossPlan> {
+    (!destroyed).then_some(LossPlan {
+        message_box: cfg!(windows) && !harness && !background,
+    })
+}
+
+/// A message box, from a thread of its own (the callback may run with the
+/// graphics lock held; the box waits for a click).
+fn show_loss_box() {
+    #[cfg(windows)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("gpu-lost-box".into())
+            .spawn(|| {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+                };
+                let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+                let text = wide(
+                    "The graphics device was lost. The game has stopped.                      Saves on disk are not affected.",
+                );
+                let title = wide("Final Fantasy X");
+                // SAFETY: NUL-terminated buffers that outlive the call.
+                unsafe {
+                    MessageBoxW(
+                        std::ptr::null_mut(),
+                        text.as_ptr(),
+                        title.as_ptr(),
+                        MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+                    );
+                }
+            });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_device_stops_the_game_but_its_own_end_does_not() {
+        assert_eq!(loss_plan(true, false, false), None);
+        let boxed = cfg!(windows);
+        assert_eq!(
+            loss_plan(false, false, false),
+            Some(LossPlan { message_box: boxed })
+        );
+        // a harness or a background run: the stop, no box
+        for (h, b) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                loss_plan(false, h, b),
+                Some(LossPlan { message_box: false })
+            );
+        }
+    }
 
     #[test]
     fn the_sync_interval_picks_the_present_mode() {

@@ -104,6 +104,21 @@ pub enum Choice {
     Wgpu,
 }
 
+/// A lost graphics device asked the run to stop.
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the run to stop (from the back end's device-lost callback).
+pub fn request_stop() {
+    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the back end asked the run to stop; the main loop ends it as
+/// for `WM_CLOSE`.
+#[must_use]
+pub fn stop_requested() -> bool {
+    STOP_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The wgpu back end on `window` (offscreen with none): a platform's
 /// [`crate::platform::Platform::graphics`] off Windows, and
 /// [`Choice::Wgpu`]. In a build without the `gfx-wgpu` feature, the null
@@ -2664,7 +2679,8 @@ impl Gfx {
             Ctx::Unhandled => {
                 // a method the layer doesn't answer yet (the getters
                 // among them): listed
-                self.unhandled.insert(format!("ID3D11DeviceContext::{name}"));
+                self.unhandled
+                    .insert(format!("ID3D11DeviceContext::{name}"));
             }
         }
         None
