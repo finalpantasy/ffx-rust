@@ -50,6 +50,24 @@
 mod formats;
 #[cfg(feature = "xr")]
 mod xr;
+/// A build without VR (feature `xr`): what `open` would get from the
+/// session's module, never made.
+#[cfg(not(feature = "xr"))]
+#[allow(dead_code)]
+mod xr {
+    use ::wgpu as w;
+
+    pub(super) struct Opened {
+        pub instance: w::Instance,
+        pub adapter: w::Adapter,
+        pub device: w::Device,
+        pub queue: w::Queue,
+        pub xr: Xr,
+    }
+
+    /// No session in this build.
+    pub(super) enum Xr {}
+}
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -77,6 +95,26 @@ const CB_SLOTS: usize = 14;
 const FRAMES_AHEAD: usize = 2;
 /// Bind groups kept before the cache starts over.
 const BIND_GROUP_CACHE: usize = 8192;
+
+/// VR asked for: the device through the `OpenXR` runtime (`xr::open`);
+/// `None` (VR unavailable, with the reason) without a runtime or a headset,
+/// or in a build without VR.
+#[cfg(feature = "xr")]
+fn open_xr(r: crate::xr::Request) -> Option<xr::Opened> {
+    xr::open(wanted_features(), r.ui_distance)
+        .map_err(|e| crate::xr::set_status(crate::xr::Status::Unavailable, &e))
+        .ok()
+}
+
+#[cfg(not(feature = "xr"))]
+#[allow(clippy::needless_pass_by_value)]
+fn open_xr(_: crate::xr::Request) -> Option<xr::Opened> {
+    crate::xr::set_status(
+        crate::xr::Status::Unavailable,
+        "this build has no VR (feature xr)",
+    );
+    None
+}
 
 /// The features the back end uses where the GPU has them.
 fn wanted_features() -> w::Features {
@@ -686,22 +724,7 @@ impl Wgpu {
         }
         // VR: the OpenXR runtime makes the Vulkan instance and device
         // (`xr::open`); without a runtime or a headset, the desktop
-        let mut opened = None;
-        if let Some(r) = crate::xr::requested() {
-            #[cfg(feature = "xr")]
-            match xr::open(wanted_features(), r.ui_distance) {
-                Ok(o) => opened = Some(o),
-                Err(e) => crate::xr::set_status(crate::xr::Status::Unavailable, &e),
-            }
-            #[cfg(not(feature = "xr"))]
-            {
-                let _ = r;
-                crate::xr::set_status(
-                    crate::xr::Status::Unavailable,
-                    "this build has no VR (feature xr)",
-                );
-            }
-        }
+        let opened = crate::xr::requested().and_then(open_xr);
         let instance = match &opened {
             Some(o) => o.instance.clone(),
             None => w::Instance::new(idesc),
@@ -3284,6 +3307,7 @@ impl Wgpu {
     }
 
     /// Whether an `OpenXR` session shows the frames.
+    #[cfg_attr(not(feature = "xr"), allow(clippy::unused_self))]
     fn xr_running(&self) -> bool {
         #[cfg(feature = "xr")]
         {
