@@ -891,6 +891,35 @@ fn through_handler(x: Ext) -> Ext {
     ext_of(ext_to_f64(x))
 }
 
+/// `fprem` until C2 clears (`0x100328eb`) for two normal operands. The
+/// operands are doubles (`xf`, `yf`), and the remainder of two doubles
+/// is exact in a double, so the host's `%` (C `fmod`) gives the loop's
+/// result without the big-number arithmetic; an exact zero (whose sign
+/// the loop's partial steps decide) still takes the loop.
+fn fmod_normal(xe: Ext, ye: Ext, xf: f64, yf: f64) -> Option<Ext> {
+    let r = xf % yf;
+    // an exact zero: the loop's sign rule depends on its partial steps
+    if r == 0.0 {
+        return fmod_loop(xe, ye);
+    }
+    if r.is_finite() {
+        return Some(ext_of(r));
+    }
+    fmod_loop(xe, ye)
+}
+
+/// The reference: `fprem` until C2 clears, on the 80-bit model.
+fn fmod_loop(xe: Ext, ye: Ext) -> Option<Ext> {
+    let mut v = xe;
+    loop {
+        let r = execute(Op::Fprem, v, ye, 0x133f);
+        v = r.st0?;
+        if r.c[2] != Some(true) {
+            return Some(v);
+        }
+    }
+}
+
 /// `_CIfmod` (`0x100328e1`, x87 only: the dispatcher with table
 /// `0x10060290`): `st` is `[x, y]` (`y` in `ST0`). Both normal: `fprem`
 /// until complete (the exact remainder; an exact zero is +0); `x`
@@ -904,17 +933,7 @@ fn fmod(e: &Exec, st: &[f64]) -> Option<Ext> {
     }
     let (xe, ye) = (ext_of(x), ext_of(y));
     Some(match (class(xe), class(ye)) {
-        (Class::Normal, Class::Normal) => {
-            // fprem until C2 clears (0x100328eb)
-            let mut v = xe;
-            loop {
-                let r = execute(Op::Fprem, v, ye, 0x133f);
-                v = r.st0?;
-                if r.c[2] != Some(true) {
-                    break v;
-                }
-            }
-        }
+        (Class::Normal, Class::Normal) => fmod_normal(xe, ye, x, y)?,
         (Class::Zero, Class::Normal) => Ext {
             neg: false,
             exp: 0,
@@ -2409,6 +2428,73 @@ pub fn intrinsic(name: &str) -> Option<X87Fn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host remainder against the `fprem` loop, bit for bit.
+    #[test]
+    fn fmod_fast_path_matches_the_fprem_loop() {
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut cases: Vec<(f64, f64)> = Vec::new();
+        let specials = [
+            1.0,
+            -1.0,
+            0.5,
+            3.0,
+            7.5,
+            2.0,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::from_bits(0x000f_ffff_ffff_ffff),
+            f64::MAX,
+            -f64::MAX,
+            1e300,
+            1e-300,
+            6.283_185_307_179_586,
+            0.1,
+        ];
+        for &a in &specials {
+            for &b in &specials {
+                cases.push((a, b));
+                cases.push((-a, b));
+            }
+        }
+        for _ in 0..20_000 {
+            let (a, b, c) = (next(), next(), next());
+            // random mantissas, exponents from tiny gaps to huge ones
+            let ex = |r: u64, wide: bool| {
+                if wide {
+                    (r >> 52) & 0x7ff
+                } else {
+                    1000 + (r >> 52) % 48
+                }
+            };
+            let wide = c & 15 == 0;
+            let x = f64::from_bits((a & !(0x7ff << 52)) | (ex(a, wide) << 52));
+            let y = f64::from_bits((b & !(0x7ff << 52)) | (ex(b, wide && c & 2 == 0) << 52));
+            cases.push((x, y));
+            // equal magnitudes, exact multiples
+            cases.push((y * f64::from(u16::try_from(c >> 48).unwrap_or(0)), y));
+            cases.push((x, x));
+            cases.push((x, -x));
+        }
+        let mut checked = 0;
+        for (x, y) in cases {
+            let (xe, ye) = (ext_of(x), ext_of(y));
+            if class(xe) != Class::Normal || class(ye) != Class::Normal {
+                continue;
+            }
+            let fast = fmod_normal(xe, ye, x, y);
+            let slow = fmod_loop(xe, ye);
+            assert_eq!(fast, slow, "fmod({x:e}, {y:e})");
+            checked += 1;
+        }
+        assert!(checked > 50_000, "{checked}");
+    }
 
     #[test]
     fn ext_round_trips_doubles() {
