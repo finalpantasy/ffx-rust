@@ -2025,6 +2025,15 @@ impl Exec {
     /// A fault in the emulated code, an unstubbed import, an unported
     /// address, or a stop ([`Exec::stopped`]) while it ran.
     pub fn call(&mut self, addr: u32, conv: Conv, args: &Args) -> Result<Ret> {
+        self.call_in(addr, conv, args, false)
+    }
+
+    /// [`Exec::call`] for a caller that knows whether the thread's
+    /// router is this executor already (`in_router`): the call came
+    /// through [`ffx_bridge::route`] (`Router::call`), which found this
+    /// executor set as the router with its memory view, so a routed port
+    /// it runs need not set both again.
+    fn call_in(&mut self, addr: u32, conv: Conv, args: &Args, in_router: bool) -> Result<Ret> {
         if self.halted() {
             return Err(Error::Stopped);
         }
@@ -2048,9 +2057,9 @@ impl Exec {
             self.spot.enter(spot::Kind::Port, addr, esp);
             // (this `esp` is the one the port's run would read again)
             let ret = if args.slots == 0 && matches!(entry.port, Port::Routed(_)) {
-                self.run_port_from_rust_at(entry, args, esp_read.ok())
+                self.run_port_from_rust_at(entry, args, esp_read.ok(), in_router)
             } else {
-                Ok(self.run_port_at(entry, args, esp_read.ok()))
+                Ok(self.run_port_at(entry, args, esp_read.ok(), in_router))
             };
             self.spot.leave();
             let ret = ret?;
@@ -2631,17 +2640,20 @@ impl Exec {
     /// any other call.
     fn run_port(&mut self, entry: Entry, args: &Args) -> Ret {
         let esp = self.reg(RegisterX86::ESP).ok();
-        self.run_port_at(entry, args, esp)
+        self.run_port_at(entry, args, esp, false)
     }
 
     /// [`Exec::run_port`] for a caller that has read `esp` already (the
     /// emulator's now, `None` when it could not be read).
-    fn run_port_at(&mut self, entry: Entry, args: &Args, esp: Option<u32>) -> Ret {
+    ///
+    /// `in_router`: the thread's router is this executor already, with
+    /// its view ([`Exec::call_in`]).
+    fn run_port_at(&mut self, entry: Entry, args: &Args, esp: Option<u32>, in_router: bool) -> Ret {
         let watched = watched(entry.name);
         if watched {
             self.watch_note(entry.name, "enter");
         }
-        let ret = self.run_port_inner(entry, args, esp);
+        let ret = self.run_port_inner(entry, args, esp, in_router);
         if watched {
             self.watch_note(entry.name, "leave");
         }
@@ -2665,7 +2677,15 @@ impl Exec {
         ));
     }
 
-    fn run_port_inner(&mut self, entry: Entry, args: &Args, esp: Option<u32>) -> Ret {
+    fn run_port_inner(
+        &mut self,
+        entry: Entry,
+        args: &Args,
+        esp: Option<u32>,
+        in_router: bool,
+    ) -> Ret {
+        #[cfg(test)]
+        let in_router = in_router && !self.reference;
         let frames = self.frames.len();
         let ret = match entry.port {
             Port::Exec(f) => f(self, args),
@@ -2680,12 +2700,15 @@ impl Exec {
             Port::Routed(f) => {
                 // (the arena in place for the port's scalar reads and
                 // writes; the rest still come through the router)
-                let view = Some(self.shared.arena.view());
-                let me: &mut dyn ffx_bridge::route::Router = self;
-                // SAFETY: the executor outlives the guard, and while it is
-                // set the port reaches the executor only through it.
-                let router =
-                    unsafe { ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view) };
+                // (not again when the call came through the router: the
+                // thread's router and view are this executor's already)
+                let router = (!in_router).then(|| {
+                    let view = Some(self.shared.arena.view());
+                    let me: &mut dyn ffx_bridge::route::Router = self;
+                    // SAFETY: the executor outlives the guard, and while it
+                    // is set the port reaches the executor only through it.
+                    unsafe { ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view) }
+                });
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args)));
                 drop(router);
                 if r.is_err()
@@ -2737,7 +2760,7 @@ impl Exec {
     /// When the words don't fit the game stack (the shim did not run).
     fn run_port_from_rust(&mut self, entry: Entry, args: &Args) -> Result<Ret> {
         let esp = self.reg(RegisterX86::ESP).ok();
-        self.run_port_from_rust_at(entry, args, esp)
+        self.run_port_from_rust_at(entry, args, esp, false)
     }
 
     /// [`Exec::run_port_from_rust`] with `esp` read already.
@@ -2746,12 +2769,13 @@ impl Exec {
         entry: Entry,
         args: &Args,
         esp: Option<u32>,
+        in_router: bool,
     ) -> Result<Ret> {
         #[cfg(test)]
         if self.reference {
             return self.on_game_stack(args, |e, a| e.run_port(entry, a));
         }
-        let ret = self.run_port_at(entry, args, esp);
+        let ret = self.run_port_at(entry, args, esp, in_router);
         self.slots_error.take().map_or(Ok(ret), Err)
     }
 
@@ -3818,7 +3842,7 @@ impl ffx_bridge::route::Router for Exec {
             && !(self.shared.image.is_code(addr)
                 && (crate::leaf::decode(&self.mem(), addr).is_some()
                     || crate::leaf::store_wrapper(&self.mem(), addr).is_some()));
-        let Ok(ret) = Exec::call(self, addr, conv, args) else {
+        let Ok(ret) = Exec::call_in(self, addr, conv, args, true) else {
             halted()
         };
         let st0 = match (float, ret.st0) {
