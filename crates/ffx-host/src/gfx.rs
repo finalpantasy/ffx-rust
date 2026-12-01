@@ -880,6 +880,30 @@ fn bytes(mem: &impl ffx_bridge::Mem, at: u32, n: u32) -> Vec<u8> {
     v
 }
 
+/// `n` bytes of the game's memory at `at` for a reader that only looks:
+/// borrowed in place when mapped and clear of `avoid` (the range the
+/// caller writes meanwhile), else [`bytes`] in `spare` (zeros for no or an
+/// unmapped source).
+fn source<'a>(
+    mem: &crate::arena::ArenaRef<'a>,
+    at: u32,
+    n: u32,
+    avoid: (u32, u32),
+    spare: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    let (lo, len) = avoid;
+    let clear = len == 0 || at.saturating_add(n) <= lo || at >= lo.saturating_add(len);
+    if at != 0
+        && n != 0
+        && clear
+        && let Some(s) = mem.0.slice(at, n)
+    {
+        return s;
+    }
+    *spare = bytes(mem, at, n);
+    spare
+}
+
 /// A NUL-terminated string.
 fn c_string(mem: &impl ffx_bridge::Mem, at: u32) -> String {
     let mut s = Vec::new();
@@ -1852,11 +1876,18 @@ impl Gfx {
             let (size, copy) = (r.size, r.copy);
             let (lo, hi) = bx.map_or((0, size), |b| (b[0], b[3].min(size)));
             let n = hi.saturating_sub(lo);
-            let data = bytes(&mem, src, n);
+            let mut spare = Vec::new();
+            let data = source(
+                &mem,
+                src,
+                n,
+                (copy + lo, if copy != 0 { n } else { 0 }),
+                &mut spare,
+            );
             self.backend
-                .op(&Op::Update(id, sub, bx, &data, pitch, depth));
+                .op(&Op::Update(id, sub, bx, data, pitch, depth));
             if copy != 0 {
-                e.mem().write_bytes(copy + lo, &data);
+                e.mem().write_bytes(copy + lo, data);
             }
             self.buffer_changed(e, id);
             return;
@@ -1881,9 +1912,15 @@ impl Gfx {
         });
         let pitch = if pitch == 0 { brow } else { pitch };
         let size = depth * (bd - 1) + pitch * brows.saturating_sub(1) + brow;
-        let data = bytes(&mem, src, size);
+        let mut spare = Vec::new();
+        let dst = if r.copy != 0 && bx.is_none() {
+            (r.copy + off, slice.saturating_mul(d))
+        } else {
+            (0, 0)
+        };
+        let data = source(&mem, src, size, dst, &mut spare);
         self.backend
-            .op(&Op::Update(id, sub, bx, &data, pitch, depth));
+            .op(&Op::Update(id, sub, bx, data, pitch, depth));
         if r.copy != 0 && bx.is_none() {
             let mut m = e.mem();
             copy_rows(
@@ -1891,7 +1928,7 @@ impl Gfx {
                 r.copy + off,
                 row,
                 slice,
-                &data,
+                data,
                 pitch,
                 depth,
                 (row, rows, d),
@@ -1902,14 +1939,17 @@ impl Gfx {
         {
             // the box's corner in bytes and rows of blocks
             let (x, y) = bx.map_or((0, 0), |b| (b[0] / bw * block, b[1] / bw));
-            g.texture_rows(id, sub, x, y, &data, pitch, brow, brows);
+            g.texture_rows(id, sub, x, y, data, pitch, brow, brows);
         }
-        self.emit(&Msg::UpdateTexture {
-            id,
-            subresource: sub,
-            row_pitch: pitch,
-            data,
-        });
+        // only the recording reads it (the gate's `object` skips it)
+        if !self.config.no_record {
+            self.emit(&Msg::UpdateTexture {
+                id,
+                subresource: sub,
+                row_pitch: pitch,
+                data: data.to_vec(),
+            });
+        }
     }
 
     fn present(&mut self, e: &mut Exec, a: &[u32]) -> u32 {
@@ -2664,7 +2704,8 @@ impl Gfx {
             Ctx::Unhandled => {
                 // a method the layer doesn't answer yet (the getters
                 // among them): listed
-                self.unhandled.insert(format!("ID3D11DeviceContext::{name}"));
+                self.unhandled
+                    .insert(format!("ID3D11DeviceContext::{name}"));
             }
         }
         None
@@ -3303,5 +3344,115 @@ mod tests {
             counts.by_name().into_iter().collect::<Vec<_>>(),
             [("ID3D11DeviceContext::DrawIndexed".to_string(), 2)]
         );
+    }
+
+    /// A back end that keeps the bytes of every `Op::Update`.
+    struct Spy(std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, u32)>>>);
+
+    impl Backend for Spy {
+        fn name(&self) -> &'static str {
+            "spy"
+        }
+        fn create_device(&mut self, _: &SwapChainDesc, _: u32) -> u32 {
+            S_OK
+        }
+        fn back_buffer(&mut self, _: u32) -> u32 {
+            S_OK
+        }
+        fn create(&mut self, _: u32, _: &Create<'_>) -> u32 {
+            S_OK
+        }
+        fn release(&mut self, _: u32) {}
+        fn op(&mut self, op: &Op<'_>) {
+            if let Op::Update(_, _, _, data, pitch, _) = op {
+                self.0.lock().unwrap().push((data.to_vec(), *pitch));
+            }
+        }
+        fn read(&mut self, _: u32, _: u32, _: u32, _: &mut [u8]) -> bool {
+            false
+        }
+        fn query_data(&mut self, _: u32, _: &mut [u8]) -> u32 {
+            0
+        }
+        fn present(&mut self, _: u32, _: u32) -> u32 {
+            S_OK
+        }
+    }
+
+    /// w4-subres (2026-11-30): `UpdateSubresource` read the game's bytes
+    /// through a zeroed `Vec` and cloned them again for the stream; now it
+    /// reads them in place. The back end gets the same bytes, pitch and
+    /// size as before, and the arena's copy the same rows (a box update:
+    /// no copy; a pitch past the row: rows packed; no source: zeros).
+    /// Needs `FFX_GAME_DIR` (the arena of a booted image).
+    #[test]
+    fn update_subresource_hands_on_the_games_bytes_unchanged() {
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+        let config = Config {
+            backend: Choice::Null,
+            no_record: true,
+            ..Config::default()
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        g.backend = Box::new(Spy(seen.clone()));
+        // 64 x 4 R8G8B8A8, dynamic, CPU write: rows of 256 bytes
+        let at = e.alloc(0x4000);
+        e.mem()
+            .write(at, [64u32, 4, 1, 1, 28, 1, 0, 2, 8, 0x1_0000, 0]);
+        assert_eq!(g.create_texture(&e, 2, &[g.device, at, 0, at + 64]), S_OK);
+        let id: u32 = e.mem().read(at + 64);
+        let (off, row, ..) = g.resources[&id].subs[0];
+        let copy = g.resources[&id].copy;
+        assert_ne!(copy, 0);
+        let src = at + 0x100;
+        let pattern: Vec<u8> = (0..0x800u32).map(|i| (i * 7 + 3) as u8).collect();
+        e.mem().write_bytes(src, &pattern);
+        let copy_of = || {
+            let mut v = vec![0u8; 1024];
+            e.mem().read_bytes(copy + off, &mut v);
+            v
+        };
+        let take = || std::mem::take(&mut *seen.lock().unwrap());
+        // a box: columns 8..24, rows 1..3 (64 bytes a row, 2 rows)
+        e.mem().write(at + 0x80, [8u32, 1, 0, 24, 3, 1]);
+        g.update(&e, &[g.context, id, 0, at + 0x80, src, 320, 0]);
+        assert_eq!(take(), [(pattern[..320 + 64].to_vec(), 320)]);
+        assert_eq!(copy_of(), vec![0u8; 1024]);
+        // the whole subresource, pitch 0: the row pitch
+        g.update(&e, &[g.context, id, 0, 0, src, 0, 0]);
+        assert_eq!(take(), [(pattern[..1024].to_vec(), row)]);
+        assert_eq!(copy_of(), pattern[..1024]);
+        // a pitch larger than the row: the rows packed in the copy
+        g.update(&e, &[g.context, id, 0, 0, src, 320, 0]);
+        assert_eq!(take(), [(pattern[..320 * 3 + 256].to_vec(), 320)]);
+        let packed: Vec<u8> = (0..4)
+            .flat_map(|r| pattern[r * 320..r * 320 + 256].to_vec())
+            .collect();
+        assert_eq!(copy_of(), packed);
+        // no source, and one past the arena: zeros, as ever
+        for bad in [0, 0xFFFF_F000] {
+            g.update(&e, &[g.context, id, 0, 0, bad, 0, 0]);
+            assert_eq!(take(), [(vec![0u8; 1024], row)]);
+            assert_eq!(copy_of(), vec![0u8; 1024]);
+        }
+        // a buffer: the box's span in the copy, the bytes to the back end
+        e.mem().write(at, [64u32, 2, 1, 0x1_0000, 0, 0]);
+        assert_eq!(g.create_buffer(&e, &[g.device, at, 0, at + 32]), S_OK);
+        let buf: u32 = e.mem().read(at + 32);
+        let bcopy = g.resources[&buf].copy;
+        assert_ne!(bcopy, 0);
+        e.mem().write(at + 0x80, [16u32, 0, 0, 40, 1, 1]);
+        g.update(&e, &[g.context, buf, 0, at + 0x80, src, 0, 0]);
+        assert_eq!(take(), [(pattern[..24].to_vec(), 0)]);
+        let mut got = vec![0u8; 64];
+        e.mem().read_bytes(bcopy, &mut got);
+        assert_eq!(&got[16..40], &pattern[..24]);
+        assert_eq!(&got[..16], &[0u8; 16]);
     }
 }
