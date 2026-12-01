@@ -658,10 +658,19 @@ fn check(a: &mut Oracle, b: &mut Oracle, rng: &mut Xorshift, synthetic: bool) {
             &[j, target, cmd, inflicted, info],
             ALL,
             |m| {
-                d::dmg_calc_bribe(m, j, target, cmd, inflicted, info, |m: &mut Oracle| {
-                    let at = m.rebase(TO_GET_FFX_LANG);
-                    m.call(at, Conv::Cdecl, &[]).unwrap().eax
-                })
+                d::dmg_calc_bribe_with(
+                    m,
+                    j,
+                    target,
+                    cmd,
+                    inflicted,
+                    info,
+                    |m: &mut Oracle| {
+                        let at = m.rebase(TO_GET_FFX_LANG);
+                        m.call(at, Conv::Cdecl, &[]).unwrap().eax
+                    },
+                    false,
+                )
             },
         );
         // the whole step for one target

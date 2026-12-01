@@ -26,3 +26,7 @@ dpi-aware = true
 # @label Keep the display awake
 # @restart
 keep-display-awake = true
+# A bribe of 16,777,216 gil or more keeps its chance instead of wrapping to a lower one.
+# @label Bribe gil overflow
+# @restart
+bribe-gil-overflow = true

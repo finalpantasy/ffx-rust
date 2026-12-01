@@ -1817,6 +1817,12 @@ pub mod bridge {
     /// needs 157000 gil first and then counts 18000 more. The offer adds up
     /// (to 999999999). Returns 1 when bribed. (The original faults on a max
     /// HP of 0; this divides by 1.)
+    ///
+    /// The original shifts the total offer left by 8 in 32 bits, so a total
+    /// of 16,777,216 gil or more wraps and a bigger bribe gets a lower
+    /// chance (exactly 16,777,216 gives `-64`, a certain failure that still
+    /// spends the gil). With the `bribe-gil-overflow` fix the chance is
+    /// computed in 64 bits and kept within `i32` (see [`bribe_chance`]).
     pub fn dmg_calc_bribe<M: Mem>(
         mem: &mut M,
         target_id: u32,
@@ -1826,15 +1832,53 @@ pub mod bridge {
         info: u32,
         lang: impl FnOnce(&mut M) -> u32,
     ) -> u32 {
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::BribeGilOverflow);
+        dmg_calc_bribe_with(mem, target_id, target, command, counts, info, lang, fix)
+    }
+
+    /// The chance of a bribe: `256 · offer / max_hp / 20 − 64`, `offer` the
+    /// total of the gil offered so far and now. Without `fix` it is the
+    /// original's 32-bit arithmetic (the shift wraps from 16,777,216 gil);
+    /// with it the shift and quotient are exact (64 bits) and the chance
+    /// stops at `i32::MAX` (the roll is a byte, so any chance above 255 is
+    /// certain, and `+0x708` is read back as an `i32`). Below 16,777,216
+    /// gil both give the same chance.
+    #[must_use]
+    pub fn bribe_chance(offer: u32, max_hp: u32, fix: bool) -> i32 {
+        let max_hp = max_hp.max(1);
+        if fix {
+            let q = (u64::from(offer) << 8) / u64::from(max_hp) / 20;
+            let c = (i64::try_from(q).unwrap_or(i64::MAX) - 0x40).min(i64::from(i32::MAX));
+            i32::try_from(c).unwrap_or(i32::MAX)
+        } else {
+            ((offer << 8) / max_hp / 20)
+                .wrapping_sub(0x40)
+                .cast_signed()
+        }
+    }
+
+    /// [`dmg_calc_bribe`] with the `bribe-gil-overflow` flag given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dmg_calc_bribe_with<M: Mem>(
+        mem: &mut M,
+        target_id: u32,
+        target: u32,
+        command: u32,
+        counts: u32,
+        info: u32,
+        lang: impl FnOnce(&mut M) -> u32,
+        fix: bool,
+    ) -> u32 {
         if u32_at(mem, command, 0x1c) & 0x8000_0000 == 0 {
             return 0;
         }
         let gil = GIL_AMOUNT.get(mem);
         let offered = u32_at(mem, target, 0x704);
-        let x = offered.wrapping_add(gil.cast_unsigned()) << 8;
-        let chance = (x / u32_at(mem, target, 0x594).max(1) / 20)
-            .wrapping_sub(0x40)
-            .cast_signed();
+        let chance = bribe_chance(
+            offered.wrapping_add(gil.cast_unsigned()),
+            u32_at(mem, target, 0x594),
+            fix,
+        );
         let r = (roll(mem, target_id, 2) & 0xff).cast_signed();
         if lang(mem) == 0xb && u16_at(mem, target, 0xe) == 0x10ef {
             if gil.wrapping_add(offered.cast_signed()) < 0x26548 {
@@ -2493,6 +2537,114 @@ pub mod bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One bribe of `gil` against a target of `max_hp` that was already
+    /// offered `offered`, on the fixed roll: returns what `dmg_calc_bribe_with`
+    /// returned, the chance stored at `+0x708` (0 when not bribed) and the
+    /// offer stored at `+0x704`.
+    fn bribe(offered: u32, gil: i32, max_hp: u32, always: bool, fix: bool) -> (u32, i32, u32) {
+        use super::bridge::{DEBUG_ALWAYS_HIT, GIL_AMOUNT, dmg_calc_bribe_with};
+        use ffx_bridge::{Mem, VecMem};
+        let (target, command, counts, info) = (0x0120_0000, 0x0121_0000, 0x0122_0000, 0x0123_0000);
+        let mut m = VecMem::new(0x0040_0000, 0x00f0_0000);
+        m.write(command + 0x1c, 0x8000_0000u32);
+        m.write(target + 0x594, max_hp);
+        m.write(target + 0x704, offered);
+        crate::actor::bridge::CHR_TOP.set(&mut m, 0x0110_0000);
+        GIL_AMOUNT.set(&mut m, gil);
+        DEBUG_ALWAYS_HIT.set(&mut m, u8::from(always));
+        let r = dmg_calc_bribe_with(&mut m, 0, target, command, counts, info, |_| 1, fix);
+        (r, m.read(target + 0x708), m.read(target + 0x704))
+    }
+
+    /// The chance of the original: a total of 16,777,216 gil or more wraps
+    /// in `shl eax, 8` (`0x0078bdfb`), so a bigger bribe gets a lower chance.
+    #[test]
+    fn bribe_chance_original_wraps() {
+        use super::bridge::bribe_chance;
+        // 20,000,000 gil on 10,000 HP: 256 * 20e6 = 5,120,000,000 would be
+        // 5.12e9 / 10000 / 20 - 64 = 25,536; the 32-bit shift gives
+        // 825,032,704 instead, so 4,061
+        assert_eq!(bribe_chance(20_000_000, 10_000, false), 4061);
+        assert_eq!(bribe_chance(16_777_215, 10_000, false), 21_474 - 64);
+        // exactly 2^24 shifts out of the register: 0 / hp / 20 - 64
+        assert_eq!(bribe_chance(1 << 24, 10_000, false), -64);
+        assert_eq!(bribe_chance(1 << 25, 1_000_000, false), -64);
+        assert_eq!(bribe_chance(10, 0, false), (2560 / 20) - 64);
+    }
+
+    /// With the fix the chance is exact up to `i32::MAX`, and the same as
+    /// the original below 16,777,216 gil.
+    #[test]
+    fn bribe_chance_fixed_keeps_the_size() {
+        use super::bridge::bribe_chance;
+        assert_eq!(bribe_chance(20_000_000, 10_000, true), 25_600 - 64);
+        assert_eq!(bribe_chance(1 << 24, 10_000, true), 21_474 - 64);
+        assert_eq!(bribe_chance(1 << 25, 1_000_000, true), 429 - 64);
+        // the largest offer (999,999,999 + 99,999,999) on 1 HP stays an i32
+        assert_eq!(bribe_chance(1_099_999_998, 1, true), i32::MAX);
+        assert_eq!(bribe_chance(10, 0, true), (2560 / 20) - 64);
+        // below the wrap point the two agree, for any max HP
+        for offer in [0, 1, 63, 1000, 123_456, 8_388_607, 16_777_215] {
+            for hp in [0, 1, 7, 100, 10_000, 99_999, 9_999_999] {
+                assert_eq!(
+                    bribe_chance(offer, hp, true),
+                    bribe_chance(offer, hp, false),
+                    "offer {offer} hp {hp}"
+                );
+            }
+        }
+    }
+
+    /// With the fix on, a bigger offer never lowers the chance.
+    #[test]
+    fn bribe_chance_fixed_never_decreases() {
+        use super::bridge::bribe_chance;
+        for hp in [1, 3_000, 10_000, 1_000_000, 9_999_999] {
+            let mut last = i32::MIN;
+            let mut offer = 0u32;
+            while offer <= 99_999_999 {
+                let c = bribe_chance(offer, hp, true);
+                assert!(c >= last, "hp {hp} offer {offer}: {c} < {last}");
+                last = c;
+                offer += 99_991;
+            }
+        }
+    }
+
+    /// The whole bribe: 2^25 gil on a 1,000,000 HP target. Off, the wrapped
+    /// chance is -64: no bribe, and the gil is still spent. On, a chance of
+    /// 365 (above any byte roll) bribes it, `+0x708` holds it.
+    #[test]
+    fn bribe_over_16_million_gil() {
+        let stored = 1u32 << 25;
+        assert_eq!(bribe(0, 1 << 25, 1_000_000, false, false), (0, 0, stored));
+        assert_eq!(bribe(0, 1 << 25, 1_000_000, false, true), (1, 365, stored));
+        // the offer already made counts too: 8,388,608 twice is 2^24
+        let all = 1u32 << 24;
+        assert_eq!(bribe(1 << 23, 1 << 23, 1_000, false, false), (0, 0, all));
+        assert_eq!(
+            bribe(1 << 23, 1 << 23, 1_000, false, true),
+            (1, 214_748 - 64, all)
+        );
+    }
+
+    /// Below the wrap both paths give the same bribe, stored chance and
+    /// stored offer; the accumulated offer still stops at 999,999,999.
+    #[test]
+    fn bribe_below_the_wrap_is_unchanged() {
+        for hp in [500, 10_000, 1_000_000] {
+            for gil in [1, 5_000, 1_000_000, 16_000_000] {
+                assert_eq!(
+                    bribe(0, gil, hp, true, false),
+                    bribe(0, gil, hp, true, true),
+                    "hp {hp} gil {gil}"
+                );
+            }
+        }
+        assert_eq!(bribe(999_999_000, 5_000, 1, true, true).2, 999_999_999);
+        assert_eq!(bribe(999_999_000, 5_000, 1, true, false).2, 999_999_999);
+    }
 
     /// Off: the original appends every hit, so 20 hits on a block already
     /// holding 10 run to 30 results (14 past the block). On
