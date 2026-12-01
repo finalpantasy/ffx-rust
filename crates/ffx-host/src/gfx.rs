@@ -885,7 +885,7 @@ fn bytes(mem: &impl ffx_bridge::Mem, at: u32, n: u32) -> Vec<u8> {
 /// caller writes meanwhile), else [`bytes`] in `spare` (zeros for no or an
 /// unmapped source).
 fn source<'a>(
-    mem: &crate::arena::ArenaRef<'a>,
+    mem: crate::arena::ArenaRef<'a>,
     at: u32,
     n: u32,
     avoid: (u32, u32),
@@ -900,7 +900,7 @@ fn source<'a>(
     {
         return s;
     }
-    *spare = bytes(mem, at, n);
+    *spare = bytes(&mem, at, n);
     spare
 }
 
@@ -1878,7 +1878,7 @@ impl Gfx {
             let n = hi.saturating_sub(lo);
             let mut spare = Vec::new();
             let data = source(
-                &mem,
+                mem,
                 src,
                 n,
                 (copy + lo, if copy != 0 { n } else { 0 }),
@@ -1918,7 +1918,7 @@ impl Gfx {
         } else {
             (0, 0)
         };
-        let data = source(&mem, src, size, dst, &mut spare);
+        let data = source(mem, src, size, dst, &mut spare);
         self.backend
             .op(&Op::Update(id, sub, bx, data, pitch, depth));
         if r.copy != 0 && bx.is_none() {
