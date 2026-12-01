@@ -262,6 +262,15 @@ fi
 "$py" -I tools/release-files.py notices "$lic/THIRD-PARTY.txt" "${specs[@]}" ${gpl[@]+"${gpl[@]}"}
 "$py" -I tools/release-files.py sums "$stage"
 
+# Pin the notices that carry dependency authors' credits so an unrelated
+# matching account name does not fail the package's username check.
+notice_digest() {
+    "$py" -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$1" | tr -d '\r'
+}
+ruffle_notice="licences/ruffle-LICENSE.md=$(notice_digest "$ruffle/LICENSE.md")"
+third_party_notice="licences/THIRD-PARTY.txt=$(notice_digest "$lic/THIRD-PARTY.txt")"
+printf 'dependency notice: %s\n' "$ruffle_notice" "$third_party_notice"
+
 # no game data, nothing of this machine: the Windows user name too
 names=()
 if [[ -n "${USERNAME:-}" ]]; then
@@ -271,7 +280,7 @@ elif grep -qi microsoft /proc/version 2>/dev/null && command -v cmd.exe >/dev/nu
     w="$(cd /mnt/c 2>/dev/null && cmd.exe /c 'echo %USERNAME%' 2>/dev/null | tr -d '\r' || true)"
     [[ -n "$w" && "$w" != "%USERNAME%" ]] && names+=(--name "$w")
 fi
-checkflags=(--target "$target")
+checkflags=(--target "$target" --notice-hash "$ruffle_notice" --notice-hash "$third_party_notice")
 [[ $dev == 1 ]] && checkflags+=(--dev)
 [[ $steam == 0 ]] && checkflags+=(--without-steam)
 if [[ $dry == 1 ]]; then
