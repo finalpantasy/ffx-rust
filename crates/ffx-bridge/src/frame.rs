@@ -7,7 +7,7 @@
 //! memory. Nothing lands in the game (or in an oracle's memory), as nothing
 //! visible landed there from the original's stack.
 
-use crate::Mem;
+use crate::{Mem, Value};
 
 /// Game memory plus `len` zeroed bytes at `base`.
 pub struct Frame<'m, M: Mem> {
@@ -65,6 +65,25 @@ impl<M: Mem> Mem for Frame<'_, M> {
     #[inline]
     fn image_base(&self) -> u32 {
         self.mem.image_base()
+    }
+
+    /// A value in the frame is decoded from its bytes; any other goes to
+    /// the game's memory as a value, which its own fast path loads (the
+    /// bytes read the same, whichever way).
+    #[inline]
+    fn read<T: Value>(&self, addr: u32) -> T {
+        match self.local(addr, T::SIZE) {
+            Some(r) => T::from_bytes(&self.bytes[r]),
+            None => self.mem.read(addr),
+        }
+    }
+
+    #[inline]
+    fn write<T: Value>(&mut self, addr: u32, value: T) {
+        match self.local(addr, T::SIZE) {
+            Some(r) => value.to_bytes(&mut self.bytes[r]),
+            None => self.mem.write(addr, value),
+        }
     }
 }
 

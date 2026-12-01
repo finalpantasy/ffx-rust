@@ -7,6 +7,7 @@
 
 #![allow(clippy::cast_possible_truncation, clippy::cast_ptr_alignment)]
 
+use crate::frame::Frame;
 use crate::route::{self, Args, Conv, Float, MemView, Raw, Router, Scratch};
 use crate::{Mem, RawMem, Value, read_via_bytes, write_via_bytes};
 use std::ptr::NonNull;
@@ -299,5 +300,112 @@ fn a_word_is_loaded_where_it_is_each_time() {
         let env = unsafe { &mut *p.as_ptr().cast::<Env>() };
         env.buf[0x40..0x44].copy_from_slice(&v.to_le_bytes());
         assert_eq!(m.read::<u32>(at), v);
+    }
+}
+
+/// Where the test's frames sit and how long they are.
+const FRAME_AT: u32 = 0xffff_ff80;
+const FRAME_LEN: usize = 0x80;
+
+/// An address for the frame tests: in, over the edges of and around the
+/// frame, else as [`address`].
+fn framed_address(rng: &mut Rng, size: usize) -> u32 {
+    match rng.below(4) {
+        0 => FRAME_AT.wrapping_add(rng.below(FRAME_LEN as u64) as u32),
+        1 => FRAME_AT.wrapping_sub(rng.below(size as u64 + 1) as u32),
+        2 => FRAME_AT
+            .wrapping_add(FRAME_LEN as u32)
+            .wrapping_sub(rng.below(size as u64 + 1) as u32),
+        _ => address(rng, size),
+    }
+}
+
+/// [`same`] through a [`Frame`] over the game's memory.
+fn same_framed<T: Value>(seed: u64, n: usize) {
+    let mut rng = Rng(seed ^ ((T::SIZE as u64) << 32) | 1);
+    let mut old = Env::new(7, true);
+    let mut new = Env::new(7, true);
+    let mut ma = {
+        let p = NonNull::from(&mut old as &mut dyn Router);
+        // SAFETY: `old` outlives the guard and is used only through it.
+        let _g = unsafe { route::enter(p) };
+        RawMem::new(BASE)
+    };
+    let mut mb = {
+        let p = NonNull::from(&mut new as &mut dyn Router);
+        // SAFETY: as above.
+        let _g = unsafe { route::enter(p) };
+        RawMem::new(BASE)
+    };
+    let mut fa = Frame::new(&mut ma, FRAME_AT, FRAME_LEN);
+    let mut fb = Frame::new(&mut mb, FRAME_AT, FRAME_LEN);
+    for step in 0..n {
+        let addr = framed_address(&mut rng, T::SIZE);
+        let write = rng.below(2) == 0;
+        let v: T = value(&mut rng);
+        let (a, b) = {
+            let pa = NonNull::from(&mut old as &mut dyn Router);
+            // SAFETY: as above.
+            let ga = unsafe { route::enter(pa) };
+            let a = if write {
+                write_via_bytes(&mut fa, addr, v);
+                Vec::new()
+            } else {
+                bits(read_via_bytes::<T, _>(&fa, addr))
+            };
+            drop(ga);
+            let pb = NonNull::from(&mut new as &mut dyn Router);
+            // SAFETY: as above.
+            let _gb = unsafe { route::enter(pb) };
+            let b = if write {
+                fb.write(addr, v);
+                Vec::new()
+            } else {
+                bits(fb.read::<T>(addr))
+            };
+            (a, b)
+        };
+        assert_eq!(
+            a,
+            b,
+            "{} bytes at {addr:#x}, step {step}, write {write}",
+            T::SIZE
+        );
+        assert_eq!(
+            old.log,
+            new.log,
+            "{} bytes at {addr:#x}, step {step}",
+            T::SIZE
+        );
+    }
+    let pa = NonNull::from(&mut old as &mut dyn Router);
+    // SAFETY: as above.
+    let ga = unsafe { route::enter(pa) };
+    let ba = read_via_bytes::<[u8; FRAME_LEN], _>(&fa, FRAME_AT);
+    drop(ga);
+    let pb = NonNull::from(&mut new as &mut dyn Router);
+    // SAFETY: as above.
+    let _gb = unsafe { route::enter(pb) };
+    let bb = fb.read::<[u8; FRAME_LEN]>(FRAME_AT);
+    assert_eq!(ba, bb, "{} byte values, frame", T::SIZE);
+    assert_eq!(old.buf, new.buf, "{} byte values, memory", T::SIZE);
+    assert_eq!(old.log, new.log, "{} byte values, calls", T::SIZE);
+}
+
+#[test]
+fn a_frames_typed_access_matches_the_byte_path() {
+    for seed in 1..=3 {
+        same_framed::<u8>(seed, 3000);
+        same_framed::<u16>(seed, 3000);
+        same_framed::<u32>(seed, 3000);
+        same_framed::<i32>(seed, 3000);
+        same_framed::<u64>(seed, 3000);
+        same_framed::<f32>(seed, 3000);
+        same_framed::<f64>(seed, 3000);
+        same_framed::<[f32; 3]>(seed, 3000);
+        same_framed::<[f32; 4]>(seed, 3000);
+        same_framed::<[u32; 16]>(seed, 3000);
+        same_framed::<[u32; 24]>(seed, 3000);
+        same_framed::<[u8; 100]>(seed, 3000);
     }
 }
