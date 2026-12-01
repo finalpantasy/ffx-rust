@@ -194,28 +194,49 @@ unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     unsafe { wm::DefWindowProcA(h, msg, w, l) }
 }
 
-/// `FFX_HOST_DPI_AWARE=1`: makes the process per-monitor DPI aware before
-/// its first window, so on a scaled display the window, its client area
-/// and the screen are in the display's own pixels (a 3840 x 2160 window is
-/// 3840 x 2160 of them). Without it, as before, the program declares
-/// nothing and Windows scales its windows by the display's factor.
+/// `FFX_HOST_DPI_AWARE=1` (or the `dpi-aware` fix, `docs/fixes.md`):
+/// makes the process per-monitor DPI aware before its first window, so on a
+/// scaled display the window, its client area and the screen are in the
+/// display's own pixels (a 3840 x 2160 window is 3840 x 2160 of them).
+/// Without either, as before, the program declares nothing and Windows
+/// scales its windows by the display's factor. `FFX_HOST_DPI_AWARE=0` or
+/// `1` wins over the fix. The fixes load before the first `register_class`
+/// (`bin/ffx-rust.rs`).
 fn dpi_awareness() {
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if !std::env::var("FFX_HOST_DPI_AWARE").is_ok_and(|v| v == "1") {
+        let var = std::env::var("FFX_HOST_DPI_AWARE").ok();
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::DpiAware);
+        if !dpi_awareness_wanted(var.as_deref(), fix) {
             return;
         }
         // SAFETY: a plain call.
         let ok =
             unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         crate::log::note(&format!(
-            "windows platform: FFX_HOST_DPI_AWARE=1: per-monitor DPI awareness {}",
-            if ok == 0 { "refused" } else { "set" }
+            "windows platform: per-monitor DPI awareness {} ({})",
+            if ok == 0 { "refused" } else { "set" },
+            if matches!(var.as_deref(), Some("0" | "1")) {
+                "FFX_HOST_DPI_AWARE"
+            } else {
+                "the dpi-aware fix"
+            }
         ));
     });
+}
+
+/// Whether the process becomes DPI aware: `var` is `FFX_HOST_DPI_AWARE`.
+/// `fix` false is today's rule (only `1`); `fix` true is the fix (`1` and
+/// `0` win, anything else, or unset, is aware).
+fn dpi_awareness_wanted(var: Option<&str>, fix: bool) -> bool {
+    match var {
+        Some("1") => true,
+        Some("0") => false,
+        _ => fix,
+    }
 }
 
 /// The real structure of a game message.
@@ -759,6 +780,27 @@ pub fn attach_console() {
 
 #[cfg(test)]
 mod tests {
+    use super::dpi_awareness_wanted;
+
+    /// Fix off (today): only `FFX_HOST_DPI_AWARE=1` makes the process aware.
+    #[test]
+    fn dpi_awareness_is_opt_in_without_the_fix() {
+        assert!(!dpi_awareness_wanted(None, false));
+        assert!(!dpi_awareness_wanted(Some("0"), false));
+        assert!(!dpi_awareness_wanted(Some("yes"), false));
+        assert!(dpi_awareness_wanted(Some("1"), false));
+    }
+
+    /// Fix on: the process is DPI aware (the window gets the pixel size the
+    /// settings ask for on a scaled display) unless `FFX_HOST_DPI_AWARE=0`.
+    #[test]
+    fn dpi_awareness_is_on_with_the_fix_unless_the_variable_says_0() {
+        assert!(dpi_awareness_wanted(None, true));
+        assert!(dpi_awareness_wanted(Some("1"), true));
+        assert!(dpi_awareness_wanted(Some("yes"), true));
+        assert!(!dpi_awareness_wanted(Some("0"), true));
+    }
+
     use super::{Platform, WindowRequest, WindowsPlatform, hwnd, wm};
 
     /// The game's switch to windowed mode (`0x0062bf00`, the window mode
