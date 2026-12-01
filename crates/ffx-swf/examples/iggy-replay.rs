@@ -6,7 +6,7 @@
 //! iggy-replay <log> <out dir> [--vbf <FFX_Data.vbf>] [--no-pace] [--smooth]
 //!     [--quality <q>] [--ss <k>] [--force-smooth] [--mipmaps] [--virtual-clock]
 //!     [--no-font] [--float-bounds] [--filter-phase] [--gdraw]
-//!     [--slow <ms>] [--draw-all]
+//!     [--slow <ms>] [--draw-all] [--single-layer]
 //! ```
 //!
 //! `--slow <ms>` prints each log event that took that long or longer
@@ -14,6 +14,8 @@
 //! movie's time goes, its first tick and draw included. `--draw-all`
 //! renders and reads back every draw, not only the screenshots' (a draw's
 //! real cost).
+//! `--single-layer` saves the recorded layer at its display size. Each
+//! screenshot in the log must contain exactly one Iggy layer.
 //!
 //! `--gdraw` is what `ffx-host` plays with (`stage::gdraw_like`,
 //! `Render::gdraw`): every switch below and stage quality `low`; put
@@ -100,6 +102,7 @@ fn main() -> Result<()> {
     let mut no_font = false;
     let mut slow_ms: Option<f64> = None;
     let mut draw_all = false;
+    let mut single_layer = false;
     let mut render = ffx_swf::stage::Render::default();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -122,6 +125,7 @@ fn main() -> Result<()> {
             }
             "--slow" => slow_ms = args.next().and_then(|v| v.parse().ok()),
             "--draw-all" => draw_all = true,
+            "--single-layer" => single_layer = true,
             "--quality" => render.quality = args.next(),
             "--ss" => render.ss = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             _ => bail!("unknown argument {a}"),
@@ -272,21 +276,28 @@ fn main() -> Result<()> {
             Event::Callback { .. } => {}
             Event::Shot { path, update } => {
                 let name = shot_name(path);
-                let mut img = RgbaImage::new(1280, 720);
-                if let Some(u) = update
-                    && let Some(list) = kept.get(u)
-                {
-                    for (_, layer) in list {
+                let path = out.join(format!("{name}-ruffle.png"));
+                let layers = update
+                    .and_then(|u| kept.get(&u))
+                    .map_or(&[][..], Vec::as_slice);
+                if single_layer {
+                    let [(_, layer)] = layers else {
+                        bail!(
+                            "{name}: expected one recorded Iggy layer, found {}",
+                            layers.len()
+                        );
+                    };
+                    layer.save(path)?;
+                } else {
+                    let mut img = RgbaImage::new(1280, 720);
+                    for (_, layer) in layers {
                         if layer.dimensions() == img.dimensions() {
                             ffx_swf::compose::over(&mut img, layer);
                         }
                     }
+                    img.save(path)?;
                 }
-                img.save(out.join(format!("{name}-ruffle.png")))?;
-                eprintln!(
-                    "{name}: update {update:?}, {} layers",
-                    kept.get(&update.unwrap_or(u32::MAX)).map_or(0, Vec::len)
-                );
+                eprintln!("{name}: update {update:?}, {} layers", layers.len());
             }
         }
         if let (Some(limit), Some(what)) = (slow_ms, what) {
