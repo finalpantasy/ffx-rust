@@ -246,6 +246,25 @@ impl Heap {
         }
         mem.read(p - 4)
     }
+
+    /// The heap's use, for statistics (the harness's `heap`): the bytes
+    /// below the bump pointer (headers included), the bytes left above
+    /// it, and the free lists' blocks and bytes.
+    #[must_use]
+    pub fn stats(&self) -> (u32, u32, usize, u64) {
+        let blocks: usize = self.free.values().map(Vec::len).sum();
+        let bytes: u64 = self
+            .free
+            .iter()
+            .map(|(&size, list)| u64::from(size) * u64::try_from(list.len()).unwrap_or(0))
+            .sum();
+        (
+            self.next - self.range.0,
+            self.range.1 - self.next,
+            blocks,
+            bytes,
+        )
+    }
 }
 
 pub(crate) fn a(args: &Args, i: usize) -> u32 {

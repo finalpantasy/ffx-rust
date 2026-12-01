@@ -1150,6 +1150,45 @@ impl Gfx {
         !self.config.no_record
     }
 
+    /// What the layer holds, for statistics (the harness's `heap`): its
+    /// tables' sizes, the COM objects ever made and those still
+    /// referenced, and the arena copies (count and bytes) of resources
+    /// still referenced (`copies`) and released (`dead`), and of both the
+    /// immutable buffers' (`imm`).
+    #[must_use]
+    pub fn held(&self) -> String {
+        let (objects, live) = self.com.counts();
+        // (count, bytes) of copies: live, dead, immutable buffers'
+        let mut c = [(0u32, 0u64); 3];
+        let mut seen = 0usize;
+        for (id, r) in &self.resources {
+            seen += r.seen.len();
+            if r.copy == 0 {
+                continue;
+            }
+            let dead = self.com.get(*id).is_some_and(|o| o.refs == 0);
+            let immutable = r.dims == 0 && r.desc.get(1) == Some(&1);
+            for (i, on) in [!dead, dead, immutable].into_iter().enumerate() {
+                if on {
+                    c[i].0 += 1;
+                    c[i].1 += u64::from(r.size.max(16));
+                }
+            }
+        }
+        format!(
+            "resources {} views {} descs {} objects {objects} live {live} copies {} copy_bytes {}              dead {} dead_bytes {} imm {} imm_bytes {} seen_bytes {seen}",
+            self.resources.len(),
+            self.views.len(),
+            self.descs.len(),
+            c[0].0,
+            c[0].1,
+            c[1].0,
+            c[1].1,
+            c[2].0,
+            c[2].1,
+        )
+    }
+
     /// Hands `h` out through `out` with a reference (`GetDevice`,
     /// `GetImmediateContext`, ...).
     fn hand_out(&mut self, e: &Exec, h: u32, out: u32) -> u32 {
