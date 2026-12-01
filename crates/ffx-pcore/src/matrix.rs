@@ -17,17 +17,35 @@ pub mod bridge {
     use ffx_bridge::x87::{self, Reg};
     use ffx_graphic::host::Host;
 
+    /// Whether `len` bytes at `a` and at `b` are the same bytes or none
+    /// shared: then reading all of the input before writing equals the
+    /// originals' word-by-word order. Otherwise the originals' order is
+    /// kept (an output over a part of an input).
+    #[inline]
+    fn apart(a: u32, b: u32, len: u32) -> bool {
+        a == b || disjoint(a, len, b, len)
+    }
+
+    /// Whether `alen` bytes at `a` and `blen` bytes at `b` share none.
+    #[inline]
+    fn disjoint(a: u32, alen: u32, b: u32, blen: u32) -> bool {
+        a.wrapping_sub(b) >= blen && b.wrapping_sub(a) >= alen
+    }
+
     /// `fld dword [src]` as an x87 value.
+    #[inline]
     fn ld(h: &impl Host, src: u32) -> f64 {
         x87::load(h.read(src))
     }
 
     /// `fstp dword [dst]`.
+    #[inline]
     fn st(h: &mut impl Host, dst: u32, x: f64) {
         h.write(dst, x87::store(x));
     }
 
     /// `fld dword [src]; fstp dword [dst]`.
+    #[inline]
     fn cp(h: &mut impl Host, dst: u32, src: u32) {
         let x = ld(h, src);
         st(h, dst, x);
@@ -37,6 +55,12 @@ pub mod bridge {
     fn ld3(h: &impl Host, src: u32) -> [f64; 3] {
         [ld(h, src), ld(h, src + 4), ld(h, src + 8)]
     }
+
+    /// The `f32` bits of 1.0.
+    const ONE: u32 = 0x3f80_0000;
+
+    /// The identity's words.
+    const IDENTITY: [u32; 16] = [ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE];
 
     /// Stores three floats.
     fn st3(h: &mut impl Host, dst: u32, v: [f64; 3]) {
@@ -48,7 +72,11 @@ pub mod bridge {
     /// `0x00453340` / `0x004c9430(this, m)`: `this = m`; `this`. The first
     /// copies word by word, the second row by row (all four read first).
     pub fn copy(h: &mut impl Host, this: u32, m: u32, by_rows: bool) -> u32 {
-        if by_rows {
+        if apart(this, m, 64) {
+            // one read, one write: the same bytes as either order
+            let w: [u32; 16] = words(h, m);
+            h.write(this, w.map(x87::quiet));
+        } else if by_rows {
             for r in 0..4 {
                 let row: [u32; 4] = std::array::from_fn(|i| h.read(m + 16 * r + 4 * i as u32));
                 for (i, w) in row.into_iter().enumerate() {
@@ -66,6 +94,21 @@ pub mod bridge {
     /// `0x00450d40(this, r0, r1, r2, r3)`: the rows from four vectors;
     /// `this`.
     pub fn from_rows(h: &mut impl Host, this: u32, rows: [u32; 4]) -> u32 {
+        if rows.iter().all(|&src| disjoint(this, 64, src, 16)) {
+            let mut out = [0u32; 16];
+            if rows[1] == rows[0].wrapping_add(16)
+                && rows[2] == rows[0].wrapping_add(32)
+                && rows[3] == rows[0].wrapping_add(48)
+            {
+                out = words(h, rows[0]);
+            } else {
+                for (r, src) in rows.into_iter().enumerate() {
+                    out[4 * r..4 * r + 4].copy_from_slice(&words::<4>(h, src));
+                }
+            }
+            h.write(this, out.map(x87::quiet));
+            return this;
+        }
         for (r, src) in rows.into_iter().enumerate() {
             for i in 0..4 {
                 cp(h, this + 16 * r as u32 + 4 * i, src + 4 * i);
@@ -77,18 +120,16 @@ pub mod bridge {
     /// `0x00450de0(this, a, b, c, d)`: rows `(a, 0)`, `(b, 0)`, `(c, 0)`,
     /// `(d, 1)` from four 3-vectors (all read first); `this`.
     pub fn from_axes(h: &mut impl Host, this: u32, axes: [u32; 4]) -> u32 {
-        let d = ld3(h, axes[3]);
-        let c = ld3(h, axes[2]);
-        let b = ld3(h, axes[1]);
-        let a = ld3(h, axes[0]);
+        let d: [u32; 3] = words(h, axes[3]);
+        let c: [u32; 3] = words(h, axes[2]);
+        let b: [u32; 3] = words(h, axes[1]);
+        let a: [u32; 3] = words(h, axes[0]);
+        let mut out = [0u32; 16];
         for (r, v) in [a, b, c, d].into_iter().enumerate() {
-            st3(h, this + 16 * r as u32, v);
-            st(
-                h,
-                this + 16 * r as u32 + 0xc,
-                if r == 3 { 1.0 } else { 0.0 },
-            );
+            out[4 * r..4 * r + 3].copy_from_slice(&v.map(x87::quiet));
         }
+        out[15] = ONE;
+        h.write(this, out);
         this
     }
 
@@ -96,6 +137,20 @@ pub mod bridge {
     /// (12 floats): rows `(m3, m7, m11, 0)`, `(m0, m1, m2, 0)`,
     /// `(m4, m5, m6, 0)`, `(m8, m9, m10, 1)`; `this`.
     pub fn from_3x4(h: &mut impl Host, this: u32, m: u32) -> u32 {
+        if disjoint(this, 64, m, 48) {
+            let a: [u32; 12] = words(h, m);
+            let q = a.map(x87::quiet);
+            h.write(
+                this,
+                [
+                    q[3], q[7], q[11], 0, //
+                    q[0], q[1], q[2], 0, //
+                    q[4], q[5], q[6], 0, //
+                    q[8], q[9], q[10], ONE,
+                ],
+            );
+            return this;
+        }
         let t = [ld(h, m + 0xc), ld(h, m + 0x1c), ld(h, m + 0x2c)];
         st3(h, this, t);
         st(h, this + 0xc, 0.0);
@@ -110,6 +165,19 @@ pub mod bridge {
     /// `PMatrix4_toWorldMatrix3x4` `0x00451190(dst, m)`: the 3x4 of rows
     /// 1-3 of `m`, with row 0's first three in the last column; `dst`.
     pub fn to_world_3x4(h: &mut impl Host, dst: u32, m: u32) -> u32 {
+        if disjoint(dst, 48, m, 64) {
+            let w: [u32; 16] = words(h, m);
+            let q = w.map(x87::quiet);
+            h.write(
+                dst,
+                [
+                    q[4], q[5], q[6], q[0], //
+                    q[8], q[9], q[10], q[1], //
+                    q[12], q[13], q[14], q[2],
+                ],
+            );
+            return dst;
+        }
         let row0: [u32; 4] = std::array::from_fn(|i| h.read(m + 4 * i as u32));
         for r in 0..3 {
             let row: [u32; 4] = std::array::from_fn(|i| h.read(m + 16 * (r + 1) + 4 * i as u32));
@@ -123,31 +191,9 @@ pub mod bridge {
         dst
     }
 
-    /// The identity's stores in `0x00451bb0`'s order (word index, 1 or 0).
-    const IDENTITY_ORDER: [(u32, bool); 16] = [
-        (0, true),
-        (1, false),
-        (2, false),
-        (3, false),
-        (4, false),
-        (6, false),
-        (7, false),
-        (5, true),
-        (8, false),
-        (9, false),
-        (11, false),
-        (10, true),
-        (12, false),
-        (13, false),
-        (14, false),
-        (15, true),
-    ];
-
     /// `PMatrix4_Identity` `0x00451bb0(out)`: the identity; `out`.
     pub fn identity(h: &mut impl Host, out: u32) -> u32 {
-        for (i, one) in IDENTITY_ORDER {
-            st(h, out + 4 * i, if one { 1.0 } else { 0.0 });
-        }
+        h.write(out, IDENTITY);
         out
     }
 
@@ -221,34 +267,25 @@ pub mod bridge {
 
     /// The identity in `scratch`, then [`to_world_3x4`] into `dst`.
     fn world_identity_into(h: &mut impl Host, scratch: u32, dst: u32) {
-        // the original's frame stores, in its order
-        const ORDER: [(u32, bool); 16] = [
-            (0, true),
-            (1, false),
-            (2, false),
-            (3, false),
-            (4, false),
-            (6, false),
-            (7, false),
-            (8, false),
-            (9, false),
-            (11, false),
-            (12, false),
-            (13, false),
-            (14, false),
-            (5, true),
-            (10, true),
-            (15, true),
-        ];
-        for (i, one) in ORDER {
-            st(h, scratch + 4 * i, if one { 1.0 } else { 0.0 });
-        }
+        // the original's frame stores (only their bytes matter)
+        h.write(scratch, IDENTITY);
         to_world_3x4(h, dst, scratch);
     }
 
     /// `0x004c9360(this, m)`: `m`'s affine part (rows' fourth words
     /// `0, 0, 0, 1`); `this`.
     pub fn affine(h: &mut impl Host, this: u32, m: u32) -> u32 {
+        if apart(this, m, 64) {
+            let w: [u32; 16] = words(h, m);
+            let mut out = [0u32; 16];
+            for r in 0..4 {
+                let v = [w[4 * r], w[4 * r + 1], w[4 * r + 2]];
+                out[4 * r..4 * r + 3].copy_from_slice(&v.map(x87::quiet));
+            }
+            out[15] = ONE;
+            h.write(this, out);
+            return this;
+        }
         for r in 0..4 {
             let v = ld3(h, m + 16 * r);
             st3(h, this + 16 * r, v);
@@ -279,16 +316,24 @@ pub mod bridge {
     }
 
     /// Reads 16 floats.
+    #[inline]
     fn read16(h: &impl Host, m: u32) -> [f32; 16] {
-        std::array::from_fn(|i| h.read(m + 4 * i as u32))
+        h.read(m)
     }
 
     /// `PMatrix4_RowTimes` `0x004c9c20(m, out, v)`: `out = v m` (4-vector);
     /// `out`.
     pub fn row_times_vector(h: &mut impl Host, m: u32, out: u32, v: u32) -> u32 {
+        if disjoint(out, 16, m, 64) && disjoint(out, 16, v, 16) {
+            let mm = read16(h, m);
+            let vv: [f32; 4] = h.read(v);
+            let r: [u32; 4] = std::array::from_fn(|c| x87::store(row_times(&mm, &vv, c, false)));
+            h.write(out, r);
+            return out;
+        }
         for c in 0..4 {
             let mm = read16(h, m);
-            let vv: [f32; 4] = std::array::from_fn(|i| h.read(v + 4 * i as u32));
+            let vv: [f32; 4] = h.read(v);
             let x = row_times(&mm, &vv, c, false);
             st(h, out + 4 * c as u32, x);
         }
@@ -298,9 +343,18 @@ pub mod bridge {
     /// `PMatrix4_TransformPoint` `0x004c9cb0(m, out, p)`: `out = (p, 1) m`;
     /// `out`.
     pub fn transform_point(h: &mut impl Host, m: u32, out: u32, p: u32) -> u32 {
+        if disjoint(out, 16, m, 64) && disjoint(out, 16, p, 12) {
+            let mm = read16(h, m);
+            let [x, y, z]: [f32; 3] = h.read(p);
+            let pp = [x, y, z, 0.0];
+            let r: [u32; 4] = std::array::from_fn(|c| x87::store(row_times(&mm, &pp, c, true)));
+            h.write(out, r);
+            return out;
+        }
         for c in 0..4 {
             let mm = read16(h, m);
-            let pp: [f32; 4] = [h.read(p), h.read(p + 4), h.read(p + 8), 0.0];
+            let [x, y, z]: [f32; 3] = h.read(p);
+            let pp: [f32; 4] = [x, y, z, 0.0];
             let x = row_times(&mm, &pp, c, true);
             st(h, out + 4 * c as u32, x);
         }
@@ -326,8 +380,9 @@ pub mod bridge {
     }
 
     /// `n` words.
+    #[inline]
     fn words<const N: usize>(h: &impl Host, at: u32) -> [u32; N] {
-        std::array::from_fn(|i| h.read(at + 4 * i as u32))
+        h.read(at)
     }
 
     /// `0x004ca140`'s sums: `v` (3 floats) times the 3x4 `m`'s rotation,
@@ -351,14 +406,12 @@ pub mod bridge {
     /// Stores a 3-vector as the originals do: `y` (`fstp`), `x` (a word
     /// copy), `z` (`fstp`).
     fn put3(h: &mut impl Host, out: u32, v: [u32; 3]) {
-        h.write(out + 4, x87::store(x87::load(v[1])));
-        h.write(out, v[0]);
-        h.write(out + 8, x87::store(x87::load(v[2])));
+        h.write(out, [v[0], x87::quiet(v[1]), x87::quiet(v[2])]);
     }
 
     /// The `fld`/`fstp` copy of three floats.
     fn quiet3(h: &impl Host, at: u32) -> [u32; 3] {
-        std::array::from_fn(|i| x87::store(ld(h, at + 4 * i as u32)))
+        words::<3>(h, at).map(x87::quiet)
     }
 
     /// `0x004c9eb0(m, out, p)`: `out = (p, 1) m`, three components;
@@ -384,21 +437,21 @@ pub mod bridge {
     /// matrices (rows 0-2 of `b` through [`rotate3`], row 3 through
     /// [`transform3`], then `PMatrix4_FromAxes`); `out`.
     pub fn mul_affine(h: &mut impl Host, a: u32, out: u32, b: u32) -> u32 {
-        let r3 = quiet3(h, b + 0x30);
-        let r2 = quiet3(h, b + 0x20);
-        let r1 = quiet3(h, b + 0x10);
-        let r0 = quiet3(h, b);
+        // rows 0 to 2 and the first three words of row 3, one read
+        let bw: [u32; 15] = words(h, b);
+        let row = |r: usize| [bw[4 * r], bw[4 * r + 1], bw[4 * r + 2]].map(x87::quiet);
+        let (r3, r2, r1, r0) = (row(3), row(2), row(1), row(0));
         let am: [u32; 16] = words(h, a);
         let d = transform(&am, r3);
         let c = rotate(&am, r2);
         let bb = rotate(&am, r1);
         let aa = rotate(&am, r0);
+        let mut o = [0u32; 16];
         for (r, v) in [aa, bb, c, d].into_iter().enumerate() {
-            for (i, w) in v.into_iter().enumerate() {
-                h.write(out + 16 * r as u32 + 4 * i as u32, x87::store(x87::load(w)));
-            }
-            st(h, out + 16 * r as u32 + 0xc, if r == 3 { 1.0 } else { 0.0 });
+            o[4 * r..4 * r + 3].copy_from_slice(&v.map(x87::quiet));
         }
+        o[15] = ONE;
+        h.write(out, o);
         out
     }
 
@@ -409,23 +462,19 @@ pub mod bridge {
         let am = read16(h, a);
         let bm = read16(h, b);
         let e = |i: usize| Reg::load(am[i]);
-        let mut rows = [[0u32; 4]; 4];
-        for (r, row) in rows.iter_mut().enumerate().take(3) {
-            for (c, w) in row.iter_mut().enumerate() {
+        let mut rows = [0u32; 16];
+        for r in 0..3 {
+            for c in 0..4 {
                 let s = (Reg::load(bm[4 * r]) * e(c) + Reg::load(bm[4 * r + 1]) * e(4 + c))
                     + Reg::load(bm[4 * r + 2]) * e(8 + c);
-                *w = x87::store(s.value());
+                rows[4 * r + c] = x87::store(s.value());
             }
         }
         let p = [bm[12], bm[13], bm[14], 0.0];
-        for (c, w) in rows[3].iter_mut().enumerate() {
-            *w = x87::store(row_times(&am, &p, c, true));
+        for c in 0..4 {
+            rows[12 + c] = x87::store(row_times(&am, &p, c, true));
         }
-        for (r, row) in rows.into_iter().enumerate() {
-            for (c, w) in row.into_iter().enumerate() {
-                h.write(out + 16 * r as u32 + 4 * c as u32, x87::store(x87::load(w)));
-            }
-        }
+        h.write(out, rows.map(x87::quiet));
         out
     }
 
@@ -443,29 +492,179 @@ pub mod bridge {
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ];
+        let mut o = [0u32; 16];
         for (r, row) in rows.into_iter().enumerate() {
             for (i, x) in row.into_iter().enumerate() {
-                st(h, out + 16 * r as u32 + 4 * i as u32, x);
+                o[4 * r + i] = x87::store(x);
             }
         }
+        h.write(out, o);
         out
     }
 
     /// `0x004cd270(out, v)`: the scale `diag(v.x, v.y, v.z, 1)`; `out`.
     pub fn scale(h: &mut impl Host, out: u32, v: u32) -> u32 {
-        let z = ld(h, v + 8);
-        let y = ld(h, v + 4);
-        let x = ld(h, v);
-        for i in 0..16 {
-            let d = match i {
-                0 => x,
-                5 => y,
-                10 => z,
-                15 => 1.0,
-                _ => 0.0,
-            };
-            st(h, out + 4 * i, d);
-        }
+        let [x, y, z]: [u32; 3] = words(h, v);
+        let mut o = [0u32; 16];
+        o[0] = x87::quiet(x);
+        o[5] = x87::quiet(y);
+        o[10] = x87::quiet(z);
+        o[15] = ONE;
+        h.write(out, o);
         out
+    }
+}
+
+/// The helpers as they were before they read and wrote whole matrices at a
+/// time, for [`tests`] to compare against.
+#[cfg(test)]
+#[allow(dead_code, clippy::pedantic)]
+#[path = "matrix_ref.rs"]
+mod reference;
+
+#[cfg(test)]
+mod tests {
+    use super::{bridge, reference};
+    use ffx_bridge::{Mem, VecMem};
+    use ffx_graphic::host::{Conv, Host};
+
+    const BASE: u32 = 0x1_0000;
+    const LEN: usize = 0x400;
+
+    /// Test memory with no original code behind it.
+    struct Th(VecMem);
+
+    impl Mem for Th {
+        fn read_bytes(&self, addr: u32, out: &mut [u8]) {
+            self.0.read_bytes(addr, out);
+        }
+        fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+            self.0.write_bytes(addr, data);
+        }
+        fn image_base(&self) -> u32 {
+            self.0.image_base()
+        }
+    }
+
+    impl Host for Th {
+        fn call(&mut self, _: u32, _: Conv, _: &[u32]) -> u32 {
+            0
+        }
+        fn scratch(&mut self) -> u32 {
+            0
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        fn word(&mut self) -> u32 {
+            let r = self.next();
+            let b = (r >> 8) as u32;
+            match r % 9 {
+                0 => b,
+                // signalling and quiet NaNs, both signs
+                1 => 0x7f80_0000 | (b & 0x807f_ffff) | 1,
+                2 => 0x7fc0_0000 | (b & 0x803f_ffff),
+                // denormals, zeros
+                3 => b & 0x807f_ffff,
+                // infinities, the largest numbers
+                4 => [0x7f80_0000, 0xff80_0000, 0x7f7f_ffff, 0x8000_0000][(b & 3) as usize],
+                // ordinary values, mixed magnitudes
+                5 => ((1.0 + f64::from(b % 1000) / 7.0) as f32).to_bits(),
+                6 => (-(f64::from(b % 20_000) / 3.0) as f32).to_bits(),
+                7 => 0x3f80_0000 | (b & 0x007f_ffff),
+                _ => 0x3380_0000 | (b & 0x00ff_ffff),
+            }
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        fn below(&mut self, n: u64) -> u32 {
+            (self.next() % n) as u32
+        }
+    }
+
+    /// Runs `new` and `old` on the same random memory with the same
+    /// argument addresses (apart, equal, or overlapping); the results and
+    /// every byte of memory must agree.
+    fn run<R: PartialEq + std::fmt::Debug>(
+        name: &str,
+        seed: u64,
+        new: impl Fn(&mut Th, [u32; 4]) -> R,
+        old: impl Fn(&mut Th, [u32; 4]) -> R,
+    ) {
+        let mut rng = Rng(seed);
+        for i in 0..30_000 {
+            let mut mem = VecMem::new(BASE, LEN);
+            for w in mem.bytes.as_chunks_mut::<4>().0 {
+                *w = rng.word().to_le_bytes();
+            }
+            let mut a = [0u32; 4];
+            let kind = rng.below(4);
+            for (k, slot) in a.iter_mut().enumerate() {
+                *slot = BASE
+                    + match kind {
+                        // apart
+                        0 | 1 => 0x40 * k as u32 * 2,
+                        // over each other, on the word grid
+                        2 => 4 * rng.below(40),
+                        // sometimes the very same address
+                        _ => [0, 4, 8, 16, 0x30, 0x40][rng.below(6) as usize],
+                    };
+            }
+            let (mut x, mut y) = (Th(mem.clone()), Th(mem));
+            let (rx, ry) = (new(&mut x, a), old(&mut y, a));
+            assert_eq!(rx, ry, "{name} {i} result at {a:x?}");
+            assert!(x.0.bytes == y.0.bytes, "{name} {i} memory at {a:x?}");
+        }
+    }
+
+    macro_rules! pair {
+        ($name:ident, $seed:expr, |$a:ident| ($($arg:expr),*)) => {
+            run(
+                stringify!($name),
+                $seed,
+                |m, $a| bridge::$name(m, $($arg),*),
+                |m, $a| reference::bridge::$name(m, $($arg),*),
+            )
+        };
+    }
+
+    #[test]
+    fn whole_matrix_reads_and_writes_equal_the_word_by_word_ones() {
+        pair!(copy, 1, |a| (a[0], a[1], false));
+        run(
+            "copy rows",
+            2,
+            |m, a| bridge::copy(m, a[0], a[1], true),
+            |m, a| reference::bridge::copy(m, a[0], a[1], true),
+        );
+        pair!(from_rows, 3, |a| (a[0], [a[1], a[2], a[3], a[1] + 16]));
+        run(
+            "from_rows contiguous",
+            4,
+            |m, a| bridge::from_rows(m, a[0], [a[1], a[1] + 16, a[1] + 32, a[1] + 48]),
+            |m, a| reference::bridge::from_rows(m, a[0], [a[1], a[1] + 16, a[1] + 32, a[1] + 48]),
+        );
+        pair!(from_axes, 5, |a| (a[0], [a[1], a[2], a[3], a[1] + 12]));
+        pair!(from_3x4, 6, |a| (a[0], a[1]));
+        pair!(to_world_3x4, 7, |a| (a[0], a[1]));
+        pair!(identity, 8, |a| (a[0]));
+        pair!(world_identity, 9, |a| (a[0], a[1]));
+        pair!(affine, 10, |a| (a[0], a[1]));
+        pair!(row_times_vector, 11, |a| (a[0], a[1], a[2]));
+        pair!(transform_point, 12, |a| (a[0], a[1], a[2]));
+        pair!(times_rows, 13, |a| (a[0], a[1], a[2], a[3]));
+        pair!(transform3, 14, |a| (a[0], a[1], a[2]));
+        pair!(rotate3, 15, |a| (a[0], a[1], a[2]));
+        pair!(mul_affine, 16, |a| (a[0], a[1], a[2]));
+        pair!(multiply, 17, |a| (a[0], a[1], a[2]));
+        pair!(scale, 18, |a| (a[0], a[1]));
     }
 }
