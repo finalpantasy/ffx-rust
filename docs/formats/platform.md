@@ -266,6 +266,8 @@ product GUID's first dword; `CoUninitialize`). A match makes a
 `g_XInputPadCount` (`0x00cca30c`) while it is below 4: **the index is the
 enumeration order, not the controller's XInput slot**. Without a pad the
 game never calls XInput.
+The host's `xinput-slot-order` fix (`docs/fixes.md`) maps the game's index to the
+n-th connected XInput slot, so a pad in slot 1 to 3 works.
 
 | Class | vtable | Update | State |
 |---|---|---|---|
