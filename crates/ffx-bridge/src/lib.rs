@@ -18,6 +18,7 @@ pub mod fixes;
 pub mod frame;
 pub mod route;
 pub mod snapshot;
+pub mod voice;
 pub mod x87;
 
 #[cfg(all(test, not(target_pointer_width = "32")))]

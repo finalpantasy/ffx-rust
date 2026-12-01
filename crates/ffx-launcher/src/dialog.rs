@@ -8,11 +8,17 @@
 use crate::app::{Assets, SANS};
 use crate::ini::Settings;
 use crate::menu::{self, Texts};
-use crate::settings::{Dialog, LANGUAGES};
+use crate::settings::{Dialog, LANGUAGES, VOICE_LANGUAGES};
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Vec2};
 
-/// The dialog's size: `ConfigForm`'s 425 × 480, and 60 for the mods.
-pub const SIZE: Vec2 = Vec2::new(425.0, 540.0);
+/// The dialog's size: `ConfigForm`'s 425 × 480, 60 for the mods and 30 for
+/// the voice language.
+pub const SIZE: Vec2 = Vec2::new(425.0, 570.0);
+/// How far everything from the "Audio" heading down moved for the voice
+/// language's row under the text language.
+const VOICE_H: f32 = 30.0;
+/// The first y the voice language's row pushes down (the "Audio" heading).
+const AUDIO_Y: f32 = 100.0;
 /// How far the line and the buttons moved down for the mods.
 const MODS_H: f32 = 60.0;
 /// The headings' colour (`label1`, `label4`, `label6`).
@@ -133,14 +139,17 @@ impl DialogWindow {
 
     #[allow(clippy::too_many_lines)] // one control after the other, as InitializeComponent
     fn controls(&mut self, ui: &mut egui::Ui, o: Pos2, assets: &mut Assets, out: &mut Out) {
+        // the original's y; from the Audio heading down, ffx-rust's row has
+        // pushed it down
+        let low = |y: f32| if y >= AUDIO_Y { y + VOICE_H } else { y };
         let at = |x: f32, y: f32, w: f32, h: f32| {
-            Rect::from_min_size(o + Vec2::new(x, y), Vec2::new(w, h))
+            Rect::from_min_size(o + Vec2::new(x, low(y)), Vec2::new(w, h))
         };
         let sans = |px: f32| FontId::new(px, FontFamily::Name(SANS.into()));
         let painter = ui.painter().clone();
         let label = |x: f32, y: f32, text: &str, px: f32, color: Color32| {
             painter.text(
-                o + Vec2::new(x, y),
+                o + Vec2::new(x, low(y)),
                 egui::Align2::LEFT_TOP,
                 text,
                 sans(px),
@@ -196,6 +205,15 @@ impl DialogWindow {
             "language",
             &mut d.language,
             &LANGUAGES.map(|l| l.1.to_owned()),
+        );
+        // ffx-rust's row: the voices, sound effects and movies' language
+        label(22.0, 78.0, "Voice", small, Color32::BLACK);
+        combo(
+            ui,
+            at(195.0, 76.0, 199.0, 24.0),
+            "voice-language",
+            &mut d.voice,
+            &VOICE_LANGUAGES.map(|l| l.1.to_owned()),
         );
         if let Some(sel) = &mut d.resolution {
             combo(

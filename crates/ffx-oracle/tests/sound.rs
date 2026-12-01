@@ -2122,6 +2122,48 @@ fn ffx_fmod_methods() {
     }
 }
 
+/// `FfxFmod::soundInit` with the voice language Japanese
+/// (`ffx_bridge::voice`): on any language the port does what the original
+/// does on the language `audio_kind` makes of it, so the voice, the sfx
+/// English byte and everything the voice and music load after are the
+/// Japanese game's (the recorded calls and the written bytes agree).
+#[test]
+fn sound_init_with_a_japanese_voice() {
+    let mut rng = Xorshift(0x5eed_0024);
+    for (world, mut a, mut b) in worlds() {
+        let (a, b) = (&mut a, &mut b);
+        for _ in 0..30 {
+            a.reset_heap();
+            b.reset_heap();
+            let (m, _) = fake_fmod(a, b, &mut rng);
+            fmod_rets(a, b, &mut rng);
+            let at = a.rebase(LANG);
+            let lang = rng.below(7);
+            let heard = ffx_bridge::voice::audio_kind(lang, true);
+            assert_eq!(heard == 0, matches!(lang, 0..=2), "language {lang}");
+            // the original reads what the voice setting makes of the
+            // text's language; the cell goes back after the port's run, as
+            // the diff compares it
+            put(a, b, at, lang);
+            a.write(at, &heard.to_le_bytes()).unwrap();
+            check(
+                "FfxFmod::soundInit (Japanese voice)",
+                a,
+                b,
+                0x0070_7080,
+                Conv::Thiscall(m),
+                &[],
+                |h| {
+                    let r = x::sound_init_with(h, m, true);
+                    h.write(at, heard);
+                    Some(r)
+                },
+            );
+        }
+        eprintln!("{world}: soundInit with a Japanese voice agrees");
+    }
+}
+
 /// The object methods ported (left unrecorded in `fmod_objects`).
 const OBJECTS: &[u32] = &[
     xc::MUSIC_PLAY_STATE,

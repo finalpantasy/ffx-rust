@@ -134,6 +134,9 @@ tools/build-host.sh        # x86_64-pc-windows-msvc, through cargo xwin (Unicorn
   needs Java (`playerglobal`): PC2 has none, so its `ffx-rust.exe` is built
   on the main machine and copied in (`run-all.sh` with `FFX_NO_BUILD=1`
   uses the one in `target/`).
+- `FFX_HOST_OPEN_LOG=FILE`: appends every file the game opens (`r PATH` /
+  `w PATH`), in any run (the open census of `docs/voice-language.md`);
+  `FFX_VOICE_LANGUAGE=jp|follow`: the voice language (same document).
 - `FFX_HOST_NOTES=1`: the run's notes (turns, Iggy calls, FMOD loads, a
   game thread that failed) on stderr as they happen (the harness's
   `notes` lists them too); `FFX_HOST_IGGY_OUT=DIR` (feature `swf`): every
