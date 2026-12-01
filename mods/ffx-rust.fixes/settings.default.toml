@@ -30,3 +30,7 @@ keep-display-awake = true
 # @label Survive a failed save
 # @restart
 save-write-failure = true
+# A crash or power loss while the game saves no longer destroys the old save.
+# @label Safe save writes
+# @restart
+save-atomic-write = true
