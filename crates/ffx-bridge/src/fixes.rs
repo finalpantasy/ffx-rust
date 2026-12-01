@@ -36,16 +36,20 @@ pub enum Fix {
     /// `keep-display-awake`: the display stays awake during play, as the
     /// game asks.
     KeepDisplayAwake,
+    /// `save-write-failure`: a menu save whose file cannot be opened no
+    /// longer crashes the game.
+    SaveWriteFailure,
 }
 
 impl Fix {
     /// Every fix, in bit order.
-    pub const ALL: [Fix; 5] = [
+    pub const ALL: [Fix; 6] = [
         Fix::FarplaneVideo,
         Fix::BattleOver16Hits,
         Fix::RumbleGraded,
         Fix::DpiAware,
         Fix::KeepDisplayAwake,
+        Fix::SaveWriteFailure,
     ];
 
     /// The id players and `FFX_FIXES` use (the settings key).
@@ -57,6 +61,7 @@ impl Fix {
             Fix::RumbleGraded => "rumble-graded",
             Fix::DpiAware => "dpi-aware",
             Fix::KeepDisplayAwake => "keep-display-awake",
+            Fix::SaveWriteFailure => "save-write-failure",
         }
     }
 

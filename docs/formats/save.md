@@ -63,6 +63,10 @@ Everything `FFX.exe` writes into the Documents folder (every `_wfopen`/
   the save is written at the player worker's next position sync
   (`Atel_SyncWorkerPos_00869e40` -> `AutoSave_DebugSave_00647e10`). So
   loading a save and entering its map writes `ffx_000` as well.
+  The menu writer stores a byte to address 0 when `_wfopen` returns NULL
+  (a lock, a read-only folder), which crashes the game on purpose; the
+  autosave ignores a failed open. Neither checks `fwrite` or `fclose`.
+  The `save-write-failure` fix (docs/fixes.md) retries and then cancels.
 - **`GameSetting.ini`** (`Settings_Save` `0x00401d80`,
   `docs/formats/platform.md` "The settings file"): `Key=Value`, LF, in key
   order, when the file is missing at boot, when the ffx key bindings were
