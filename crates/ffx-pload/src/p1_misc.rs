@@ -821,9 +821,14 @@ pub mod bridge {
             let (ra, rb) = (&mut ba[..k * 4], &mut bb[..k * 4]);
             m.read_bytes(b + off, rb);
             m.read_bytes(a + off, ra);
-            for (ea, eb) in ra.chunks_exact_mut(4).zip(rb.chunks_exact(4)) {
-                let xa = u32::from_le_bytes([ea[0], ea[1], ea[2], ea[3]]);
-                let xb = u32::from_le_bytes([eb[0], eb[1], eb[2], eb[3]]);
+            for (ea, eb) in ra
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rb.as_chunks::<4>().0)
+            {
+                let xa = u32::from_le_bytes(*ea);
+                let xb = u32::from_le_bytes(*eb);
                 let r = f64::from(f32::from_bits(xb)) * f1 + f64::from(f32::from_bits(xa)) * f0;
                 let bits = if r.is_nan() {
                     let x = x87::mul(x87::load(xb), f1);
