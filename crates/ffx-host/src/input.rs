@@ -169,6 +169,7 @@ pub(crate) mod trace {
 
     /// The window's activation (`WM_ACTIVATE`): each change, the first
     /// few times.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows platform notes it
     pub fn activation(window: u32, state: u32) {
         changed("activate", i64::from(state), || {
             let what = match state {
@@ -184,6 +185,7 @@ pub(crate) mod trace {
     /// A game controller or other device arrived (`WM_DEVICECHANGE`); the
     /// game's rescan follows. Each one is a new value, so the cap is the
     /// limit.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows platform notes it
     pub fn device_arrival() {
         static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -196,6 +198,7 @@ pub(crate) mod trace {
     }
 
     /// The outcome of asking Windows for device notifications.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows platform notes it
     pub fn device_notification(ok: bool) {
         static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
