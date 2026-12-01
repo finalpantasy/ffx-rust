@@ -126,6 +126,7 @@ pub fn nan(a: f64, b: f64) -> Option<f64> {
 
 /// `op` on two register values: the x87's NaN for NaN operands, the
 /// indefinite NaN for an invalid operation on numbers.
+#[allow(clippy::inline_always)] // `op` must be known at each call
 #[inline(always)]
 fn arith(a: f64, b: f64, op: fn(f64, f64) -> f64) -> f64 {
     // a NaN operand always gives a NaN result, so a result that is none
@@ -185,6 +186,7 @@ pub fn sqrt(a: f64) -> f64 {
 }
 
 /// `op` with a memory operand `m` (`f32` bits).
+#[allow(clippy::inline_always)] // `op` must be known at each call
 #[inline(always)]
 fn arith_m32(a: f64, m: u32, op: fn(f64, f64) -> f64) -> f64 {
     if is_snan(m) && a.is_nan() {
@@ -652,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation, clippy::many_single_char_names)]
     fn the_fast_path_equals_the_nan_first_rules() {
         let edge: [u64; 14] = [
             0,
