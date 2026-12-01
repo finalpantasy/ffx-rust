@@ -1,0 +1,149 @@
+//! The game fixes (`docs/fixes.md`): one bit per fix, read by the ports.
+//!
+//! The bits start at 0 (the original's behavior), so the unit and oracle
+//! tests of a port see the original. `ffx_host::fixes::load` sets them once
+//! at start from the player's settings; nothing else calls [`set`].
+//!
+//! A fix inside a ported function reads its flag once at entry and hands
+//! the bool to an inner function, so a test calls the inner function with
+//! both values and never touches the global:
+//!
+//! ```ignore
+//! pub fn port(m: &mut impl Mem, args: Args) -> u32 {
+//!     let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::BattleOver16Hits);
+//!     port_with(m, args, fix)
+//! }
+//! ```
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static BITS: AtomicU64 = AtomicU64::new(0);
+
+/// One game fix. The id (`fixes` table key of
+/// `mods/ffx-rust.fixes/settings.default.toml`) is [`Fix::id`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fix {
+    /// `farplane-video`: the Farplane's background movie plays.
+    FarplaneVideo,
+    /// `battle-over-16-hits`: an action with more than 16 hits no longer
+    /// writes past the damage results.
+    BattleOver16Hits,
+    /// `rumble-graded`: controller rumble strength is graded instead of
+    /// wrapping.
+    RumbleGraded,
+    /// `dpi-aware`: the window has the right pixel size on a scaled display.
+    DpiAware,
+    /// `keep-display-awake`: the display stays awake during play, as the
+    /// game asks.
+    KeepDisplayAwake,
+}
+
+impl Fix {
+    /// Every fix, in bit order.
+    pub const ALL: [Fix; 5] = [
+        Fix::FarplaneVideo,
+        Fix::BattleOver16Hits,
+        Fix::RumbleGraded,
+        Fix::DpiAware,
+        Fix::KeepDisplayAwake,
+    ];
+
+    /// The id players and `FFX_FIXES` use (the settings key).
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Fix::FarplaneVideo => "farplane-video",
+            Fix::BattleOver16Hits => "battle-over-16-hits",
+            Fix::RumbleGraded => "rumble-graded",
+            Fix::DpiAware => "dpi-aware",
+            Fix::KeepDisplayAwake => "keep-display-awake",
+        }
+    }
+
+    /// The fix with this id.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Fix> {
+        Self::ALL.into_iter().find(|f| f.id() == id)
+    }
+
+    /// Its bit.
+    #[must_use]
+    pub const fn bit(self) -> u64 {
+        1 << self as u32
+    }
+}
+
+/// Whether `f` is on. One relaxed load: read it once at a function's
+/// entry, outside its loops.
+#[inline]
+#[must_use]
+pub fn on(f: Fix) -> bool {
+    BITS.load(Ordering::Relaxed) & f.bit() != 0
+}
+
+/// The bits now.
+#[must_use]
+pub fn bits() -> u64 {
+    BITS.load(Ordering::Relaxed)
+}
+
+/// Sets the bits. Only the host's loader calls this, once at start.
+pub fn set(bits: u64) {
+    BITS.store(bits, Ordering::Relaxed);
+}
+
+/// The bits of these fixes.
+#[must_use]
+pub fn bits_of(fixes: &[Fix]) -> u64 {
+    fixes.iter().fold(0, |b, f| b | f.bit())
+}
+
+/// The fixes in `bits`, in bit order.
+#[must_use]
+pub fn fixes_in(bits: u64) -> Vec<Fix> {
+    Fix::ALL
+        .into_iter()
+        .filter(|f| bits & f.bit() != 0)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_and_bits_are_unique() {
+        for (i, a) in Fix::ALL.iter().enumerate() {
+            assert_eq!(a.bit(), 1 << i, "{}: bit order", a.id());
+            assert_eq!(Fix::from_id(a.id()), Some(*a));
+            for b in &Fix::ALL[i + 1..] {
+                assert_ne!(a.id(), b.id());
+            }
+        }
+        assert!(Fix::ALL.len() <= 64);
+        assert_eq!(Fix::from_id("nope"), None);
+    }
+
+    #[test]
+    fn bits_round_trip() {
+        let all = bits_of(&Fix::ALL);
+        assert_eq!(fixes_in(all), Fix::ALL);
+        assert_eq!(fixes_in(0), []);
+        assert_eq!(
+            fixes_in(bits_of(&[Fix::DpiAware, Fix::FarplaneVideo])),
+            [Fix::FarplaneVideo, Fix::DpiAware]
+        );
+    }
+
+    // The only test in this crate that touches the global; it restores 0.
+    #[test]
+    fn set_and_on() {
+        assert_eq!(bits(), 0, "starts at the original");
+        assert!(!on(Fix::RumbleGraded));
+        set(Fix::RumbleGraded.bit());
+        assert!(on(Fix::RumbleGraded));
+        assert!(!on(Fix::DpiAware));
+        set(0);
+        assert!(!on(Fix::RumbleGraded));
+    }
+}
