@@ -1074,6 +1074,37 @@ mod diff {
     }
 
     #[test]
+    fn frames_are_cleared_in_place_as_before() {
+        use ffx_bridge::route::Router;
+        let mut pair = pair();
+        // (over the static block of zeros, too)
+        for len in [1u32, 0x10, 0x30, 0x44, 0xff0, 0x1000, 0x1001, 0x2400] {
+            let mut got = Vec::new();
+            for e in &mut pair {
+                let esp = e.esp().unwrap();
+                let dirt: Vec<u8> = (0..0x3000u32).map(|i| (i as u8) | 1).collect();
+                e.arena().write_bytes(esp - 0x3000, &dirt);
+                let at = e.frame_alloc(len);
+                assert_ne!(at, 0, "len {len}");
+                let bytes = e.arena().slice(at, esp - at).unwrap().to_vec();
+                assert!(bytes.iter().all(|&b| b == 0), "len {len}: cleared");
+                let below = e.arena().slice(at - 0x10, 0x10).unwrap().to_vec();
+                got.push((
+                    esp - at,
+                    esp - e.esp().unwrap(),
+                    e.frames.len(),
+                    bytes.len(),
+                    below,
+                ));
+                e.frame_free(at);
+                assert_eq!(e.esp().unwrap(), esp, "len {len}: released");
+                assert_eq!(e.frames.len(), 0);
+            }
+            assert_eq!(got[0], got[1], "len {len}");
+        }
+    }
+
+    #[test]
     fn a_call_from_the_game_matches_the_reference() {
         // `slots` given (the words where a caller in the game pushed
         // them): neither path writes them again

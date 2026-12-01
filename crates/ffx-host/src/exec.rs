@@ -3704,6 +3704,9 @@ fn watched(name: &str) -> bool {
     !w.is_empty() && w.iter().any(|n| n == name)
 }
 
+/// Zeros for a frame to be cleared from ([`ffx_bridge::route::Router::frame_alloc`]).
+static ZEROS: [u8; 4096] = [0; 4096];
+
 /// How many word buffers an executor keeps ([`Exec::on_game_stack`]).
 const SPARE_WORDS: usize = 32;
 
@@ -3827,8 +3830,20 @@ impl ffx_bridge::route::Router for Exec {
             return 0;
         }
         self.spot.count(spot::Count::Frame, 1);
-        let mut mem = self.mem();
-        ffx_bridge::Mem::write_bytes(&mut mem, at, &vec![0; (esp - at) as usize]);
+        let len = (esp - at) as usize;
+        // the zeros from a static block (a `vec![0; len]` was an
+        // allocation and a release at every frame); a frame over the
+        // block, which no port makes, as before
+        #[cfg(test)]
+        let in_place = !self.reference && len <= ZEROS.len();
+        #[cfg(not(test))]
+        let in_place = len <= ZEROS.len();
+        if in_place {
+            self.shared.arena.write_bytes(at, &ZEROS[..len]);
+        } else {
+            let mut mem = self.mem();
+            ffx_bridge::Mem::write_bytes(&mut mem, at, &vec![0; len]);
+        }
         if self.uc.reg_write(RegisterX86::ESP, u64::from(at)).is_err() {
             return 0;
         }
