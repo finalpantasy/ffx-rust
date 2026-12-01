@@ -58,6 +58,50 @@ pub const CLASS_DESCRIPTOR_DESCRIPTOR: u32 = 0x00c9_0760;
 
 include!("m5p_tmpl_abstract_ab_table.rs.in");
 
+/// Slot 3 (`getValueFromScriptContext`) of the PPhysics class descriptors: the
+/// same `notSupported` stub as `PClassDescriptorAbstract<PClassDescriptor>`'s
+/// (`PhyrePrintf(2, 0x00b0e998)`, `ret 8`), 18 bytes in each of 37 copies
+/// `0x20` apart (M5 list `bullet`).
+pub const PHYSICS_SCRIPT_GET: [u32; 37] = [
+    0x005f_e4a0,
+    0x005f_e4c0,
+    0x005f_e4e0,
+    0x005f_e500,
+    0x005f_e520,
+    0x005f_e540,
+    0x005f_e560,
+    0x005f_e580,
+    0x005f_e5a0,
+    0x005f_e5c0,
+    0x005f_e5e0,
+    0x005f_e600,
+    0x005f_e620,
+    0x005f_e640,
+    0x005f_e660,
+    0x005f_e680,
+    0x005f_e6a0,
+    0x005f_e6c0,
+    0x005f_e6e0,
+    0x005f_e700,
+    0x005f_e720,
+    0x005f_e740,
+    0x005f_e760,
+    0x005f_e780,
+    0x005f_e7a0,
+    0x005f_e7c0,
+    0x005f_e7e0,
+    0x005f_e800,
+    0x005f_e820,
+    0x005f_e840,
+    0x005f_e860,
+    0x005f_e880,
+    0x005f_e8a0,
+    0x005f_e8c0,
+    0x005f_e8e0,
+    0x005f_e900,
+    0x005f_e920,
+];
+
 /// The constant of copy `f` in `table` (compile time: a missing copy is a
 /// build error).
 #[must_use]
