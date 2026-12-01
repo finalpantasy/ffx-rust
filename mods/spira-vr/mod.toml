@@ -1,0 +1,8 @@
+id = "yuta.spira-vr"
+name = "Spira VR"
+version = "1.0.0"
+authors = ["Yutamago"]
+description = "Plays the game in a VR headset through OpenXR: look around Spira with your head while you play with a controller, the menus on a screen in front of you. After RobertTee93's SpiraVR. Off until you turn it on."
+api = 1
+assembly = "yuta.spira-vr.dll"
+enabled = false

@@ -80,6 +80,7 @@ pub mod tcg_commit;
 pub mod vfx;
 pub mod win32;
 pub mod window;
+pub mod xr;
 
 use std::path::Path;
 use std::sync::Arc;

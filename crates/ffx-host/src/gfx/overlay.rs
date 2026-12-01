@@ -363,6 +363,8 @@ impl Gfx {
     /// Binds again what the overlay changed, from the layer's record of
     /// the game's state.
     fn overlay_rebind(&mut self) {
+        // in the UI of a split frame, the derived blend (`super::split`)
+        let blend = self.split_bound_blend();
         let s = &self.bound;
         let b = &mut self.backend;
         b.op(&Op::Resources(b'p', 0, &[s.ps_srv[0]]));
@@ -387,7 +389,7 @@ impl Gfx {
         b.op(&Op::Targets(&s.rtv[..n], s.dsv));
         b.op(&Op::Viewports(&[s.viewport]));
         b.op(&Op::Raster(s.raster));
-        b.op(&Op::Blend(s.blend, s.blend_factor, s.sample_mask));
+        b.op(&Op::Blend(blend, s.blend_factor, s.sample_mask));
         b.op(&Op::InputLayout(s.layout));
         b.op(&Op::Topology(s.topology));
         b.op(&Op::Shader(b'v', s.vs));

@@ -421,6 +421,9 @@ impl Backend for Tee {
     fn detach_surface(&mut self) {
         self.inner.detach_surface();
     }
+    fn xr_present(&mut self, frame: &crate::xr::Frame) {
+        self.inner.xr_present(frame);
+    }
     fn create_device(&mut self, desc: &SwapChainDesc, flags: u32) -> u32 {
         self.emit(|e| {
             e.u8(DEVICE).words(&desc.0).u32(flags);
