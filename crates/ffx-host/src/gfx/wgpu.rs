@@ -506,7 +506,7 @@ enum Cmd {
     Draw(Box<DrawCmd>),
     ClearColor {
         view: Arc<w::TextureView>,
-        color: [f32; 4],
+        color: w::Color,
     },
     ClearDepth {
         view: Arc<w::TextureView>,
@@ -2983,6 +2983,8 @@ impl Wgpu {
         }
         let (view, id, s) = (v.view.clone(), v.tex_id, v.tex_serial);
         self.touch_view_texture(id, s);
+        let [r, g, b, a] = color.map(f64::from);
+        let color = w::Color { r, g, b, a };
         self.cmds.push(Cmd::ClearColor { view, color });
     }
 
@@ -3201,7 +3203,7 @@ impl Wgpu {
             let _span = crate::perf::span(crate::perf::Kind::GfxSubmit);
             return Some(queue.submit([]));
         }
-        let (mut draws, mut passes) = (0u64, 0u64);
+        let (mut draws, mut passes, mut fused_clears) = (0u64, 0u64, 0u64);
         let geometry = self.geometry.buffer.clone();
         let upload = self.upload.buffer.clone();
         #[allow(clippy::cast_precision_loss)]
@@ -3212,7 +3214,9 @@ impl Wgpu {
             label: Some("ffx frame"),
         });
         let mut pass: Option<(w::RenderPass<'static>, (Vec<u64>, u64))> = None;
-        for cmd in cmds {
+        let mut cmds = cmds.into_iter().peekable();
+        let mut color_clear = None;
+        while let Some(cmd) = cmds.next() {
             if let Cmd::Draw(d) = &cmd {
                 draws += 1;
                 let key = d.targets.key();
@@ -3224,6 +3228,7 @@ impl Wgpu {
                         ev!(self, Ev::End);
                     }
                     drop(pass.take());
+                    let color_load = color_clear.take().map_or(w::LoadOp::Load, w::LoadOp::Clear);
                     let colors: Vec<Option<w::RenderPassColorAttachment>> = d
                         .targets
                         .colors
@@ -3234,7 +3239,7 @@ impl Wgpu {
                                 depth_slice: None,
                                 resolve_target: None,
                                 ops: w::Operations {
-                                    load: w::LoadOp::Load,
+                                    load: color_load,
                                     store: w::StoreOp::Store,
                                 },
                             })
@@ -3427,6 +3432,18 @@ impl Wgpu {
                 ev!(self, Ev::End);
             }
             pass = None;
+            // A clear ends the old pass even if the next draw has the same
+            // targets. Fold it only into a draw on this exact, sole view.
+            // The new pass clears before any draw can fail to bind resources.
+            if let Cmd::ClearColor { view, color } = &cmd
+                && let Some(Cmd::Draw(draw)) = cmds.peek()
+                && let [Some((target, _))] = draw.targets.colors.as_slice()
+                && Arc::ptr_eq(view, target)
+            {
+                color_clear = Some(*color);
+                fused_clears += 1;
+                continue;
+            }
             ev!(
                 self,
                 Ev::Other(match &cmd {
@@ -3451,12 +3468,7 @@ impl Wgpu {
                             depth_slice: None,
                             resolve_target: None,
                             ops: w::Operations {
-                                load: w::LoadOp::Clear(w::Color {
-                                    r: f64::from(color[0]),
-                                    g: f64::from(color[1]),
-                                    b: f64::from(color[2]),
-                                    a: f64::from(color[3]),
-                                }),
+                                load: w::LoadOp::Clear(color),
                                 store: w::StoreOp::Store,
                             },
                         })],
@@ -3615,6 +3627,7 @@ impl Wgpu {
         let buffer = enc.finish();
         crate::perf::count(crate::perf::Count::Draws, draws);
         crate::perf::count(crate::perf::Count::Passes, passes);
+        crate::perf::count(crate::perf::Count::FusedColorClears, fused_clears);
         drop(encode);
         let _submit = crate::perf::span(crate::perf::Kind::GfxSubmit);
         let index = queue.submit([buffer]);
@@ -5337,7 +5350,7 @@ mod tests {
                 (vec![back], depth, 2),
             ]
         );
-        assert_eq!(e.others, ["clear color", "clear depth", "upload texture"]);
+        assert_eq!(e.others, ["clear depth", "upload texture"]);
         assert_eq!(e.draws, recorded);
         // set once per pass and at every change, all in pass 1 but the
         // last: the pipeline twice (an indexed strip has its own, with
@@ -5354,6 +5367,35 @@ mod tests {
             "{:?}",
             &px[..16]
         );
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    #[test]
+    fn a_fused_clear_executes_even_if_the_draw_cannot_bind_resources() {
+        let Some(mut g) = scene() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        // The clear of view 11 remains standalone, since the next command
+        // clears view 2. The draw on view 2 cannot bind its missing arena.
+        g.op(&Op::ClearTarget(11, [0.0, 1.0, 0.0, 1.0]));
+        g.op(&Op::ClearTarget(2, [1.0, 0.0, 1.0, 1.0]));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        let Some(Cmd::Draw(draw)) = g.cmds.last_mut() else {
+            panic!("expected a draw");
+        };
+        draw.binds[0].uniforms.push((0, 0, 16));
+        assert!(g.uniform.data.is_empty() && g.uniform.buffer.is_none());
+
+        g.trace = Some(Vec::new());
+        let (w, h, pixels) = g.back_buffer_image().expect("an image");
+        let result = encoded(&g.trace.take().expect("the trace"));
+        assert_eq!(result.passes, [(vec![view_serial(&g, 2)], 0, 0)]);
+        assert_eq!(result.others, ["clear color"]);
+        assert_eq!(result.draws, 0);
+        assert!(g.cmds.is_empty());
+        assert_eq!((w, h), (16, 8));
+        assert!(pixels.chunks_exact(4).all(|p| p == [255, 0, 255, 255]));
         assert!(g.problems().is_empty(), "{:?}", g.problems());
     }
 }
