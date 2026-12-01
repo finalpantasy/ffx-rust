@@ -417,8 +417,7 @@ pub fn setup(
             (CD_FILE_SIZE_PC, Link::Rust(cd_file_size)),
         ];
         for (addr, link) in hooked {
-            // CDfileSize_CD has no entry: the PC game never reaches it
-            if !table.chain(addr, link) && addr != CD_FILE_SIZE_CD {
+            if !table.chain(addr, link) {
                 crate::log::note(&format!(
                     "mods: nothing at {addr:#010x} to hook for the files"
                 ));
