@@ -42,11 +42,14 @@ pub enum Fix {
     /// `save-atomic-write`: a save or `GameSetting.ini` is written to a
     /// temporary file and moved into place when the game closes it.
     SaveAtomicWrite,
+    /// `xinput-slot-order`: the game's pad index follows the connected
+    /// controllers, not the `XInput` slot numbers.
+    XinputSlotOrder,
 }
 
 impl Fix {
     /// Every fix, in bit order.
-    pub const ALL: [Fix; 7] = [
+    pub const ALL: [Fix; 8] = [
         Fix::FarplaneVideo,
         Fix::BattleOver16Hits,
         Fix::RumbleGraded,
@@ -54,6 +57,7 @@ impl Fix {
         Fix::KeepDisplayAwake,
         Fix::SaveWriteFailure,
         Fix::SaveAtomicWrite,
+        Fix::XinputSlotOrder,
     ];
 
     /// The id players and `FFX_FIXES` use (the settings key).
@@ -67,6 +71,7 @@ impl Fix {
             Fix::KeepDisplayAwake => "keep-display-awake",
             Fix::SaveWriteFailure => "save-write-failure",
             Fix::SaveAtomicWrite => "save-atomic-write",
+            Fix::XinputSlotOrder => "xinput-slot-order",
         }
     }
 
@@ -132,6 +137,20 @@ mod tests {
         }
         assert!(Fix::ALL.len() <= 64);
         assert_eq!(Fix::from_id("nope"), None);
+    }
+
+    // Branches that each add a fix can claim the same bit when merged; the
+    // bit is the position in `ALL`, so a clash shows as a repeated id or a
+    // count that does not match.
+    #[test]
+    fn every_bit_in_all_is_distinct() {
+        let mut seen = 0u64;
+        for f in Fix::ALL {
+            assert_eq!(seen & f.bit(), 0, "{}: bit {} used twice", f.id(), f.bit());
+            seen |= f.bit();
+        }
+        assert_eq!(seen.count_ones() as usize, Fix::ALL.len());
+        assert_eq!(bits_of(&Fix::ALL), seen);
     }
 
     #[test]

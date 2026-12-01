@@ -34,3 +34,7 @@ save-write-failure = true
 # @label Safe save writes
 # @restart
 save-atomic-write = true
+# The controller works in any XInput slot, not only slot 0.
+# @label Controller in any slot
+# @restart
+xinput-slot-order = true

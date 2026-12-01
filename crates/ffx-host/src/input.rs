@@ -864,6 +864,50 @@ pub fn enum_objects(e: &mut Exec, args: &Args) -> Ret {
     Ret::eax(0)
 }
 
+/// The `XInput` slots (0 to 3) the game can poll.
+const XINPUT_SLOTS: u32 = 4;
+
+/// The `xinput-slot-order` fix (`docs/fixes.md`): the `XInput` slot of the
+/// game's pad index `logical`, the n-th connected slot in `connected`.
+/// `Input_AddPadDevice` (`0x006240e0`) numbers the pads in the order it
+/// finds them, not by their slot (docs/formats/platform.md), so the only
+/// controller, in slot 1, is the game's pad 0.
+#[must_use]
+pub fn slot_for(connected: [bool; 4], logical: u32) -> Option<u32> {
+    (0..XINPUT_SLOTS)
+        .filter(|&s| connected[s as usize])
+        .nth(logical as usize)
+}
+
+/// The slot the platform is asked about for the game's index `user`:
+/// `user` itself without the fix (the original), else [`slot_for`] over the
+/// slots `connected` answers for, probed at each call and only as far as
+/// needed (a pad in slot 0 costs no more than the original's poll). `None`:
+/// no such pad.
+fn real_slot(fix: bool, user: u32, mut connected: impl FnMut(u32) -> bool) -> Option<u32> {
+    if !fix {
+        return Some(user);
+    }
+    let mut mask = [false; 4];
+    let mut seen = 0;
+    for s in 0..XINPUT_SLOTS {
+        if connected(s) {
+            mask[s as usize] = true;
+            seen += 1;
+            if seen > user {
+                break;
+            }
+        }
+    }
+    slot_for(mask, user)
+}
+
+/// [`real_slot`] against the platform's pads, with the fix's flag.
+fn platform_slot(user: u32) -> Option<u32> {
+    let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::XinputSlotOrder);
+    real_slot(fix, user, |s| platform::get().xinput_state(s).is_ok())
+}
+
 /// `XInputGetState(user, &state)`: the host's pad (`XINPUT_STATE`, 16
 /// bytes in both builds), with the VR controllers ([`xinput_answer`]); no
 /// host pad when the real devices are not used.
@@ -878,7 +922,9 @@ pub fn xinput_get_state(e: &mut Exec, args: &Args) -> Ret {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let host = real();
     let real = if host {
-        platform::get().xinput_state(user)
+        platform_slot(user).map_or(Err(NOT_CONNECTED), |slot| {
+            platform::get().xinput_state(slot)
+        })
     } else {
         Err(NOT_CONNECTED)
     };
@@ -935,7 +981,9 @@ pub fn xinput_set_state(e: &mut Exec, args: &Args) -> Ret {
     e.mem().read_bytes(a(args, 1), &mut v);
     let user = a(args, 0);
     let real = if real() {
-        platform::get().xinput_set_state(user, v)
+        platform_slot(user).map_or(NOT_CONNECTED, |slot| {
+            platform::get().xinput_set_state(slot, v)
+        })
     } else {
         NOT_CONNECTED
     };
@@ -1026,6 +1074,53 @@ pub fn register(t: &mut Table) {
 mod tests {
     use super::*;
     use ffx_bridge::VecMem;
+
+    #[test]
+    fn slot_for_picks_the_nth_connected_slot() {
+        let only_slot_1 = [false, true, false, false];
+        assert_eq!(slot_for(only_slot_1, 0), Some(1));
+        assert_eq!(slot_for(only_slot_1, 1), None);
+        let gap = [true, false, true, false];
+        assert_eq!(slot_for(gap, 0), Some(0));
+        assert_eq!(slot_for(gap, 1), Some(2));
+        assert_eq!(slot_for(gap, 2), None);
+        assert_eq!(slot_for([false; 4], 0), None);
+        assert_eq!(slot_for([true; 4], 3), Some(3));
+        assert_eq!(slot_for([true; 4], 4), None);
+    }
+
+    #[test]
+    fn real_slot_follows_the_connected_pad_with_the_fix() {
+        let mut probed = Vec::new();
+        let on = |present: [bool; 4], user, probed: &mut Vec<u32>| {
+            real_slot(true, user, |s| {
+                probed.push(s);
+                present[s as usize]
+            })
+        };
+        assert_eq!(on([false, true, false, false], 0, &mut probed), Some(1));
+        assert_eq!(probed, [0, 1], "stops at the pad it wants");
+        assert_eq!(on([false, true, false, false], 1, &mut Vec::new()), None);
+        assert_eq!(on([true, false, true, false], 1, &mut Vec::new()), Some(2));
+        assert_eq!(on([false; 4], 0, &mut Vec::new()), None);
+        // slot 0 still costs the one probe the original makes
+        probed.clear();
+        assert_eq!(on([true, true, false, false], 0, &mut probed), Some(0));
+        assert_eq!(probed, [0]);
+    }
+
+    #[test]
+    fn real_slot_is_the_index_without_the_fix() {
+        let mut probes = 0;
+        for user in 0..4 {
+            let got = real_slot(false, user, |_| {
+                probes += 1;
+                true
+            });
+            assert_eq!(got, Some(user), "the original passes the index on");
+        }
+        assert_eq!(probes, 0, "no probing without the fix");
+    }
 
     #[test]
     fn the_real_devices_are_used_off_the_background_harness_on_windows() {
