@@ -2267,17 +2267,42 @@ impl Exec {
         self.shared.spot_chain(&self.spot)
     }
 
+    /// `words` as call arguments, in a buffer kept from an earlier call
+    /// (a `to_vec` was an allocation and a release at every call).
+    fn word_args(&mut self, words: &[u32]) -> Args {
+        #[cfg(test)]
+        if self.reference {
+            return Args {
+                stack: words.to_vec(),
+                ..Args::default()
+            };
+        }
+        let mut stack = self.spare_words.pop().unwrap_or_default();
+        stack.clear();
+        stack.extend_from_slice(words);
+        Args {
+            stack,
+            ..Args::default()
+        }
+    }
+
+    /// Keeps `args`' buffer for [`Exec::word_args`].
+    fn keep_words(&mut self, args: Args) {
+        if self.spare_words.len() < SPARE_WORDS {
+            self.spare_words.push(args.stack);
+        }
+    }
+
     /// [`Exec::call`] for a cdecl function of word arguments, returning
     /// `eax`.
     ///
     /// # Errors
     /// As [`Exec::call`].
     pub fn call_cdecl(&mut self, addr: u32, words: &[u32]) -> Result<u32> {
-        let args = Args {
-            stack: words.to_vec(),
-            ..Args::default()
-        };
-        Ok(self.call(addr, Conv::Cdecl, &args)?.eax)
+        let args = self.word_args(words);
+        let ret = self.call(addr, Conv::Cdecl, &args);
+        self.keep_words(args);
+        Ok(ret?.eax)
     }
 
     /// [`Exec::call`] for a stdcall function of word arguments, returning
@@ -2286,11 +2311,10 @@ impl Exec {
     /// # Errors
     /// As [`Exec::call`].
     pub fn call_stdcall(&mut self, addr: u32, words: &[u32]) -> Result<u32> {
-        let args = Args {
-            stack: words.to_vec(),
-            ..Args::default()
-        };
-        Ok(self.call(addr, Conv::Stdcall, &args)?.eax)
+        let args = self.word_args(words);
+        let ret = self.call(addr, Conv::Stdcall, &args);
+        self.keep_words(args);
+        Ok(ret?.eax)
     }
 
     #[cfg(feature = "dev-unicorn")]
@@ -2650,9 +2674,8 @@ impl Exec {
                 let me: &mut dyn ffx_bridge::route::Router = self;
                 // SAFETY: the executor outlives the guard, and while it is
                 // set the port reaches the executor only through it.
-                let router = unsafe {
-                    ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view)
-                };
+                let router =
+                    unsafe { ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view) };
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args)));
                 drop(router);
                 if r.is_err()
@@ -3463,10 +3486,11 @@ impl Exec {
     /// `ResumeThread`: starts a thread created suspended; the previous
     /// suspend count (1 if it was waiting, else 0).
     pub fn resume_thread(&mut self, handle: u32) -> u32 {
-        let waiting = self.shared.threads.lock().is_ok_and(|t| {
-            t.iter()
-                .any(|i| i.handle == handle && !i.started && i.outcome.is_none())
-        });
+        let waiting = self
+            .shared
+            .threads
+            .lock()
+            .is_ok_and(|t| waits_for_resume(&t, handle));
         if waiting {
             start_thread(&self.shared, handle);
             1
@@ -3721,6 +3745,18 @@ fn watched(name: &str) -> bool {
             .unwrap_or_default()
     });
     !w.is_empty() && w.iter().any(|n| n == name)
+}
+
+/// Whether the thread with `handle` was created suspended and still
+/// waits for [`Exec::resume_thread`]. Newest first: the list only grows,
+/// and the thread a game resumes is the one it made last; handles are
+/// unique.
+fn waits_for_resume(threads: &[ThreadInfo], handle: u32) -> bool {
+    threads
+        .iter()
+        .rev()
+        .find(|i| i.handle == handle)
+        .is_some_and(|i| !i.started && i.outcome.is_none())
 }
 
 /// Zeros for a frame to be cleared from ([`ffx_bridge::route::Router::frame_alloc`]).
