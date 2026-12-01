@@ -1095,6 +1095,7 @@ mod diff {
     }
 
     #[test]
+    #[allow(clippy::cast_possible_truncation)] // small test values
     fn frames_are_cleared_in_place_as_before() {
         use ffx_bridge::route::Router;
         let mut pair = pair();
@@ -1150,6 +1151,7 @@ mod diff {
     }
 
     #[test]
+    #[allow(clippy::cast_possible_truncation)] // small test values
     fn the_resumable_thread_is_found_as_before() {
         use super::super::{ThreadInfo, waits_for_resume};
         let info = |handle: u32, started: bool, done: bool| ThreadInfo {
