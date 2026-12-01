@@ -17,10 +17,21 @@ settings folder (`mods/ffx-rust.fixes/settings.toml`, beside
 `GameSetting.ini`); a newer ffx-rust replaces only `settings.default.toml`.
 
 The fixes work in stock mode (`FFX_NO_MODS=1`) and with an exact `FFX_MODS`
-list too: the loader reads the settings file whatever mods run, and the
-`enabled` switch of the folder in `mods.toml` has no effect on them. The
+list too: the loader reads the settings file whatever mods run. The
 defaults are built into the program, so a package without the folder still
-gets them on.
+gets them on (only the package's `mods/ffx-rust.fixes` gives the launcher
+and the F8 window their switches: `tools/release/bundled-mods.txt` lists
+it, and `tools/release-files.py check` fails a package without its
+`mod.toml` and `settings.default.toml`).
+
+The `enabled` switch of the folder (the mod's line in the launcher and
+the F8 window, `disabled = ["ffx-rust.fixes"]` in `mods.toml`, or
+`enabled = false` in its `mod.toml`) turns all of the defaults and the
+settings file off from the next start: the game then runs as the original,
+and the start logs `fixes: the ffx-rust.fixes mod is turned off`. It
+counts in every kind of run, including `FFX_NO_MODS=1` and an exact
+`FFX_MODS` list (the fixes never need the mod to be loaded; only its
+switch is read). `FFX_FIXES` still wins over it.
 
 ### `FFX_FIXES`
 
@@ -34,6 +45,7 @@ An environment variable that wins over the file, in every kind of run:
 | `a,b` | exactly these |
 | `-a,-b` | the run's fixes as they would be, minus these (a player's run: defaults and file; the harness: the defaults) |
 | `@path` | the list in the file (comma or line separated) |
+| `@path`, file missing, unreadable or empty | a warning in the log (`fixes: FFX_FIXES: cannot read ...; ignored`); the run's fixes stay as they would be without `FFX_FIXES` (a player's run: defaults and file; the harness: none) |
 
 Entries are read in order: `id` turns a fix on, `-id` off, `none` all off,
 `all` all on (`all,-dpi-aware`); `-all` is `none`. A list of only `-id` entries starts from
@@ -46,7 +58,22 @@ A value in the file that is not `true` or `false` counts as the default
 start logs one note, `fixes on: a, b` (`FFX_HOST_NOTES=1` prints notes).
 
 A player's run is the predicate `mods` use: `(player || launcher defaults)
-&& !harness && no replay` (`crates/ffx-host/src/bin/ffx-rust.rs`).
+&& !harness && no replay` (`ffx_host::fixes::is_player_run`, called from
+`crates/ffx-host/src/bin/ffx-rust.rs`). Replays and the harness
+(`tools/replays/run-all.sh`, `tools/scene-gate-capture.sh`) also pass
+`FFX_FIXES=none`; `FFX_REPLAY_FIXES=<list>` replaces that on purpose
+(`docs/harness.md`, "Two processes").
+
+### The 32-bit hook
+
+The fixes do not apply to `FFX.exe` with the hook (`crates/ffx-hook`,
+`dinput8.dll`). The hook never calls `ffx_bridge::fixes::set`, so the bits
+stay 0 there: the ported functions it installs
+(`MsCalcDamage` among them) take their original path, and the host
+fixes (`dpi-aware`, `keep-display-awake`) live in `ffx-host`, which the
+hook does not use. The hook exists to compare with the original and to
+test ports in the real game, which wants exactly that. A player gets the
+fixes from `ffx-rust`.
 
 ## The table
 

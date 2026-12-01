@@ -2435,6 +2435,15 @@ each replay 3,600 s and each reply as long (`FFX_REPLAY_TIMEOUT`,
 overlay call counts; `--record` is refused (only the original code
 records).
 
+The game fixes (`docs/fixes.md`) are off in the harness and in replays:
+`ffx-rust.exe` under `FFX_HARNESS` or `--replay` is not a player's run, so
+neither the shipped defaults nor the player's `settings.toml` apply, and a
+fix never shows up as a replay difference. `run-all.sh` and
+`scene-gate-capture.sh` also set `FFX_FIXES=none` themselves, so an
+`FFX_FIXES` left in the shell does not leak in; `FFX_REPLAY_FIXES=<list>`
+runs them with those fixes on purpose (to see what a fix changes). A test
+that starts the harness by hand can set `FFX_FIXES` the same way.
+
 - **Launch.** `Options::rust` (default from `FFX_HARNESS_EXE=rust`) adds
   `--rust` to `tools/run-game.sh`, which builds `ffx-rust.exe`
   (`tools/build-host.sh`), copies it into the slot's instance folder (its

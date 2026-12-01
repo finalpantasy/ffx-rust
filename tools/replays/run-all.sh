@@ -91,6 +91,11 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$repo"
 . tools/timing/timing.sh && timing_start run-all.sh "$@"  # ~/ffx-work/timing (docs/workflow.md)
 export FFX_GAME_DIR="${FFX_GAME_DIR:-$HOME/steam-games/FFX-X2-HD}"
+# The replays compare ffx-rust.exe with the original: a game fix
+# (docs/fixes.md) must never show as a difference. The harness and replays
+# start without fixes already; this also keeps an FFX_FIXES left in the shell
+# out. FFX_REPLAY_FIXES=<list> runs them with those fixes on purpose.
+export FFX_FIXES="${FFX_REPLAY_FIXES:-none}"
 compare_only="${FFX_REPLAY_COMPARE_ONLY:-}"
 if [[ -z "$compare_only" ]]; then
     temp_win="$(powershell.exe -NoProfile -Command '[IO.Path]::GetTempPath()' | tr -d '\r')"

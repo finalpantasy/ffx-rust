@@ -251,7 +251,8 @@ fn run() -> ExitCode {
         mod_roots.push(game.join("mods"));
     }
     let launcher_defaults = std::env::var_os("FFX_LAUNCH_DEFAULT_MODS").is_some_and(|v| v == "1");
-    let player_run = (player || launcher_defaults) && !harness && replay.is_none();
+    let player_run =
+        ffx_host::fixes::is_player_run(player || launcher_defaults, harness, replay.is_some());
     let selection = ffx_host::mods::Selection::from_env(player_run);
     // mods.toml and the mods' settings beside GameSetting.ini
     let settings = opts.documents.as_deref().map(|d| {
@@ -260,7 +261,7 @@ fn run() -> ExitCode {
     });
     // the game fixes (docs/fixes.md): on in a player's run whatever mods
     // run; off in the harness and replays unless FFX_FIXES says
-    ffx_host::fixes::load(settings.as_deref(), player_run);
+    ffx_host::fixes::load(&mod_roots, settings.as_deref(), player_run);
     let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
     // VR's world/UI split (crate::gfx::split): its hooks when a mod asked
     // for VR in its Load or FFX_XR=split

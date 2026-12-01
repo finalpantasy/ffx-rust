@@ -1,5 +1,7 @@
 # The mods every package ships (docs/mods.md): folders under mods/; each
 # mod.toml says whether it starts enabled (Spira VR doesn't).
-# tools/build-mods.py builds each into the package's mods/<id>.
+# tools/build-mods.py builds each into the package's mods/<id> (a folder with
+# no .csproj, such as ffx-rust.fixes, is copied: its mod.toml and settings).
+ffx-rust.fixes
 fps-unlock
 spira-vr
