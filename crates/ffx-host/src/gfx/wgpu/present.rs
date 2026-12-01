@@ -442,7 +442,7 @@ fn loss_plan(destroyed: bool, harness: bool, background: bool) -> Option<LossPla
 fn show_loss_box() {
     #[cfg(windows)]
     {
-        let _ = std::thread::Builder::new()
+        let h = std::thread::Builder::new()
             .name("gpu-lost-box".into())
             .spawn(|| {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -450,7 +450,7 @@ fn show_loss_box() {
                 };
                 let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
                 let text = wide(
-                    "The graphics device was lost. The game has stopped.                      Saves on disk are not affected.",
+                    "The graphics device was lost. The game has stopped. Saves on disk are not affected.",
                 );
                 let title = wide("Final Fantasy X");
                 // SAFETY: NUL-terminated buffers that outlive the call.
@@ -463,6 +463,10 @@ fn show_loss_box() {
                     );
                 }
             });
+        // the run waits for the click before it exits (else the box dies with it)
+        if let Ok(h) = h {
+            crate::gfx::hold_stop_for(h);
+        }
     }
 }
 

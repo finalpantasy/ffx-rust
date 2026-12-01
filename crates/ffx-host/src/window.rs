@@ -94,6 +94,7 @@ fn call_game(e: &mut Exec, proc_: u32, m: [u32; 4]) -> u32 {
 fn deliver_sent(e: &mut Exec) {
     // a lost graphics device: the run ends as for the window's close
     if crate::gfx::stop_requested() {
+        crate::gfx::wait_stop_box();
         e.end(Stop::Milestone("the graphics device was lost".into()));
         return;
     }

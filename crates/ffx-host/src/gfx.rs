@@ -119,6 +119,26 @@ pub fn stop_requested() -> bool {
     STOP_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The thread of the lost-device message box, if any.
+static STOP_BOX: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Keeps `h` (a message box) to be waited for before the run exits.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn hold_stop_for(h: std::thread::JoinHandle<()>) {
+    if let Ok(mut b) = STOP_BOX.lock() {
+        *b = Some(h);
+    }
+}
+
+/// Waits for the message box of a lost device, if one was shown.
+pub fn wait_stop_box() {
+    let h = STOP_BOX.lock().ok().and_then(|mut b| b.take());
+    if let Some(h) = h {
+        let _ = h.join();
+    }
+}
+
 /// The wgpu back end on `window` (offscreen with none): a platform's
 /// [`crate::platform::Platform::graphics`] off Windows, and
 /// [`Choice::Wgpu`]. In a build without the `gfx-wgpu` feature, the null
