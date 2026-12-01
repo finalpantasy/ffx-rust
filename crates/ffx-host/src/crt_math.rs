@@ -2454,7 +2454,7 @@ mod tests {
             -f64::MAX,
             1e300,
             1e-300,
-            6.283_185_307_179_586,
+            std::f64::consts::TAU,
             0.1,
         ];
         for &a in &specials {

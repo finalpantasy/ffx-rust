@@ -471,8 +471,8 @@ impl MemView {
 #[inline]
 #[must_use]
 pub fn is_entered(router: *const ()) -> bool {
-    ROUTER
-        .with(Cell::get)
+    ENTRY
+        .with(|e| e.router.get())
         .is_some_and(|p| std::ptr::eq(p.as_ptr().cast::<()>(), router))
 }
 
