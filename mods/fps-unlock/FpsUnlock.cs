@@ -32,6 +32,8 @@ public sealed class FpsUnlock : Mod {
     private double _savedScale = 1;
     private bool _scaleShort;
     private bool _counterShown;
+    private CounterKey _counterKey;
+    private OverlayLine[]? _counterLines;
     private double _nextLive;
 
     private FrameSettings Settings => Volatile.Read(ref _settings);
@@ -145,17 +147,31 @@ public sealed class FpsUnlock : Mod {
             return;
         }
         FrameStats st = h.Stats;
-        string vsync = s.Vsync switch { VsyncMode.On => "on", VsyncMode.Off => "off", _ => "game" };
+        double? reached = s.Enabled && s.TimeScale <= h.Guard.Limit ? Reached(h) : null;
+        // The texts change when a rate window closes or a setting does, not every drawn frame: the lines are built then.
+        var key = new CounterKey(st.Rate(Counter.Presents), st.Rate(Counter.WorldTicks), s.Vsync, h.LastScale, s.Enabled, h.Guard.Limit, s.TimeScale, reached);
+        if (_counterLines is null || key != _counterKey) {
+            _counterKey = key;
+            _counterLines = BuildCounter(key);
+        }
+        _ctx.Overlay.Show("counter", Corner.TopRight, _counterLines);
+        _counterShown = true;
+    }
+
+    /// <summary>What the corner counter shows: when none of it changed, the lines built last time are shown again.</summary>
+    private readonly record struct CounterKey(double Fps, double Ticks, VsyncMode Vsync, float Scale, bool Enabled, double Limit, double TimeScale, double? Reached);
+
+    private static OverlayLine[] BuildCounter(in CounterKey k) {
+        string vsync = k.Vsync switch { VsyncMode.On => "on", VsyncMode.Off => "off", _ => "game" };
         CultureInfo c = CultureInfo.InvariantCulture;
         List<OverlayLine> lines = [
-            new(string.Format(c, "{0:0} fps   {1:0.0} ticks/s", st.Rate(Counter.Presents), st.Rate(Counter.WorldTicks))),
-            new(string.Format(c, "vsync {0} (Alt+F9)   ×{1:0.##}{2}", vsync, h.LastScale, s.Enabled ? "" : "   mod off"), OverlayLine.Grey),
+            new(string.Format(c, "{0:0} fps   {1:0.0} ticks/s", k.Fps, k.Ticks)),
+            new(string.Format(c, "vsync {0} (Alt+F9)   ×{1:0.##}{2}", vsync, k.Scale, k.Enabled ? "" : "   mod off"), OverlayLine.Grey),
         ];
-        if (s.Enabled && s.TimeScale > h.Guard.Limit) lines.Add(new(string.Format(c, "starting up: ×{0:0.#} of ×{1:0.##}", h.Guard.Limit, s.TimeScale), OverlayLine.Grey));
-        else if (s.Enabled && Reached(h) is double r) lines.Add(new(string.Format(c, "reached ×{0:0.#} of ×{1:0.##} (CPU)", r, h.LastScale), OverlayLine.Yellow));
+        if (k.Enabled && k.TimeScale > k.Limit) lines.Add(new(string.Format(c, "starting up: ×{0:0.#} of ×{1:0.##}", k.Limit, k.TimeScale), OverlayLine.Grey));
+        else if (k.Reached is double r) lines.Add(new(string.Format(c, "reached ×{0:0.#} of ×{1:0.##} (CPU)", r, k.Scale), OverlayLine.Yellow));
         lines.Add(new("F8 settings", OverlayLine.Grey));
-        _ctx.Overlay.Show("counter", Corner.TopRight, [.. lines]);
-        _counterShown = true;
+        return [.. lines];
     }
 
     /// <summary>The live numbers in the mod's part of the mod window (the Fahrenheit version's "Live" part).</summary>
