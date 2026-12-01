@@ -7,7 +7,7 @@
 //! memory. Nothing lands in the game (or in an oracle's memory), as nothing
 //! visible landed there from the original's stack.
 
-use crate::Mem;
+use crate::{Mem, Value};
 
 /// Game memory plus `len` zeroed bytes at `base`.
 pub struct Frame<'m, M: Mem> {
@@ -30,6 +30,7 @@ impl<'m, M: Mem> Frame<'m, M> {
 
     /// The address of byte `offset` of the frame.
     #[must_use]
+    #[inline]
     pub fn at(&self, offset: u32) -> u32 {
         self.base + offset
     }
@@ -39,6 +40,7 @@ impl<'m, M: Mem> Frame<'m, M> {
         self.mem
     }
 
+    #[inline]
     fn local(&self, addr: u32, len: usize) -> Option<std::ops::Range<usize>> {
         let start = addr.checked_sub(self.base)? as usize;
         (start + len <= self.bytes.len()).then_some(start..start + len)
@@ -46,20 +48,42 @@ impl<'m, M: Mem> Frame<'m, M> {
 }
 
 impl<M: Mem> Mem for Frame<'_, M> {
+    #[inline]
     fn read_bytes(&self, addr: u32, out: &mut [u8]) {
         match self.local(addr, out.len()) {
             Some(r) => out.copy_from_slice(&self.bytes[r]),
             None => self.mem.read_bytes(addr, out),
         }
     }
+    #[inline]
     fn write_bytes(&mut self, addr: u32, data: &[u8]) {
         match self.local(addr, data.len()) {
             Some(r) => self.bytes[r].copy_from_slice(data),
             None => self.mem.write_bytes(addr, data),
         }
     }
+    #[inline]
     fn image_base(&self) -> u32 {
         self.mem.image_base()
+    }
+
+    /// A value in the frame is decoded from its bytes; any other goes to
+    /// the game's memory as a value, which its own fast path loads (the
+    /// bytes read the same, whichever way).
+    #[inline]
+    fn read<T: Value>(&self, addr: u32) -> T {
+        match self.local(addr, T::SIZE) {
+            Some(r) => T::from_bytes(&self.bytes[r]),
+            None => self.mem.read(addr),
+        }
+    }
+
+    #[inline]
+    fn write<T: Value>(&mut self, addr: u32, value: T) {
+        match self.local(addr, T::SIZE) {
+            Some(r) => value.to_bytes(&mut self.bytes[r]),
+            None => self.mem.write(addr, value),
+        }
     }
 }
 

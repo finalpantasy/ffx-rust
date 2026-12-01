@@ -615,18 +615,14 @@ pub(crate) fn wrapper_port_on(name: &str) -> bool {
 #[cfg(not(ffx_host))]
 fn mem() -> RawMem {
     #[allow(clippy::cast_possible_truncation)] // 32-bit process
-    RawMem {
-        image: crate::GAME_BASE.load(std::sync::atomic::Ordering::Acquire) as u32,
-    }
+    RawMem::new(crate::GAME_BASE.load(std::sync::atomic::Ordering::Acquire) as u32)
 }
 
 /// The game's memory, for the bridges: the arena (`FFX.exe` at its
 /// preferred base).
 #[cfg(ffx_host)]
 fn mem() -> RawMem {
-    RawMem {
-        image: ffx_bridge::IMAGE_BASE,
-    }
+    RawMem::new(ffx_bridge::IMAGE_BASE)
 }
 
 /// The address an import slot of `FFX.exe` holds (the slot's `ffx.sym`
@@ -1083,6 +1079,20 @@ macro_rules! ported {
                 const CONV: ::ffx_bridge::route::Conv = $crate::ported::host::conv($abi);
                 #[allow(clippy::let_unit_value, clippy::unit_arg)] // void shims
                 fn run(a: &::ffx_bridge::route::Args) -> ::ffx_bridge::route::Ret {
+                    $(
+                        // A shim that takes its caller's argument slots,
+                        // called from Rust (no slots yet): the router puts
+                        // the words on the game stack and runs this again
+                        // with their address. Only these shims need the
+                        // words there; the executor wrote them for every
+                        // port it called.
+                        let _ = stringify!($slots);
+                        if a.slots == 0
+                            && let Some(r) = ::ffx_bridge::route::with_slots(a, run)
+                        {
+                            return r;
+                        }
+                    )?
                     let mut w = $crate::ported::host::Words::new(CONV, a);
                     let _ = &mut w;
                     // SAFETY: the shim's arguments as its original's caller
@@ -1329,5 +1339,170 @@ pub(crate) mod host {
         fn into_ret(self) -> Ret {
             Ret::st0(self)
         }
+    }
+}
+
+/// `ported!`'s table entries in `ffx-host`: a shim that takes its
+/// caller's argument slots asks the router for them when Rust calls it,
+/// and no other shim does (the executor then leaves every other port's
+/// words off the game stack).
+#[cfg(all(test, ffx_host))]
+mod host_tests {
+    use std::cell::Cell;
+    use std::ptr::NonNull;
+
+    use ffx_bridge::route::{self, Args, Conv, Float, Raw, Ret, Router, Scratch};
+
+    thread_local! {
+        /// What the last shim got: its two words and its slots.
+        static GOT: Cell<(u32, u32, u32)> = const { Cell::new((0, 0, 0)) };
+    }
+
+    mod shims {
+        use super::GOT;
+
+        ported! {
+            /// Takes no slots.
+            Plain @ 0x0040_1000 => extern "C" fn plain(a: u32, b: u32) -> u32 {
+                GOT.set((a, b, 0));
+                a + b
+            }
+
+            /// Takes its caller's slots.
+            Slotted @ 0x0040_1010 => extern "C" fn slotted(a: u32, b: u32; slots: u32) -> u32 {
+                GOT.set((a, b, slots));
+                a + b
+            }
+
+            /// Takes them after `this`.
+            SlottedThis @ 0x0040_1020 => extern "thiscall" fn slotted_this(this: u32, a: u32; slots: u32) -> u32 {
+                GOT.set((this, a, slots));
+                this + a
+            }
+        }
+    }
+
+    /// Where [`Stack`] says the words are.
+    const SLOTS: u32 = 0x0320_0000;
+
+    /// A router with a game stack: it counts the shims that ask for it.
+    #[derive(Default)]
+    struct Stack {
+        asked: u32,
+        refuses: bool,
+    }
+
+    impl Router for Stack {
+        fn call(&mut self, _: u32, _: Conv, _: &Args, _: Float) -> Raw {
+            Raw::default()
+        }
+        fn call_x87(&mut self, _: u32, _: &[f64], _: Float) -> f64 {
+            0.0
+        }
+        fn read_bytes(&mut self, _: u32, out: &mut [u8]) {
+            out.fill(0);
+        }
+        fn write_bytes(&mut self, _: u32, _: &[u8]) {}
+        fn scratch(&mut self, _: Scratch) -> u32 {
+            0
+        }
+        fn frame_alloc(&mut self, _: u32) -> u32 {
+            0
+        }
+        fn frame_free(&mut self, _: u32) {}
+        fn with_slots(&mut self, args: &Args, run: fn(&Args) -> Ret) -> Option<Ret> {
+            self.asked += 1;
+            if self.refuses {
+                return None;
+            }
+            let mut on_stack = args.clone();
+            on_stack.slots = SLOTS;
+            Some(run(&on_stack))
+        }
+    }
+
+    fn run(name: &str, ecx: u32, stack: &[u32], slots: u32) -> Ret {
+        let hook = shims::hooks()
+            .into_iter()
+            .find(|h| h.name == name)
+            .unwrap();
+        (hook.run)(&Args {
+            ecx,
+            edx: 0,
+            stack: stack.to_vec(),
+            slots,
+        })
+    }
+
+    /// Runs `f` with `router` entered; how often a shim asked it for its
+    /// slots.
+    fn entered(mut router: Stack, f: impl FnOnce()) -> u32 {
+        {
+            let me: &mut dyn Router = &mut router;
+            // SAFETY: `router` outlives the guard and is reached only
+            // through it meanwhile.
+            let _guard = unsafe { route::enter(NonNull::from(me)) };
+            f();
+        }
+        router.asked
+    }
+
+    #[test]
+    fn only_a_shim_that_takes_slots_asks_for_them() {
+        let asked = entered(Stack::default(), || {
+            assert_eq!(run("Plain", 0, &[1, 2], 0).eax, 3);
+            assert_eq!(GOT.get(), (1, 2, 0));
+            // (its words padded, as the ports' calls pad them)
+            assert_eq!(run("Plain", 0, &[4, 5, 0, 0, 0, 0], 0).eax, 9);
+        });
+        assert_eq!(asked, 0);
+        let asked = entered(Stack::default(), || {
+            assert_eq!(run("Slotted", 0, &[1, 2], 0).eax, 3);
+            assert_eq!(GOT.get(), (1, 2, SLOTS));
+            assert_eq!(run("SlottedThis", 7, &[8], 0).eax, 15);
+            assert_eq!(GOT.get(), (7, 8, SLOTS));
+        });
+        assert_eq!(asked, 2);
+    }
+
+    #[test]
+    fn slots_given_are_passed_as_they_are() {
+        // a call from the game (or one whose words the executor put on
+        // the stack already): the shim does not ask again
+        let asked = entered(Stack::default(), || {
+            assert_eq!(run("Slotted", 0, &[1, 2], 0x0310_0040).eax, 3);
+            assert_eq!(GOT.get(), (1, 2, 0x0310_0040));
+            assert_eq!(run("SlottedThis", 7, &[8], 0x0310_0080).eax, 15);
+            assert_eq!(GOT.get(), (7, 8, 0x0310_0080));
+        });
+        assert_eq!(asked, 0);
+    }
+
+    #[test]
+    fn without_a_game_stack_the_shim_runs_without_slots() {
+        // no router at all, then one that has no stack for the words
+        assert_eq!(run("Slotted", 0, &[1, 2], 0).eax, 3);
+        assert_eq!(GOT.get(), (1, 2, 0));
+        let refuses = Stack {
+            asked: 0,
+            refuses: true,
+        };
+        let asked = entered(refuses, || {
+            assert_eq!(run("Slotted", 0, &[3, 4], 0).eax, 7);
+            assert_eq!(GOT.get(), (3, 4, 0));
+        });
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn the_entries_keep_their_convention_and_words() {
+        let hooks = shims::hooks();
+        let of = |name: &str| hooks.iter().find(|h| h.name == name).unwrap();
+        assert_eq!((of("Plain").conv, of("Plain").words), (Conv::Cdecl, 2));
+        assert_eq!((of("Slotted").conv, of("Slotted").words), (Conv::Cdecl, 2));
+        assert_eq!(
+            (of("SlottedThis").conv, of("SlottedThis").words),
+            (Conv::Thiscall, 1)
+        );
     }
 }

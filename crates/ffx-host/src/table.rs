@@ -90,12 +90,23 @@ impl Hasher for AddrHasher {
 /// A map keyed by game address with [`AddrHasher`].
 pub type AddrMap<V> = HashMap<u32, V, BuildHasherDefault<AddrHasher>>;
 
+/// An entry of [`Table::index`]: the port and the dense number the
+/// address got when it was first registered (the executor's call
+/// counters are an array by it, [`PortHits`]).
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    entry: Entry,
+    id: u32,
+}
+
 /// Every port by original address.
 #[derive(Debug, Default, Clone)]
 pub struct Table {
     entries: BTreeMap<u32, Entry>,
     /// The same entries for [`Table::get`] (every call looks one up).
-    index: AddrMap<Entry>,
+    index: AddrMap<Slot>,
+    /// Every registered address by its dense number ([`Slot::id`]).
+    addrs: Vec<u32>,
     /// Ports that wrap their original: address → the original's first
     /// instructions (whole ones, position-independent), which the executor
     /// copies into a trampoline ([`crate::exec::Exec::call_original`]).
@@ -115,8 +126,21 @@ impl Table {
 
     /// Registers `entry` at `addr`, replacing (and returning) an earlier one.
     pub fn register(&mut self, addr: u32, entry: Entry) -> Option<Entry> {
-        self.index.insert(addr, entry);
+        self.set_slot(addr, entry);
         self.entries.insert(addr, entry)
+    }
+
+    /// `entry` in the index at `addr`, under the number the address has
+    /// (a new one on its first entry).
+    fn set_slot(&mut self, addr: u32, entry: Entry) {
+        let next = u32::try_from(self.addrs.len()).unwrap_or(u32::MAX);
+        match self.index.entry(addr) {
+            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().entry = entry,
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(Slot { entry, id: next });
+                self.addrs.push(addr);
+            }
+        }
     }
 
     /// Registers `entry` at `addr` as a wrapper of the original there,
@@ -127,7 +151,7 @@ impl Table {
     /// its original.
     pub fn wrap(&mut self, addr: u32, entry: Entry, prologue: &'static [u8]) -> Option<Entry> {
         self.wraps.insert(addr, prologue);
-        self.index.insert(addr, entry);
+        self.set_slot(addr, entry);
         let replaced = self.entries.insert(addr, entry);
         if let Some(e) = replaced {
             self.wrapped_ports.insert(addr, e);
@@ -158,7 +182,7 @@ impl Table {
             port: Port::Chain(i),
             ..entry
         };
-        self.index.insert(addr, hooked);
+        self.set_slot(addr, hooked);
         self.entries.insert(addr, hooked);
         true
     }
@@ -182,8 +206,26 @@ impl Table {
 
     /// The port at `addr`.
     #[must_use]
+    #[inline]
     pub fn get(&self, addr: u32) -> Option<&Entry> {
-        self.index.get(&addr)
+        self.index.get(&addr).map(|s| &s.entry)
+    }
+
+    /// The port at `addr` and the dense number of the address
+    /// ([`PortHits::hit`]): one lookup for both.
+    #[must_use]
+    #[inline]
+    pub fn get_numbered(&self, addr: u32) -> Option<(&Entry, u32)> {
+        self.index.get(&addr).map(|s| (&s.entry, s.id))
+    }
+
+    /// The addresses by their dense numbers, for [`PortHits`].
+    #[must_use]
+    pub fn port_ids(&self) -> std::sync::Arc<PortIds> {
+        std::sync::Arc::new(PortIds {
+            addrs: self.addrs.clone(),
+            ids: (0u32..).zip(&self.addrs).map(|(i, &a)| (a, i)).collect(),
+        })
     }
 
     /// Every address with a port.
@@ -206,5 +248,274 @@ impl Table {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// The dense numbers of a table's addresses ([`Table::port_ids`]).
+#[derive(Debug, Default)]
+pub struct PortIds {
+    addrs: Vec<u32>,
+    ids: AddrMap<u32>,
+}
+
+/// How often each port was entered, by address: [`Stats::ports`]
+/// (`crate::exec::Stats`). The executor counts at every call, so the
+/// counts are an array by the dense number the table gave the address
+/// ([`Table::get_numbered`]), not a hash map; it reads as one: an address
+/// is present once it has a count, and the addresses and counts come out
+/// in no particular order (sort for a listing).
+#[derive(Debug, Default, Clone)]
+pub struct PortHits {
+    ids: std::sync::Arc<PortIds>,
+    /// The counts by dense number (zero: never entered).
+    dense: Vec<u64>,
+    /// The counts of addresses that have no number (not in the table the
+    /// numbers came from).
+    sparse: AddrMap<u64>,
+}
+
+impl PortHits {
+    /// Counts by `ids`' numbers.
+    #[must_use]
+    pub fn new(ids: std::sync::Arc<PortIds>) -> Self {
+        Self {
+            dense: vec![0; ids.addrs.len()],
+            ids,
+            sparse: AddrMap::default(),
+        }
+    }
+
+    /// One entry of the port numbered `id` (at `addr`).
+    #[inline]
+    pub fn hit(&mut self, id: u32, addr: u32) {
+        debug_assert!(self.ids.addrs.get(id as usize).is_none_or(|&a| a == addr));
+        match self.dense.get_mut(id as usize) {
+            Some(n) => *n += 1,
+            None => *self.sparse.entry(addr).or_default() += 1,
+        }
+    }
+
+    /// `n` entries of the port at `addr`.
+    pub fn add(&mut self, addr: u32, n: u64) {
+        match self
+            .ids
+            .ids
+            .get(&addr)
+            .and_then(|&i| self.dense.get_mut(i as usize))
+        {
+            Some(c) => *c += n,
+            None => *self.sparse.entry(addr).or_default() += n,
+        }
+    }
+
+    /// The entries of the port at `addr`, once it has any.
+    #[must_use]
+    pub fn get(&self, addr: &u32) -> Option<&u64> {
+        let n = match self
+            .ids
+            .ids
+            .get(addr)
+            .and_then(|&i| self.dense.get(i as usize))
+        {
+            Some(n) => n,
+            None => self.sparse.get(addr)?,
+        };
+        (*n != 0).then_some(n)
+    }
+
+    /// The ports with entries and their counts.
+    pub fn iter(&self) -> impl Iterator<Item = (&u32, &u64)> {
+        self.ids
+            .addrs
+            .iter()
+            .zip(&self.dense)
+            .filter(|(_, n)| **n != 0)
+            .chain(self.sparse.iter().filter(|(_, n)| **n != 0))
+    }
+
+    /// The counts of the ports with entries.
+    pub fn values(&self) -> impl Iterator<Item = &u64> {
+        self.iter().map(|(_, n)| n)
+    }
+
+    /// How many ports have entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    /// Whether no port has.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+}
+
+impl<'a> IntoIterator for &'a PortHits {
+    type Item = (&'a u32, &'a u64);
+    type IntoIter = Box<dyn Iterator<Item = (&'a u32, &'a u64)> + 'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
+impl std::ops::Index<&u32> for PortHits {
+    type Output = u64;
+    fn index(&self, addr: &u32) -> &u64 {
+        self.get(addr).expect("a port with entries")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nothing(_: &Args) -> Ret {
+        Ret::VOID
+    }
+
+    fn entry(name: &'static str, words: usize) -> Entry {
+        Entry {
+            name,
+            conv: Conv::Cdecl,
+            words,
+            port: Port::Routed(nothing),
+        }
+    }
+
+    /// A xorshift stream.
+    fn rng(seed: u32) -> impl FnMut() -> u32 {
+        let mut x = seed | 1;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        }
+    }
+
+    /// The table's lookup against the map it replaced, over registers,
+    /// wraps and chains in a random order (an address registered twice
+    /// keeps its number and takes the later entry).
+    #[test]
+    fn the_numbered_index_matches_a_plain_map() {
+        let mut next = rng(0x1234_5678);
+        let mut t = Table::new();
+        let mut model: BTreeMap<u32, Entry> = BTreeMap::new();
+        for step in 0..3000u32 {
+            let addr = 0x0040_0000 + (next() % 700) * 16;
+            match next() % 5 {
+                0 | 1 => {
+                    let e = entry("reg", (step % 9) as usize);
+                    assert_eq!(
+                        t.register(addr, e).map(|e| e.words),
+                        model.insert(addr, e).map(|e| e.words)
+                    );
+                }
+                2 => {
+                    let e = entry("wrap", (step % 9) as usize);
+                    let was = t.wrap(addr, e, &[0x90]).map(|e| e.words);
+                    assert_eq!(was, model.insert(addr, e).map(|e| e.words));
+                }
+                _ => {
+                    let link = Link::Managed(step);
+                    let had = model.contains_key(&addr);
+                    assert_eq!(t.chain(addr, link), had);
+                    if had {
+                        let e = t.get(addr).copied().unwrap();
+                        assert!(matches!(e.port, Port::Chain(_)));
+                        model.insert(addr, e);
+                    }
+                }
+            }
+        }
+        let ids = t.port_ids();
+        let mut seen = std::collections::BTreeSet::new();
+        for addr in 0x0040_0000..0x0040_0000 + 720 * 16 {
+            let want = model.get(&addr).map(|e| (e.name, e.words));
+            assert_eq!(t.get(addr).map(|e| (e.name, e.words)), want, "{addr:#x}");
+            let numbered = t.get_numbered(addr);
+            assert_eq!(numbered.map(|(e, _)| (e.name, e.words)), want, "{addr:#x}");
+            if let Some((_, id)) = numbered {
+                assert_eq!(ids.addrs[id as usize], addr);
+                assert_eq!(ids.ids.get(&addr), Some(&id));
+                assert!(seen.insert(id), "a number given twice");
+            }
+        }
+        assert_eq!(seen.len(), model.len());
+        assert_eq!(ids.addrs.len(), model.len());
+    }
+
+    /// The counts against the hash map they replaced: hits through the
+    /// numbers, adds by address (also of addresses the table lacks),
+    /// merges, and every read.
+    #[test]
+    fn port_hits_match_a_hash_map() {
+        let mut next = rng(0x9e37_79b9);
+        let mut t = Table::new();
+        for i in 0..400u32 {
+            t.register(0x0050_0000 + i * 24, entry("p", 0));
+        }
+        let ids = t.port_ids();
+        let mut hits = PortHits::new(ids.clone());
+        let mut model = AddrMap::<u64>::default();
+        let mut other = PortHits::new(ids.clone());
+        let mut other_model = AddrMap::<u64>::default();
+        for step in 0..20_000u32 {
+            // (some addresses are not in the table)
+            let addr = 0x0050_0000 + (next() % 450) * 24;
+            match next() % 7 {
+                0..=3 => {
+                    if let Some((_, id)) = t.get_numbered(addr) {
+                        hits.hit(id, addr);
+                    } else {
+                        hits.add(addr, 1);
+                    }
+                    *model.entry(addr).or_default() += 1;
+                }
+                4 => {
+                    let n = u64::from(next() % 5);
+                    hits.add(addr, n);
+                    if n != 0 {
+                        *model.entry(addr).or_default() += n;
+                    }
+                }
+                5 => {
+                    other.add(addr, 2);
+                    *other_model.entry(addr).or_default() += 2;
+                }
+                _ => {
+                    for (k, v) in &other {
+                        hits.add(*k, *v);
+                    }
+                    for (k, v) in &other_model {
+                        *model.entry(*k).or_default() += v;
+                    }
+                }
+            }
+            if step % 997 == 0 || step > 19_990 {
+                for a in (0x0050_0000..0x0050_0000 + 460 * 24).step_by(24) {
+                    assert_eq!(hits.get(&a), model.get(&a), "{a:#x}");
+                    if let Some(n) = model.get(&a) {
+                        assert_eq!(hits[&a], *n);
+                    }
+                }
+                let mut got: Vec<_> = hits.iter().map(|(&a, &n)| (a, n)).collect();
+                let mut want: Vec<_> = model.iter().map(|(&a, &n)| (a, n)).collect();
+                got.sort_unstable();
+                want.sort_unstable();
+                assert_eq!(got, want);
+                assert_eq!(hits.len(), model.len());
+                assert_eq!(hits.is_empty(), model.is_empty());
+                assert_eq!(hits.values().sum::<u64>(), model.values().sum::<u64>());
+            }
+        }
+        // the default (no table) counts through the fallback alone
+        let mut d = PortHits::default();
+        assert!(d.is_empty());
+        d.hit(7, 0x1234);
+        d.hit(7, 0x1234);
+        assert_eq!(d.get(&0x1234), Some(&2));
+        assert_eq!(d.len(), 1);
     }
 }

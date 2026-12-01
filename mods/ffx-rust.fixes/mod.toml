@@ -1,0 +1,6 @@
+id = "ffx-rust.fixes"
+name = "Game fixes"
+version = "1.0.0"
+description = "Fixes for defects in the original game. On by default; turn one off here if it changes something you want as it was. Changes apply from your next game."
+api = 1
+enabled = true

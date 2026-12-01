@@ -210,6 +210,7 @@ pub struct Clock {
     /// ([`Clock::timing`]).
     update_time: Timing,
     flip_time: Timing,
+    pub(crate) pacing: crate::pacing::Pacing,
     /// Host time the main thread spends blocked in waits (events,
     /// semaphores, mutexes, critical sections) and in `Sleep`s, and the
     /// render thread in either ([`Clock::waited`]), since `timing_from`.
@@ -478,6 +479,12 @@ impl Clock {
         self.flips.load(Ordering::Acquire)
     }
 
+    /// The render thread's game id (0 before its first flip).
+    #[must_use]
+    pub fn render_thread(&self) -> u32 {
+        self.render.load(Ordering::Relaxed)
+    }
+
     /// The loader's turns given, and the times an update freed it.
     #[must_use]
     pub fn loader_turns(&self) -> (u32, u32) {
@@ -654,7 +661,9 @@ pub(crate) fn limiter(e: &mut Exec, ms: u32) {
         };
         let t = Instant::now();
         crate::win32::real_sleep(e, &sleep);
-        clock(e).waited(e.id, e.is_main(), true, t.elapsed());
+        let d = t.elapsed();
+        clock(e).waited(e.id, e.is_main(), true, d);
+        crate::perf::blocked("limiter", ms, 0, true, t, d);
     } else {
         limiter_sleep(e, ms);
     }
@@ -705,7 +714,9 @@ fn sleep_ms(e: &mut Exec, args: &Args) -> Ret {
     };
     let t = Instant::now();
     crate::win32::real_sleep(e, &sleep);
-    clock(e).waited(e.id, e.is_main(), true, t.elapsed());
+    let d = t.elapsed();
+    clock(e).waited(e.id, e.is_main(), true, d);
+    crate::perf::blocked("SleepThreadInMillisecond", ms, 0, true, t, d);
     Ret::eax(0)
 }
 
@@ -719,6 +730,8 @@ fn animate(e: &mut Exec, args: &Args) -> Ret {
     c.lockstep.store(!real, Ordering::Release);
     c.at_boundary.store(true, Ordering::Release);
     c.notify();
+    crate::perf::thread_started(e.id);
+    let boundary = crate::perf::span(crate::perf::Kind::Boundary);
     crate::replay::boundary(e, frame);
     crate::harness::boundary(e, frame);
     crate::observe::boundary(e, frame);
@@ -735,10 +748,16 @@ fn animate(e: &mut Exec, args: &Args) -> Ret {
         *s = Some(Instant::now());
     }
     c.notify();
+    drop(boundary);
     crate::hitch::begin(crate::hitch::Kind::Update, frame);
+    crate::perf::frame_edge(crate::perf::Role::Main, true);
+    let span = crate::perf::span(crate::perf::Kind::Update);
     let t = Instant::now();
     let r = e.call_original(0x0042_f520, Conv::Thiscall, args);
     clock(e).update_time.add(t.elapsed());
+    drop(span);
+    crate::perf::frame_edge(crate::perf::Role::Main, false);
+    clock(e).pacing.record(crate::pacing::Event::Update);
     crate::hitch::end(crate::hitch::Kind::Update);
     clock(e).frame.store(frame + 1, Ordering::Release);
     r.unwrap_or(Ret::eax(0))
@@ -751,10 +770,14 @@ fn animate(e: &mut Exec, args: &Args) -> Ret {
 fn present_flip(e: &mut Exec, args: &Args) -> Ret {
     let c = clock(e);
     c.render.store(e.id, Ordering::Release);
+    crate::perf::set_render(e.id);
     crate::harness::before_present_flip(e.shared());
     // the mods' frame (keys, their corner text, the mod window's changes),
     // before this flip's vsync is read
-    crate::mods::dotnet::frame();
+    {
+        let _span = crate::perf::span(crate::perf::Kind::ModFrame);
+        crate::mods::dotnet::frame();
+    }
     let c = clock(e);
     crate::hitch::begin(crate::hitch::Kind::Flip, c.flips());
     // a mod's vsync: the byte the flip passes to `Present`, put back after
@@ -764,12 +787,17 @@ fn present_flip(e: &mut Exec, args: &Args) -> Ret {
         e.mem().write(at, u8::from(on));
         (at, saved)
     });
+    crate::perf::frame_edge(crate::perf::Role::Render, true);
+    let span = crate::perf::span(crate::perf::Kind::Flip);
     let t = Instant::now();
     let r = e.call_original(0x0059_3760, Conv::Thiscall, args);
     if let Some((at, saved)) = vsync {
         e.mem().write(at, saved);
     }
     clock(e).flip_time.add(t.elapsed());
+    drop(span);
+    crate::perf::frame_edge(crate::perf::Role::Render, false);
+    clock(e).pacing.record(crate::pacing::Event::FlipReturn);
     crate::hitch::end(crate::hitch::Kind::Flip);
     crate::harness::after_present_flip();
     let c = clock(e);

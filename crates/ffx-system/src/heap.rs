@@ -1258,7 +1258,12 @@ fn user_heap(mem: &mut impl Mem, os: &mut impl Os) -> u32 {
 
 /// `memset(p, 0xcd, len)`, the fill `user_malloc` leaves in new blocks.
 fn fill_cd(mem: &mut impl Mem, p: u32, len: u32) {
-    mem.write_bytes(p, &vec![0xcd; len as usize]);
+    // a block up to 64 KB from a static run (one write, no allocation)
+    static CD: [u8; 0x1_0000] = [0xcd; 0x1_0000];
+    match CD.get(..len as usize) {
+        Some(run) => mem.write_bytes(p, run),
+        None => mem.write_bytes(p, &vec![0xcd; len as usize]),
+    }
 }
 
 /// `user_malloc(size)` (`0x006fb910`, behind the `0x00687020` jump):
@@ -1530,5 +1535,32 @@ mod tests {
             let h = (h >> 4 ^ h).wrapping_mul(0x27d4_eb2d);
             h >> 15 ^ h
         });
+    }
+
+    /// A memory that keeps the writes it is given.
+    struct Log(Vec<(u32, Vec<u8>)>);
+    impl Mem for Log {
+        fn read_bytes(&self, _: u32, out: &mut [u8]) {
+            out.fill(0);
+        }
+        fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+            self.0.push((addr, data.to_vec()));
+        }
+        fn image_base(&self) -> u32 {
+            0x0040_0000
+        }
+    }
+
+    #[test]
+    fn fill_cd_is_one_write_of_the_length() {
+        for len in [0u32, 1, 3, 4, 0x100, 0xffff, 0x1_0000, 0x1_0001, 0x3_0000] {
+            let mut m = Log(Vec::new());
+            fill_cd(&mut m, 0x1234, len);
+            assert_eq!(
+                m.0,
+                vec![(0x1234, vec![0xcd; len as usize])],
+                "len {len:#x}"
+            );
+        }
     }
 }

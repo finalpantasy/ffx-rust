@@ -16,8 +16,13 @@
 //! [`caller_pops`], [`x87`]) pass exactly the words given: a helper that
 //! pads (the hook's `call_cdecl` passes twelve) pads before it calls.
 
-use std::cell::Cell;
+#[cfg(not(target_pointer_width = "32"))]
+use crate::Value;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicU64;
+#[cfg(not(target_pointer_width = "32"))]
+use std::sync::atomic::Ordering;
 
 /// How a function takes its arguments and who pops them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,27 +198,124 @@ pub trait Router {
     /// game memory ([`Scratch`]: each host trait has its own, as each had
     /// its own thread-local buffer in the hooked game).
     fn scratch(&mut self, slot: Scratch) -> u32;
+
+    /// A screen position mapped into the fixed game client, when enabled.
+    fn logical_client_point(&mut self, _hwnd: u32, _screen: (i32, i32)) -> Option<(i32, i32)> {
+        None
+    }
     /// `bytes` zeroed bytes on the thread's game stack (a port's frame),
     /// 16-byte aligned; released by [`Router::frame_free`] in reverse order.
     fn frame_alloc(&mut self, bytes: u32) -> u32;
     /// Releases the frame at `at` and every one allocated after it.
     fn frame_free(&mut self, at: u32);
+    /// Runs `run` on `args` with their stack words on the router's game
+    /// stack and `slots` their address there, as a call from the game
+    /// leaves them: for a shim that takes its caller's argument slots
+    /// (`ported!`'s `; slots`) when Rust calls it (`args.slots` 0).
+    /// `None` from a router without a game stack: the shim then runs on
+    /// `args` as they are.
+    fn with_slots(&mut self, _args: &Args, _run: fn(&Args) -> Ret) -> Option<Ret> {
+        None
+    }
+    /// The router's game memory in place, when it has it so ([`MemView`]):
+    /// [`crate::RawMem`] then reads and writes what lies in one mapped
+    /// page without a call, and comes to [`Router::read_bytes`] and
+    /// [`Router::write_bytes`] only for the rest.
+    fn mem_view(&self) -> Option<MemView> {
+        None
+    }
+}
+
+/// `log2` of a game page (4 KB).
+#[cfg(not(target_pointer_width = "32"))]
+const PAGE_SHIFT: u32 = 12;
+
+/// A router's game memory in place: the host address of game address 0
+/// and the bitmap of the mapped 4 KB pages (bit `page % 64` of word
+/// `page / 64`).
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(target_pointer_width = "32", allow(dead_code))] // read in place on 64-bit hosts only
+pub struct MemView {
+    base: *mut u8,
+    pages: *const AtomicU64,
+}
+
+impl MemView {
+    /// No view: every access goes to the router.
+    const NONE: Self = Self {
+        base: std::ptr::null_mut(),
+        pages: std::ptr::null(),
+    };
+
+    /// The view of the 4 GB at `base` whose mapped pages `pages` marks.
+    ///
+    /// # Safety
+    /// While any router that hands this view out is entered ([`enter`]):
+    /// `base` is the start of 4 GB of reserved address space, `pages` has
+    /// a bit for every 4 KB page of it (2^20 bits), and a page whose bit
+    /// is set is readable and writable and stays so.
+    #[must_use]
+    pub const unsafe fn new(base: *mut u8, pages: *const AtomicU64) -> Self {
+        Self { base, pages }
+    }
+
+    /// Where `addr..addr + len` is, when the bytes lie in one mapped page
+    /// (what [`Router::read_bytes`] would copy from): `None` without a
+    /// view, for no bytes, for bytes over a page's end and for an
+    /// unmapped page, which are the router's to serve (it counts and
+    /// reports the unmapped ones).
+    #[cfg(not(target_pointer_width = "32"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the checks fold into the access
+    fn at(self, addr: u32, len: usize) -> Option<*mut u8> {
+        if self.pages.is_null() || len == 0 {
+            return None;
+        }
+        if (addr as usize & ((1 << PAGE_SHIFT) - 1)) + len > 1 << PAGE_SHIFT {
+            return None;
+        }
+        let page = (addr >> PAGE_SHIFT) as usize;
+        // SAFETY: `new`'s caller: a word for every page of the 4 GB.
+        let word = unsafe { &*self.pages.add(page / 64) }.load(Ordering::Acquire);
+        if word & (1 << (page % 64)) == 0 {
+            return None;
+        }
+        // SAFETY: inside the 4 GB at `base`.
+        Some(unsafe { self.base.add(addr as usize) })
+    }
+}
+
+/// What this thread has entered: its router and the router's
+/// [`Router::mem_view`] ([`MemView::NONE`] without one), side by side so
+/// that entering, leaving and a call find both at one thread-local lookup.
+struct Entry {
+    router: Cell<Option<NonNull<dyn Router>>>,
+    view: Cell<MemView>,
 }
 
 thread_local! {
-    static ROUTER: Cell<Option<NonNull<dyn Router>>> = const { Cell::new(None) };
+    static ENTRY: Entry = const {
+        Entry {
+            router: Cell::new(None),
+            view: Cell::new(MemView::NONE),
+        }
+    };
 }
 
-/// The previous router, put back when dropped ([`enter`]).
+/// The previous router and its view, put back when dropped ([`enter`]).
 #[derive(Debug)]
 #[must_use = "the router is set until this is dropped"]
 pub struct Entered {
     prev: Option<NonNull<dyn Router>>,
+    prev_view: MemView,
 }
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        ROUTER.with(|r| r.set(self.prev));
+        ENTRY.with(|e| {
+            e.router.set(self.prev);
+            e.view.set(self.prev_view);
+        });
     }
 }
 
@@ -224,43 +326,225 @@ impl Drop for Entered {
 /// executor sets itself while a port runs, and the port's calls reach it
 /// only through here).
 pub unsafe fn enter(router: NonNull<dyn Router>) -> Entered {
-    Entered {
-        prev: ROUTER.with(|r| r.replace(Some(router))),
+    // SAFETY: valid, by the caller's promise.
+    let view = unsafe { router.as_ref() }.mem_view();
+    // SAFETY: the caller's promise; the view is the router's own.
+    unsafe { enter_viewed(router, view) }
+}
+
+/// [`enter`] for a caller that has the router's [`Router::mem_view`] at
+/// hand (the executor, at every port it runs).
+///
+/// # Safety
+/// As [`enter`]; `view` is what `router.mem_view()` answers.
+pub unsafe fn enter_viewed(router: NonNull<dyn Router>, view: Option<MemView>) -> Entered {
+    ENTRY.with(|e| Entered {
+        prev: e.router.replace(Some(router)),
+        prev_view: e.view.replace(view.unwrap_or(MemView::NONE)),
+    })
+}
+
+/// This thread's entered router's view ([`MemView::NONE`] without a
+/// router or from one without a view): what [`crate::RawMem::new`] keeps,
+/// the one thread-local read of a port's accesses.
+#[must_use]
+#[inline]
+#[cfg(not(target_pointer_width = "32"))]
+pub(crate) fn current_view() -> MemView {
+    ENTRY.with(|e| e.view.get())
+}
+
+#[cfg(not(target_pointer_width = "32"))]
+#[allow(clippy::inline_always)] // a value's access is a few instructions at the port
+impl MemView {
+    /// Fills `out` from game memory at `addr` in place, when this is a
+    /// view and the bytes lie in one mapped page; false when the router
+    /// has to serve the read.
+    ///
+    /// The word sizes are single volatile loads, as [`crate::RawMem`]'s in
+    /// the 32-bit game: a port's wait loop on a word another thread writes
+    /// must load it on every pass, which the call into the router used to
+    /// force.
+    #[inline]
+    pub(crate) fn read_in_place(self, addr: u32, out: &mut [u8]) -> bool {
+        let Some(src) = self.at(addr, out.len()) else {
+            return false;
+        };
+        let src = src.cast_const();
+        // SAFETY: `MemView::new`'s promise: the bytes are in one readable page
+        // of the entered router's memory; `[u8; N]` has alignment 1.
+        unsafe {
+            match out.len() {
+                1 => out[0] = src.read_volatile(),
+                2 => out.copy_from_slice(&src.cast::<[u8; 2]>().read_volatile()),
+                4 => out.copy_from_slice(&src.cast::<[u8; 4]>().read_volatile()),
+                8 => out.copy_from_slice(&src.cast::<[u8; 8]>().read_volatile()),
+                n => std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n),
+            }
+        }
+        true
     }
+
+    /// Stores `data` in game memory at `addr` in place, as
+    /// [`MemView::read_in_place`] reads; false when the router has to
+    /// serve the write.
+    #[inline]
+    pub(crate) fn write_in_place(self, addr: u32, data: &[u8]) -> bool {
+        let Some(dst) = self.at(addr, data.len()) else {
+            return false;
+        };
+        // SAFETY: as `read_in_place`: one writable page. Volatile stores, so
+        // each one reaches the memory the game's other threads read.
+        unsafe {
+            match data.len() {
+                1 => dst.write_volatile(data[0]),
+                2 => dst.cast::<[u8; 2]>().write_volatile([data[0], data[1]]),
+                4 => dst
+                    .cast::<[u8; 4]>()
+                    .write_volatile([data[0], data[1], data[2], data[3]]),
+                8 => dst.cast::<[u8; 8]>().write_volatile([
+                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+                ]),
+                n => std::ptr::copy_nonoverlapping(data.as_ptr(), dst, n),
+            }
+        }
+        true
+    }
+
+    /// The [`Value::PLAIN`] value at `addr` when its bytes lie in one
+    /// mapped page, loaded where it is: the bytes [`MemView::read_in_place`]
+    /// copies (a volatile load for one, two, four and eight bytes, a copy
+    /// for the rest), no buffer between.
+    #[inline(always)]
+    pub(crate) fn read_value<T: Value>(self, addr: u32) -> Option<T> {
+        let src = self.at(addr, T::SIZE)?.cast_const();
+        let mut v = std::mem::MaybeUninit::<T>::uninit();
+        let dst = v.as_mut_ptr().cast::<u8>();
+        // SAFETY: as `read_in_place`; `dst` is `T::SIZE` bytes. A `PLAIN`
+        // value takes every bit pattern, so the bytes are a `T` once copied.
+        unsafe {
+            match T::SIZE {
+                1 => dst.write(src.read_volatile()),
+                2 => dst
+                    .cast::<[u8; 2]>()
+                    .write(src.cast::<[u8; 2]>().read_volatile()),
+                4 => dst
+                    .cast::<[u8; 4]>()
+                    .write(src.cast::<[u8; 4]>().read_volatile()),
+                8 => dst
+                    .cast::<[u8; 8]>()
+                    .write(src.cast::<[u8; 8]>().read_volatile()),
+                n => std::ptr::copy_nonoverlapping(src, dst, n),
+            }
+            Some(v.assume_init())
+        }
+    }
+
+    /// Stores the [`Value::PLAIN`] `value` at `addr` where it is, as
+    /// [`MemView::write_in_place`] stores its bytes; false when the router
+    /// has to take it.
+    #[inline(always)]
+    pub(crate) fn write_value<T: Value>(self, addr: u32, value: T) -> bool {
+        let Some(dst) = self.at(addr, T::SIZE) else {
+            return false;
+        };
+        let src = std::ptr::from_ref(&value).cast::<u8>();
+        // SAFETY: as `write_in_place`; a `PLAIN` value has no padding, so
+        // all `T::SIZE` bytes of `value` are its own.
+        unsafe {
+            match T::SIZE {
+                1 => dst.write_volatile(src.read()),
+                2 => dst
+                    .cast::<[u8; 2]>()
+                    .write_volatile(src.cast::<[u8; 2]>().read()),
+                4 => dst
+                    .cast::<[u8; 4]>()
+                    .write_volatile(src.cast::<[u8; 4]>().read()),
+                8 => dst
+                    .cast::<[u8; 8]>()
+                    .write_volatile(src.cast::<[u8; 8]>().read()),
+                n => std::ptr::copy_nonoverlapping(src, dst, n),
+            }
+        }
+        true
+    }
+}
+
+/// Whether the router at `router` (its address) is the one this thread
+/// has entered, with its view ([`enter`]): one read of the thread's own
+/// slot.
+#[inline]
+#[must_use]
+pub fn is_entered(router: *const ()) -> bool {
+    ENTRY
+        .with(|e| e.router.get())
+        .is_some_and(|p| std::ptr::eq(p.as_ptr().cast::<()>(), router))
 }
 
 /// Whether this thread has a router (runs in `ffx-host`).
 #[must_use]
 pub fn active() -> bool {
-    ROUTER.with(Cell::get).is_some()
+    ENTRY.with(|e| e.router.get()).is_some()
 }
 
 /// Runs `f` on this thread's router, if it has one.
 pub fn with<R>(f: impl FnOnce(&mut (dyn Router + 'static)) -> R) -> Option<R> {
-    let p = ROUTER.with(Cell::get)?;
+    let p = ENTRY.with(|e| e.router.get())?;
     // SAFETY: `enter`'s caller keeps the router valid and unaliased while
     // it is set; calls nest, so this borrow ends before the router's own
     // frame resumes.
     Some(f(unsafe { &mut *p.as_ptr() }))
 }
 
+/// [`Router::with_slots`] on this thread's router; `None` without one or
+/// from one without a game stack.
+pub fn with_slots(args: &Args, run: fn(&Args) -> Ret) -> Option<Ret> {
+    with(|r| r.with_slots(args, run)).flatten()
+}
+
 /// The primitive call: `addr` with `stack` words, `ecx`/`edx` as `conv`
 /// takes them (ignored otherwise), `float` saying what to pop from `ST0`.
 #[allow(clippy::must_use_candidate)] // a void original's result goes unread
 pub fn call(addr: u32, conv: Conv, ecx: u32, edx: u32, stack: &[u32], float: Float) -> Raw {
-    if let Some(r) = with(|r| {
-        let args = Args {
-            ecx,
-            edx,
-            stack: stack.to_vec(),
-            slots: 0,
-        };
-        r.call(addr, conv, &args, float)
-    }) {
-        return r;
-    }
-    native(addr, ecx, edx, stack, &[], float)
+    let Some(p) = ENTRY.with(|e| e.router.get()) else {
+        return native(addr, ecx, edx, stack, &[], float);
+    };
+    // (the words in a buffer kept from an earlier call: the `to_vec` here
+    // was an allocation and a release at every call a port makes)
+    let mut words = WORDS
+        .try_with(|w| w.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    words.clear();
+    words.extend_from_slice(stack);
+    let args = Args {
+        ecx,
+        edx,
+        stack: words,
+        slots: 0,
+    };
+    // SAFETY: as [`with`]: valid and unaliased while set, and this borrow
+    // ends before the router's own frame resumes.
+    let raw = unsafe { &mut *p.as_ptr() }.call(addr, conv, &args, float);
+    let _ = WORDS.try_with(|w| {
+        let mut w = w.borrow_mut();
+        if w.len() < WORDS_KEPT {
+            w.push(args.stack);
+        }
+    });
+    raw
 }
+
+thread_local! {
+    /// The word buffers [`call`] builds its [`Args`] in, kept between
+    /// calls: one for each nesting level that was in use (a call that
+    /// unwinds drops its own).
+    static WORDS: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many buffers [`WORDS`] keeps.
+const WORDS_KEPT: usize = 32;
 
 /// Calls the CRT intrinsic behind the import thunk at `addr` (`_CIsin`,
 /// `_CIpow`, ...) with `st` loaded on the x87 stack in order (`fld`, the
@@ -416,6 +700,12 @@ pub enum Scratch {
 #[must_use]
 pub fn scratch(slot: Scratch) -> Option<u32> {
     with(|r| r.scratch(slot))
+}
+
+/// The current host's fixed-client pointer mapping, when available.
+#[must_use]
+pub fn logical_client_point(hwnd: u32, screen: (i32, i32)) -> Option<(i32, i32)> {
+    with(|r| r.logical_client_point(hwnd, screen)).flatten()
 }
 
 /// What [`native`] hands its assembly (offsets fixed: the asm reads them).

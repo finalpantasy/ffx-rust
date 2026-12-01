@@ -431,8 +431,10 @@ fake record with a large `+0x2b` reached the actor's spoils pointer
 (`+0xf88`), which `Battle_Steal` then read as a pointer (an emulator fault
 in the original, the same read in the Rust). The game's own commands hit
 at most a few times, so this needs many guards or reflects stacking on one
-actor. `ffx_battle` keeps the behaviour; the tests limit hits to 0-4 and
-three targets per command.
+actor. `ffx_battle` keeps the behaviour unless the `battle-over-16-hits` fix
+is on (`docs/fixes.md`): then `hits_n` is clamped at entry so the block
+holds at most 16 results. The tests limit hits to 0-4 and three targets
+per command.
 
 ## Applying the results: `AfterDamageProcess`
 

@@ -30,6 +30,7 @@
 //! | Command | Here |
 //! |---|---|
 //! | `ping`, `stats`, `frame` | the clock's frame; `stats` also counts presents, flips queued and run |
+//! | `pacing start\|stop` | wall-clock counts and intervals between flip returns |
 //! | `wait`, `press`, `key`, `waitfor`, `shotwhen`, `holdfor`, `lockstep`, `call`, `callnext`, `pin`, `loadsave`, `trace`, `events` | as the hook's, at the clock's boundary |
 //! | `devsave <n> [lockstep]` | as the hook's: developer save `n` through the original loader and the archive reader under `debugLoadForViewer` ([`crate::devsave`]) |
 //! | `read`, `readp`, `readabs`, `write`, `writep` | arena memory (a game address is an offset into the arena) |
@@ -37,6 +38,7 @@
 //! | `pad`, `press` | the buttons the clock's `Input_KeyHeld` wrapper answers for |
 //! | `shot <path>` | the back buffer of the update the main thread stands after, as a 32-bit BMP |
 //! | `gfxcapture <dir>` | the layer's recording so far (`capture.ffxgfx`, `calls.txt`) |
+//! | `heap` | the arena heap (`used` bytes below its bump pointer, `left` above it, the free lists' blocks and bytes) and what the D3D11 layer holds ([`crate::gfx::Gfx::held`]) |
 //! | `timing` | since the last `timing`: updates and flips, the host time an update spends in `FFXApplication_animate` and a flip in `Renderer_PresentFlip` (average, longest; ms) |
 //! | `notes` | the run's notes so far (`crate::log::note`: turns, failed threads), as `events` lists |
 //! | `quit` | ends the process (after writing the `--profile` file: [`profile_at_quit`]) |
@@ -1225,6 +1227,21 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             SEEDED_JOBS.load(Ordering::Relaxed),
             CLOTH_WAITS.load(Ordering::Relaxed),
         )),
+        // the heap's and the D3D11 layer's holdings (read only): a leak
+        // shows as `used` growing from one map change to the next
+        "heap" => {
+            let (used, left, blocks, bytes) = shared
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stats();
+            let held = shared.gfx.lock().as_ref().map(crate::gfx::Gfx::held);
+            Ok(format!(
+                "ok frame {} used {used} left {left} free_blocks {blocks} free_bytes {bytes} {}",
+                now(),
+                held.unwrap_or_default(),
+            ))
+        }
         "wait" => {
             let until = now() + parse(arg(1)?)?;
             ALLOWED.fetch_max(until, Ordering::AcqRel);
@@ -1474,6 +1491,33 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             }
             Ok(out)
         }
+        // fresh start|stop counts game-issued writes eligible for the
+        // swap-chain back buffer per complete present interval. It does no
+        // readback and does not claim those writes changed visible pixels.
+        "fresh" => match words.as_slice() {
+            ["fresh", "start"] => {
+                let mut gfx = shared.gfx.lock();
+                let g = gfx.as_mut().ok_or("no device yet")?;
+                g.fresh_start()?;
+                Ok(format!(
+                    "ok armed at present {}; ignoring next boundary",
+                    g.presents
+                ))
+            }
+            ["fresh", "stop"] => {
+                let mut gfx = shared.gfx.lock();
+                let g = gfx.as_mut().ok_or("no device yet")?;
+                let report = g.fresh_stop().ok_or("not running")?;
+                Ok(format!(
+                    "ok fresh {}/{} presents; {} write-eligible commands; {} ns",
+                    report.fresh_presents,
+                    report.measured_presents,
+                    report.write_commands,
+                    report.elapsed.as_nanos(),
+                ))
+            }
+            _ => Err("fresh start|stop".into()),
+        },
         // a scene-gate capture (docs/drawdiff.md, "Scene gates"):
         // `gfxcapture <dir> [hash] [frames N] [now] [async]`, `gfxcapture
         // result` (crate::gfx::gate)
@@ -1496,6 +1540,33 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
         }
         // host time per update and per flip since the last `timing`
         "timing" => Ok(format!("ok {}", shared.clock.timing())),
+        // each thread's call and memory path counters since its start
+        // (`exec::spot::Count`)
+        "calls" => Ok(format!("ok {}", shared.calls())),
+        "pacing" => match words.as_slice() {
+            ["pacing", "start"] => {
+                let mode = shared.clock.pacing.start(shared.clock.is_real())?;
+                Ok(format!("ok clock {mode}"))
+            }
+            ["pacing", "stop"] => Ok(format!("ok {}", shared.clock.pacing.stop()?)),
+            _ => Err("pacing start|stop".into()),
+        },
+        // where the wall time between two flips goes (`crate::perf`)
+        "frametime" => match words.as_slice() {
+            ["frametime", "start"] => {
+                crate::perf::start(shared.clock.frame(), shared.clock.flips())?;
+                Ok("ok".into())
+            }
+            ["frametime", "stop"] => Ok(format!(
+                "ok {}",
+                crate::perf::stop(shared.clock.frame(), shared.clock.flips(), |port| {
+                    shared
+                        .port_name(port)
+                        .map_or_else(|| format!("{port:#010x}"), ToString::to_string)
+                })?
+            )),
+            _ => Err("frametime start|stop".into()),
+        },
         // the sampler's window (`crate::sample`, `FFX_HOST_SAMPLE`)
         "sample" => match words.get(1).copied() {
             Some("reset") if crate::sample::reset(shared) => Ok("ok".into()),

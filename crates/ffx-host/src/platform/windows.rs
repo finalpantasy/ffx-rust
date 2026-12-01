@@ -29,7 +29,9 @@
 //!   `SHGetFolderPathW(CSIDL_PERSONAL)`, `MessageBoxW`.
 //! - **The process end**: `TerminateProcess`.
 //! - **Graphics.** The real D3D11 device ([`crate::d3d11`]), its swap chain
-//!   on the real window.
+//!   on the real window; for the wgpu back end (`FFX_HOST_GFX=wgpu`:
+//!   Direct3D 12 or Vulkan) the same window as a [`super::GfxWindow`]
+//!   ([`gfx_window`]).
 //! - **Timers.** `timeBeginPeriod`/`timeEndPeriod` forward, so `Sleep`
 //!   has the 1 ms granularity the game asks for, not Windows' default
 //!   15.6 ms.
@@ -54,6 +56,7 @@ use super::{DeviceCall, DeviceInfo, Message, Platform, Point, Property, Rect, Wi
 /// too.
 #[path = "../../../ffx-hook/src/rust_audio_out.rs"]
 mod audio_out;
+pub(crate) mod gfx_window;
 mod input;
 /// The documents folder and the message box: `ffx-launch`'s, the same
 /// file, compiled here too.
@@ -169,20 +172,84 @@ fn game_icon(size: i32) -> wm::HICON {
 
 /// The real window procedure of every game window: queues what the game
 /// must see, answers the rest as Windows does.
+#[allow(clippy::cast_possible_truncation)] // the game's 32-bit words
 unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
+    // the graphics back end's work for this thread (registered messages
+    // start at 0xC000)
+    if msg >= 0xc000 && msg == gfx_window::message() {
+        gfx_window::run_pending();
+        return 0;
+    }
     match msg {
         WM_SIZE | WM_ACTIVATE | WM_CLOSE => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 32-bit words
             let m = [hwnd_u32(h), msg, w as u32, l as u32];
+            if msg == WM_ACTIVATE {
+                // WA_INACTIVE 0, WA_ACTIVE 1, WA_CLICKACTIVE 2 (the keyboard
+                // reads while the window is active: the input notes)
+                let state = w & 0xffff;
+                crate::input::trace::activation(hwnd_u32(h), state as u32);
+            }
             SENT.with(|q| q.borrow_mut().push_back(m));
             if msg == WM_CLOSE {
                 return 0;
             }
         }
+        // a device arrived: the game's rescan (`g_InputRescan`) reads only the
+        // event, so the pointer in lParam stays here
+        wm::WM_DEVICECHANGE if w == wm::DBT_DEVICEARRIVAL as WPARAM => {
+            crate::input::trace::device_arrival();
+            SENT.with(|q| q.borrow_mut().push_back([hwnd_u32(h), msg, w as u32, 0]));
+        }
         _ => {}
     }
     // SAFETY: the arguments Windows gave us.
     unsafe { wm::DefWindowProcA(h, msg, w, l) }
+}
+
+/// `FFX_HOST_DPI_AWARE=1` (or the `dpi-aware` fix, `docs/fixes.md`):
+/// makes the process per-monitor DPI aware before its first window, so on a
+/// scaled display the window, its client area and the screen are in the
+/// display's own pixels (a 3840 x 2160 window is 3840 x 2160 of them).
+/// Without either, as before, the program declares nothing and Windows
+/// scales its windows by the display's factor. `FFX_HOST_DPI_AWARE=0` or
+/// `1` wins over the fix. The fixes load before the first `register_class`
+/// (`bin/ffx-rust.rs`).
+fn dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let var = std::env::var("FFX_HOST_DPI_AWARE").ok();
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::DpiAware);
+        if !dpi_awareness_wanted(var.as_deref(), fix) {
+            return;
+        }
+        // SAFETY: a plain call.
+        let ok =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        crate::log::note(&format!(
+            "windows platform: per-monitor DPI awareness {} ({})",
+            if ok == 0 { "refused" } else { "set" },
+            if matches!(var.as_deref(), Some("0" | "1")) {
+                "FFX_HOST_DPI_AWARE"
+            } else {
+                "the dpi-aware fix"
+            }
+        ));
+    });
+}
+
+/// Whether the process becomes DPI aware: `var` is `FFX_HOST_DPI_AWARE`.
+/// `fix` false is today's rule (only `1`); `fix` true is the fix (`1` and
+/// `0` win, anything else, or unset, is aware).
+fn dpi_awareness_wanted(var: Option<&str>, fix: bool) -> bool {
+    match var {
+        Some("1") => true,
+        Some("0") => false,
+        _ => fix,
+    }
 }
 
 /// The real structure of a game message.
@@ -223,6 +290,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn register_class(&self, style: u32, name: &[u8]) -> u16 {
+        dpi_awareness();
         // SAFETY: plain calls with locals that outlive them.
         unsafe {
             let real = wm::WNDCLASSA {
@@ -265,6 +333,7 @@ impl Platform for WindowsPlatform {
                 std::ptr::null(),
             )
         };
+        gfx_window::created(real);
         hwnd_u32(real)
     }
 
@@ -413,12 +482,41 @@ impl Platform for WindowsPlatform {
         unsafe { wm::SetWindowTextA(hwnd(window), text.as_ptr()) }
     }
 
+    fn register_device_notification(&self, window: u32) {
+        // HID game controllers and the XUSB class (an Xbox-style pad is
+        // both); one registration each, kept for the life of the window
+        const CLASSES: [windows_sys::core::GUID; 2] = [
+            windows_sys::core::GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030),
+            windows_sys::core::GUID::from_u128(0xec87f1e3_c13b_4100_b5f7_8b84d54260cb),
+        ];
+        for class in CLASSES {
+            #[allow(clippy::cast_possible_truncation)] // a small struct
+            let filter = wm::DEV_BROADCAST_DEVICEINTERFACE_W {
+                dbcc_size: size_of::<wm::DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+                dbcc_devicetype: wm::DBT_DEVTYP_DEVICEINTERFACE,
+                dbcc_reserved: 0,
+                dbcc_classguid: class,
+                dbcc_name: [0],
+            };
+            // SAFETY: the game's window and a filter that lives through the call.
+            let h = unsafe {
+                wm::RegisterDeviceNotificationW(
+                    hwnd(window),
+                    (&raw const filter).cast(),
+                    wm::DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            };
+            crate::input::trace::device_notification(!h.is_null());
+        }
+    }
+
     fn update_window(&self, window: u32) -> i32 {
         // SAFETY: the game's window.
         unsafe { UpdateWindow(hwnd(window)) }
     }
 
     fn destroy_window(&self, window: u32) -> i32 {
+        gfx_window::destroyed(hwnd(window));
         // SAFETY: the game's window.
         unsafe { wm::DestroyWindow(hwnd(window)) }
     }
@@ -528,6 +626,14 @@ impl Platform for WindowsPlatform {
         Box::new(crate::d3d11::D3d11::default())
     }
 
+    fn gfx_window(&self) -> Option<std::sync::Arc<dyn super::GfxWindow>> {
+        gfx_window::game()
+    }
+
+    fn gfx_window_for(&self, window: u32) -> Option<std::sync::Arc<dyn super::GfxWindow>> {
+        gfx_window::by_handle(hwnd(window))
+    }
+
     fn input_devices(&self) -> bool {
         true
     }
@@ -572,6 +678,10 @@ impl Platform for WindowsPlatform {
         set: bool,
     ) -> Option<i32> {
         input::property(handle, prop, data, set)
+    }
+
+    fn input_context(&self, window: u32) -> String {
+        input::context(window)
     }
 
     fn input_call(&self, handle: u32, call: DeviceCall) -> Option<i32> {
@@ -719,6 +829,27 @@ pub fn attach_console() {
 
 #[cfg(test)]
 mod tests {
+    use super::dpi_awareness_wanted;
+
+    /// Fix off (today): only `FFX_HOST_DPI_AWARE=1` makes the process aware.
+    #[test]
+    fn dpi_awareness_is_opt_in_without_the_fix() {
+        assert!(!dpi_awareness_wanted(None, false));
+        assert!(!dpi_awareness_wanted(Some("0"), false));
+        assert!(!dpi_awareness_wanted(Some("yes"), false));
+        assert!(dpi_awareness_wanted(Some("1"), false));
+    }
+
+    /// Fix on: the process is DPI aware (the window gets the pixel size the
+    /// settings ask for on a scaled display) unless `FFX_HOST_DPI_AWARE=0`.
+    #[test]
+    fn dpi_awareness_is_on_with_the_fix_unless_the_variable_says_0() {
+        assert!(dpi_awareness_wanted(None, true));
+        assert!(dpi_awareness_wanted(Some("1"), true));
+        assert!(dpi_awareness_wanted(Some("yes"), true));
+        assert!(!dpi_awareness_wanted(Some("0"), true));
+    }
+
     use super::{Platform, WindowRequest, WindowsPlatform, hwnd, wm};
 
     /// The game's switch to windowed mode (`0x0062bf00`, the window mode

@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use ffx_bridge::Mem as _;
 use ffx_gfx::{Cmd, Element, Msg, StateKind, Subresource, ViewKind};
@@ -36,12 +37,13 @@ use crate::com::{
     E_POINTER, S_FALSE, S_OK,
 };
 use crate::com_methods::{CLASSES, Returns, class};
-use crate::exec::{Exec, Stop};
+use crate::exec::{Exec, Shared, Stop};
 use crate::table::{Args, Ret};
 
 mod composite;
 pub mod gate;
 pub mod overlay;
+pub(crate) mod present_viewport;
 pub mod trace;
 #[cfg(feature = "gfx-wgpu")]
 pub mod wgpu;
@@ -75,6 +77,15 @@ impl Slot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The layer when no other thread holds it (`None`: one does).
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, Option<Gfx>>> {
+        match self.gfx.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// Sets how the layer will run (before the device is made).
     pub fn configure(&self, config: Config) {
         if let Ok(mut c) = self.config.lock() {
@@ -102,6 +113,41 @@ pub enum Choice {
     /// or offscreen; the null device in a build without it (feature
     /// `gfx-wgpu`).
     Wgpu,
+}
+
+/// A lost graphics device asked the run to stop.
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the run to stop (from the back end's device-lost callback).
+pub fn request_stop() {
+    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the back end asked the run to stop; the main loop ends it as
+/// for `WM_CLOSE`.
+#[must_use]
+pub fn stop_requested() -> bool {
+    STOP_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The thread of the lost-device message box, if any.
+static STOP_BOX: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Keeps `h` (a message box) to be waited for before the run exits.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn hold_stop_for(h: std::thread::JoinHandle<()>) {
+    if let Ok(mut b) = STOP_BOX.lock() {
+        *b = Some(h);
+    }
+}
+
+/// Waits for the message box of a lost device, if one was shown.
+pub fn wait_stop_box() {
+    let h = STOP_BOX.lock().ok().and_then(|mut b| b.take());
+    if let Some(h) = h {
+        let _ = h.join();
+    }
 }
 
 /// The wgpu back end on `window` (offscreen with none): a platform's
@@ -313,6 +359,8 @@ pub enum Op<'a> {
 pub trait Backend: Send {
     /// Its name, for the report.
     fn name(&self) -> &'static str;
+    /// Connects blocking backend work to the executor's stop signal and budget.
+    fn attach_run(&mut self, _shared: &Arc<Shared>) {}
     /// The device and the swap chain (`D3D11CreateDeviceAndSwapChain`):
     /// an `HRESULT`.
     fn create_device(&mut self, desc: &SwapChainDesc, flags: u32) -> u32;
@@ -361,6 +409,10 @@ pub trait Backend: Send {
     /// overlay lays itself out on it).
     fn back_buffer_size(&self) -> Option<(u32, u32)> {
         None
+    }
+    /// Whether presenting centers an aspect-preserving viewport on the client area.
+    fn preserves_present_aspect(&self) -> bool {
+        false
     }
     /// The back buffer as it is now, BGRA rows (the harness's `shot`);
     /// `None` without a real one.
@@ -550,11 +602,338 @@ struct Mapping {
 /// `D3D11_MAP_WRITE_DISCARD`.
 const MAP_WRITE_DISCARD: u32 = 4;
 
+/// Queries presentation availability.
+const DXGI_PRESENT_TEST: u32 = 1;
+
+/// Counts write-eligible commands targeting the swap-chain back buffer.
+///
+/// The first present after arming is a baseline boundary: writes before it
+/// may belong to a partial frame and are discarded. Later writes count only
+/// when their interval reaches present; stopping drops the incomplete
+/// interval. This observes commands, not changed pixels or scanout.
+#[derive(Debug, Default)]
+struct FreshWrites {
+    active: bool,
+    first_present: Option<Instant>,
+    elapsed: Duration,
+    pending_commands: u64,
+    write_commands: u64,
+    measured_presents: u64,
+    fresh_presents: u64,
+}
+
+/// A completed write-eligibility window from fresh start|stop.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FreshReport {
+    /// Complete presents measured after the baseline boundary.
+    pub(crate) measured_presents: u64,
+    /// Measured presents with at least one write-eligible command.
+    pub(crate) fresh_presents: u64,
+    /// Write-eligible commands in complete measured intervals.
+    pub(crate) write_commands: u64,
+    /// Time between the baseline present and the last complete interval.
+    pub(crate) elapsed: Duration,
+}
+
+impl FreshWrites {
+    fn start(&mut self) -> bool {
+        if self.active {
+            return false;
+        }
+        *self = Self {
+            active: true,
+            ..Self::default()
+        };
+        true
+    }
+    fn write(&mut self) {
+        if self.active {
+            self.pending_commands = self.pending_commands.saturating_add(1);
+        }
+    }
+    fn present(&mut self, now: Instant) {
+        if !self.active {
+            return;
+        }
+        if let Some(start) = self.first_present {
+            self.elapsed = now.saturating_duration_since(start);
+            self.measured_presents = self.measured_presents.saturating_add(1);
+            self.write_commands = self.write_commands.saturating_add(self.pending_commands);
+            if self.pending_commands > 0 {
+                self.fresh_presents = self.fresh_presents.saturating_add(1);
+            }
+        } else {
+            self.first_present = Some(now);
+        }
+        self.pending_commands = 0;
+    }
+    fn stop(&mut self) -> Option<FreshReport> {
+        if !self.active {
+            return None;
+        }
+        let report = FreshReport {
+            measured_presents: self.measured_presents,
+            fresh_presents: self.fresh_presents,
+            write_commands: self.write_commands,
+            elapsed: self.elapsed,
+        };
+        *self = Self::default();
+        Some(report)
+    }
+}
+
 /// Discarding maps of buffers upload only the pages written
 /// ([`Op::Unmapped`]) unless `FFX_HOST_UNMAP_ALL=1`.
 fn watch_discards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("FFX_HOST_UNMAP_ALL").map_or(true, |v| v != "1"))
+}
+
+/// An immediate-context method, as [`Gfx::context_call`] runs it: the
+/// stage (`b'v'`, `b'p'`, ...) for the per-stage setters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    InputLayout,
+    VertexBuffers,
+    IndexBuffer,
+    Topology,
+    Shader(u8),
+    /// The stage, and whether the method takes the ranges (`...1`).
+    ConstantBuffers(u8, bool),
+    ShaderResources(u8),
+    Samplers(u8),
+    Targets,
+    Blend,
+    Depth,
+    Raster,
+    Viewports,
+    Scissors,
+    Draw(ffx_gfx::DrawKind),
+    ClearTarget,
+    ClearDepth,
+    CopyResource,
+    CopyRegion,
+    Update,
+    Map,
+    Unmap,
+    Begin,
+    End,
+    GetData,
+    GenerateMips,
+    Resolve,
+    ClearState,
+    Flush,
+    GetTargets,
+    /// Answers 0.
+    Zero,
+    /// Does nothing.
+    Nothing,
+    /// Not handled: listed.
+    Unhandled,
+}
+
+impl Ctx {
+    /// The method `name` of `ID3D11DeviceContext` (or `...1`).
+    fn of(name: &str) -> Self {
+        use ffx_gfx::DrawKind as K;
+        let stage = name.as_bytes().first().map_or(0, u8::to_ascii_lowercase);
+        match name {
+            "IASetInputLayout" => Self::InputLayout,
+            "IASetVertexBuffers" => Self::VertexBuffers,
+            "IASetIndexBuffer" => Self::IndexBuffer,
+            "IASetPrimitiveTopology" => Self::Topology,
+            "VSSetShader" | "PSSetShader" | "GSSetShader" | "HSSetShader" | "DSSetShader"
+            | "CSSetShader" => Self::Shader(stage),
+            "VSSetConstantBuffers"
+            | "PSSetConstantBuffers"
+            | "GSSetConstantBuffers"
+            | "HSSetConstantBuffers"
+            | "DSSetConstantBuffers"
+            | "CSSetConstantBuffers"
+            | "VSSetConstantBuffers1"
+            | "PSSetConstantBuffers1"
+            | "GSSetConstantBuffers1"
+            | "HSSetConstantBuffers1"
+            | "DSSetConstantBuffers1"
+            | "CSSetConstantBuffers1" => Self::ConstantBuffers(stage, name.ends_with('1')),
+            "VSSetShaderResources"
+            | "PSSetShaderResources"
+            | "GSSetShaderResources"
+            | "HSSetShaderResources"
+            | "DSSetShaderResources"
+            | "CSSetShaderResources" => Self::ShaderResources(stage),
+            "VSSetSamplers" | "PSSetSamplers" | "GSSetSamplers" | "HSSetSamplers"
+            | "DSSetSamplers" | "CSSetSamplers" => Self::Samplers(stage),
+            "OMSetRenderTargets" | "OMSetRenderTargetsAndUnorderedAccessViews" => Self::Targets,
+            "OMSetBlendState" => Self::Blend,
+            "OMSetDepthStencilState" => Self::Depth,
+            "RSSetState" => Self::Raster,
+            "RSSetViewports" => Self::Viewports,
+            "RSSetScissorRects" => Self::Scissors,
+            "Draw" => Self::Draw(K::Plain),
+            "DrawIndexed" => Self::Draw(K::Indexed),
+            "DrawInstanced" => Self::Draw(K::Instanced),
+            "DrawIndexedInstanced" => Self::Draw(K::IndexedInstanced),
+            "ClearRenderTargetView" => Self::ClearTarget,
+            "ClearDepthStencilView" => Self::ClearDepth,
+            "CopyResource" => Self::CopyResource,
+            "CopySubresourceRegion" | "CopySubresourceRegion1" => Self::CopyRegion,
+            "UpdateSubresource" | "UpdateSubresource1" => Self::Update,
+            "Map" => Self::Map,
+            "Unmap" => Self::Unmap,
+            "Begin" => Self::Begin,
+            "End" => Self::End,
+            "GetData" => Self::GetData,
+            "GenerateMips" => Self::GenerateMips,
+            "ResolveSubresource" => Self::Resolve,
+            "ClearState" => Self::ClearState,
+            "Flush" => Self::Flush,
+            "OMGetRenderTargets" => Self::GetTargets,
+            "GetType" | "GetContextFlags" | "GetResourceMinLOD" => Self::Zero,
+            "SetPredication"
+            | "SetResourceMinLOD"
+            | "DiscardResource"
+            | "DiscardView"
+            | "SOSetTargets"
+            | "Dispatch"
+            | "DispatchIndirect"
+            | "CSSetUnorderedAccessViews" => Self::Nothing,
+            _ => Self::Unhandled,
+        }
+    }
+}
+
+/// How [`method`] runs a vtable slot: found once per slot ([`routes`]), so
+/// a call compares no names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// `IDirectInput8A::EnumDevices`: outside the layer's lock.
+    EnumDevices,
+    /// `IDirectInputDevice8A::EnumObjects`: outside the lock too.
+    EnumObjects,
+    AddRef,
+    Release,
+    /// An immediate-context method.
+    Context(Ctx),
+    /// By the interface's and the method's names ([`Gfx::call`]): the
+    /// creations, DXGI, `DirectInput`, `Present`.
+    Named,
+}
+
+impl Route {
+    /// As [`Gfx::call`]'s arms come: `IUnknown`'s, then the context's (no
+    /// arm before them takes a context method: the one that matches any
+    /// interface is `GetDesc`, which the context has none of).
+    fn of(iface: &str, name: &str) -> Self {
+        match (iface, name) {
+            ("IDirectInput8A", "EnumDevices") => Self::EnumDevices,
+            ("IDirectInputDevice8A", "EnumObjects") => Self::EnumObjects,
+            ("IUnknown", "AddRef") => Self::AddRef,
+            ("IUnknown", "Release") => Self::Release,
+            ("ID3D11DeviceContext" | "ID3D11DeviceContext1", m) if m != "GetDesc" => {
+                Self::Context(Ctx::of(m))
+            }
+            _ => Self::Named,
+        }
+    }
+}
+
+/// Every vtable slot's route and counter.
+struct Routes {
+    /// Each class's first slot in `slots`.
+    base: Vec<usize>,
+    /// Per slot: the route, and its `Interface::Method` in `names`.
+    slots: Vec<(Route, u16)>,
+    /// Every `Interface::Method`, sorted (a name many classes share is
+    /// here once: `IUnknown::AddRef`).
+    names: Vec<String>,
+}
+
+fn routes() -> &'static Routes {
+    static ROUTES: std::sync::OnceLock<Routes> = std::sync::OnceLock::new();
+    ROUTES.get_or_init(|| {
+        let mut names: Vec<String> = CLASSES
+            .iter()
+            .flat_map(|c| c.2.iter().map(|m| format!("{}::{}", m.0, m.1)))
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut base = Vec::with_capacity(CLASSES.len());
+        let mut slots = Vec::new();
+        for c in CLASSES {
+            base.push(slots.len());
+            for m in c.2 {
+                let name = format!("{}::{}", m.0, m.1);
+                let i = names.binary_search(&name).unwrap_or(0);
+                slots.push((Route::of(m.0, m.1), u16::try_from(i).unwrap_or(0)));
+            }
+        }
+        Routes { base, slots, names }
+    })
+}
+
+/// Calls per method (`Interface::Method`): `counts["IDXGISwapChain::Present"]`.
+#[derive(Debug, Clone)]
+pub struct Counts(Vec<u64>);
+
+impl Counts {
+    fn new() -> Self {
+        Self(vec![0; routes().names.len()])
+    }
+
+    /// The methods called so far with their counts, by name.
+    #[must_use]
+    pub fn by_name(&self) -> BTreeMap<String, u64> {
+        routes()
+            .names
+            .iter()
+            .zip(&self.0)
+            .filter(|(_, n)| **n > 0)
+            .map(|(m, n)| (m.clone(), *n))
+            .collect()
+    }
+}
+
+impl std::ops::Index<&str> for Counts {
+    type Output = u64;
+
+    /// The calls of `Interface::Method` (0 for one never called).
+    ///
+    /// # Panics
+    /// When no interface has the method.
+    fn index(&self, name: &str) -> &u64 {
+        let i = routes()
+            .names
+            .binary_search_by(|n| n.as_str().cmp(name))
+            .unwrap_or_else(|_| panic!("no method {name}"));
+        &self.0[i]
+    }
+}
+
+/// Up to `N` words of the game's (a setter's array), without the heap.
+struct Words<const N: usize> {
+    w: [u32; N],
+    n: usize,
+}
+
+impl<const N: usize> Words<N> {
+    /// Reads `n` words from `at` (none when `at` is 0), `N` at most.
+    fn read(mem: &impl ffx_bridge::Mem, at: u32, n: u32) -> Self {
+        let mut w = [0u32; N];
+        let n = if at == 0 { 0 } else { (n as usize).min(N) };
+        for (i, x) in w[..n].iter_mut().enumerate() {
+            *x = mem.read(at + 4 * i as u32);
+        }
+        Self { w, n }
+    }
+}
+
+impl<const N: usize> std::ops::Deref for Words<N> {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        &self.w[..self.n]
+    }
 }
 
 /// The layer: the objects, the bound state, the stream and the log.
@@ -580,14 +959,19 @@ pub struct Gfx {
     /// Shaders, layouts, states, queries: their description bytes.
     descs: HashMap<u32, Vec<u8>>,
     maps: HashMap<(u32, u32), Mapping>,
+    /// Resources released to no reference whose arena copy is still to be
+    /// given back, and the `Present` count then ([`Gfx::free_released`]).
+    released: Vec<(u32, u32)>,
     bound: Bound,
     cmds: Vec<Cmd>,
     /// `Present` calls so far.
     pub presents: u32,
+    /// The opt-in host diagnostic for back-buffer write eligibility.
+    fresh: FreshWrites,
     stream: Vec<u8>,
     log: Vec<String>,
     /// Calls per method (`Interface::Method`).
-    pub counts: BTreeMap<String, u64>,
+    pub counts: Counts,
     /// Methods the layer doesn't handle, as first called.
     pub unhandled: BTreeSet<String>,
     /// Draws, clears and copies per frame, the frame being made last.
@@ -631,6 +1015,30 @@ fn bytes(mem: &impl ffx_bridge::Mem, at: u32, n: u32) -> Vec<u8> {
         mem.read_bytes(at, &mut v);
     }
     v
+}
+
+/// `n` bytes of the game's memory at `at` for a reader that only looks:
+/// borrowed in place when mapped and clear of `avoid` (the range the
+/// caller writes meanwhile), else [`bytes`] in `spare` (zeros for no or an
+/// unmapped source).
+fn source<'a>(
+    mem: crate::arena::ArenaRef<'a>,
+    at: u32,
+    n: u32,
+    avoid: (u32, u32),
+    spare: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    let (lo, len) = avoid;
+    let clear = len == 0 || at.saturating_add(n) <= lo || at >= lo.saturating_add(len);
+    if at != 0
+        && n != 0
+        && clear
+        && let Some(s) = mem.0.slice(at, n)
+    {
+        return s;
+    }
+    *spare = bytes(&mem, at, n);
+    spare
 }
 
 /// A NUL-terminated string.
@@ -696,6 +1104,10 @@ fn texture_subs(dims: u8, d: &[u32]) -> Vec<(u32, u32, u32)> {
     }
     out
 }
+
+/// How often the game read an immutable buffer kept without an arena
+/// copy (`Map`, `CopyResource` from it): the harness's `heap` (`uncopied`).
+static UNCOPIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A buffer's description and its bytes now (its arena copy).
 fn buffer_now(
@@ -774,11 +1186,20 @@ impl Gfx {
     /// # Errors
     /// When the COM stub region can't be mapped.
     pub fn new(e: &Exec, config: Config, desc: SwapChainDesc, flags: u32) -> crate::Result<Self> {
-        let backend: Box<dyn Backend> = match config.backend {
+        let mut backend: Box<dyn Backend> = match config.backend {
             Choice::Null => Box::new(Null::default()),
             Choice::Default => crate::platform::get().graphics(),
-            Choice::Wgpu => wgpu_backend(crate::platform::get().gfx_window()),
+            Choice::Wgpu => {
+                let platform = crate::platform::get();
+                let window = if crate::window::fixed_client_size(desc.window()).is_some() {
+                    platform.gfx_window_for(desc.window())
+                } else {
+                    platform.gfx_window()
+                };
+                wgpu_backend(window)
+            }
         };
+        backend.attach_run(e.shared());
         // `FFX_HOST_GFX_TRACE`: every back-end call on file too ([`trace`])
         let backend = match std::env::var_os("FFX_HOST_GFX_TRACE").filter(|v| !v.is_empty()) {
             Some(path) => match trace::Tee::create(std::path::Path::new(&path)) {
@@ -814,12 +1235,14 @@ impl Gfx {
             views: HashMap::new(),
             descs: HashMap::new(),
             maps: HashMap::new(),
+            released: Vec::new(),
             bound: Bound::default(),
             cmds: Vec::new(),
             presents: 0,
+            fresh: FreshWrites::default(),
             stream: Vec::new(),
             log: Vec::new(),
-            counts: BTreeMap::new(),
+            counts: Counts::new(),
             unhandled: BTreeSet::new(),
             frame_sizes: vec![(0, 0, 0)],
             composite: composite::Objects::default(),
@@ -900,6 +1323,50 @@ impl Gfx {
     #[must_use]
     pub fn records(&self) -> bool {
         !self.config.no_record
+    }
+
+    /// What the layer holds, for statistics (the harness's `heap`): its
+    /// tables' sizes, the COM objects ever made and those still
+    /// referenced, and the arena copies (count and bytes) of resources
+    /// still referenced (`copies`) and released (`dead`), of both the
+    /// immutable buffers' (`imm`), how often the game read an immutable
+    /// buffer kept without one (`uncopied`), and the released resources
+    /// whose copy waits to be given back (`waiting`).
+    #[must_use]
+    pub fn held(&self) -> String {
+        let (objects, live) = self.com.counts();
+        // (count, bytes) of copies: live, dead, immutable buffers'
+        let mut c = [(0u32, 0u64); 3];
+        let mut seen = 0usize;
+        for (id, r) in &self.resources {
+            seen += r.seen.len();
+            if r.copy == 0 {
+                continue;
+            }
+            let dead = self.com.get(*id).is_some_and(|o| o.refs == 0);
+            let immutable = r.dims == 0 && r.desc.get(1) == Some(&1);
+            for (i, on) in [!dead, dead, immutable].into_iter().enumerate() {
+                if on {
+                    c[i].0 += 1;
+                    c[i].1 += u64::from(r.size.max(16));
+                }
+            }
+        }
+        format!(
+            "resources {} views {} descs {} objects {objects} live {live} copies {} copy_bytes {} \
+             dead {} dead_bytes {} imm {} imm_bytes {} seen_bytes {seen} uncopied {} waiting {}",
+            self.resources.len(),
+            self.views.len(),
+            self.descs.len(),
+            c[0].0,
+            c[0].1,
+            c[1].0,
+            c[1].1,
+            c[2].0,
+            c[2].1,
+            UNCOPIED.load(std::sync::atomic::Ordering::Relaxed),
+            self.released.len(),
+        )
     }
 
     /// Hands `h` out through `out` with a reference (`GetDevice`,
@@ -995,6 +1462,15 @@ impl Gfx {
         (S_OK, h)
     }
 
+    /// Takes back the object [`Gfx::make`] made at `h` when the heap has no
+    /// room for its copy: `E_OUTOFMEMORY`, no object through `out`.
+    fn unmake(&mut self, e: &Exec, h: u32, out: u32) -> u32 {
+        self.backend.release(h);
+        self.com.release(h);
+        e.mem().write(out, 0u32);
+        E_OUTOFMEMORY
+    }
+
     /// `CreateBuffer(this, desc, init, out)`.
     fn create_buffer(&mut self, e: &Exec, a: &[u32]) -> u32 {
         let mem = e.mem();
@@ -1009,8 +1485,20 @@ impl Gfx {
         };
         let (hr, h) = self.make(e, class::BUFFER, &what, a[3]);
         if h != 0 {
-            let copy = e.alloc(desc[0].max(16));
-            if let Some(b) = &init {
+            // an immutable buffer (`D3D11_USAGE_IMMUTABLE`) can be neither
+            // mapped nor updated: its bytes are the back end's, and the
+            // layer keeps an arena copy only for the recording or a gate
+            // capture's snapshots (w4-heap: nothing gave these copies
+            // back, and every map change left its models' in the heap).
+            // Its first bytes stay in `seen`: the game maps some of them
+            // all the same, and [`Gfx::map`] answers with a copy then
+            let keep = desc[1] != 1 || !self.config.no_record || self.gate.is_some();
+            let copy = if keep { e.alloc(desc[0].max(16)) } else { 0 };
+            if keep && copy == 0 {
+                // the heap is full: no buffer
+                return self.unmake(e, h, a[3]);
+            }
+            if let Some(b) = init.as_ref().filter(|_| keep) {
                 e.mem().write_bytes(copy, b);
             }
             let cb = desc[2] & 0x4 != 0;
@@ -1110,6 +1598,10 @@ impl Gfx {
             };
             if r.desc.get(usage).is_some_and(|&u| u >= 2) {
                 r.copy = e.alloc(size.max(16));
+                if r.copy == 0 {
+                    // the heap is full: no texture
+                    return self.unmake(e, h, a[3]);
+                }
                 let mut mem = e.mem();
                 for (i, (pitch, slice, data)) in init.iter().enumerate() {
                     let (off, row, rslice, _) = r.subs[i];
@@ -1318,6 +1810,26 @@ impl Gfx {
         v
     }
 
+    /// Arms the diagnostic, skipping the next present as a baseline.
+    pub(crate) fn fresh_start(&mut self) -> Result<(), &'static str> {
+        if self.fresh.start() {
+            Ok(())
+        } else {
+            Err("already running")
+        }
+    }
+
+    /// Stops the diagnostic and returns only complete measured intervals.
+    pub(crate) fn fresh_stop(&mut self) -> Option<FreshReport> {
+        self.fresh.stop()
+    }
+
+    fn is_back_buffer_rtv(&self, id: u32) -> bool {
+        self.views
+            .get(&id)
+            .is_some_and(|view| view.rtv && view.resource == self.back_buffer)
+    }
+
     fn draw(&mut self, e: &Exec, kind: ffx_gfx::DrawKind, p: [u32; 5]) {
         use ffx_gfx::DrawKind as K;
         // the draw's record (its constant buffers' bytes, its bindings)
@@ -1446,6 +1958,18 @@ impl Gfx {
             if r.copy == 0 {
                 return E_OUTOFMEMORY;
             }
+            // an immutable buffer kept without a copy
+            // ([`Gfx::create_buffer`]; D3D11 refuses this `Map`, the layer
+            // has always answered it): its first bytes, as its copy had
+            if r.dims == 0 && r.desc.get(1) == Some(&1) && !r.seen.is_empty() {
+                e.mem().write_bytes(r.copy, &r.seen);
+                if UNCOPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    crate::log::note(&format!(
+                        "gfx: Map (type {kind}) of immutable buffer {id:#x}, {:x?}",
+                        r.desc
+                    ));
+                }
+            }
         }
         let Some(&(off, row, slice, size)) = r.subs.get(sub as usize) else {
             return E_INVALIDARG;
@@ -1523,21 +2047,34 @@ impl Gfx {
     fn update(&mut self, e: &Exec, a: &[u32]) {
         let mem = e.mem();
         let (id, sub, bx, src, pitch, depth) = (a[1], a[2], read_box(&mem, a[3]), a[4], a[5], a[6]);
-        let Some(r) = self.resources.get(&id).cloned() else {
+        if self.fresh.active && id == self.back_buffer {
+            self.fresh.write();
+        }
+        let Some(r) = self.resources.get(&id) else {
             return;
         };
         if r.dims == 0 {
-            let (lo, hi) = bx.map_or((0, r.size), |b| (b[0], b[3].min(r.size)));
+            // a buffer (most updates): its size and copy are all it needs
+            let (size, copy) = (r.size, r.copy);
+            let (lo, hi) = bx.map_or((0, size), |b| (b[0], b[3].min(size)));
             let n = hi.saturating_sub(lo);
-            let data = bytes(&mem, src, n);
+            let mut spare = Vec::new();
+            let data = source(
+                mem,
+                src,
+                n,
+                (copy + lo, if copy != 0 { n } else { 0 }),
+                &mut spare,
+            );
             self.backend
-                .op(&Op::Update(id, sub, bx, &data, pitch, depth));
-            if r.copy != 0 {
-                e.mem().write_bytes(r.copy + lo, &data);
+                .op(&Op::Update(id, sub, bx, data, pitch, depth));
+            if copy != 0 {
+                e.mem().write_bytes(copy + lo, data);
             }
             self.buffer_changed(e, id);
             return;
         }
+        let r = r.clone();
         let Some(&(off, row, slice, _)) = r.subs.get(sub as usize) else {
             return;
         };
@@ -1557,9 +2094,15 @@ impl Gfx {
         });
         let pitch = if pitch == 0 { brow } else { pitch };
         let size = depth * (bd - 1) + pitch * brows.saturating_sub(1) + brow;
-        let data = bytes(&mem, src, size);
+        let mut spare = Vec::new();
+        let dst = if r.copy != 0 && bx.is_none() {
+            (r.copy + off, slice.saturating_mul(d))
+        } else {
+            (0, 0)
+        };
+        let data = source(mem, src, size, dst, &mut spare);
         self.backend
-            .op(&Op::Update(id, sub, bx, &data, pitch, depth));
+            .op(&Op::Update(id, sub, bx, data, pitch, depth));
         if r.copy != 0 && bx.is_none() {
             let mut m = e.mem();
             copy_rows(
@@ -1567,7 +2110,7 @@ impl Gfx {
                 r.copy + off,
                 row,
                 slice,
-                &data,
+                data,
                 pitch,
                 depth,
                 (row, rows, d),
@@ -1578,14 +2121,17 @@ impl Gfx {
         {
             // the box's corner in bytes and rows of blocks
             let (x, y) = bx.map_or((0, 0), |b| (b[0] / bw * block, b[1] / bw));
-            g.texture_rows(id, sub, x, y, &data, pitch, brow, brows);
+            g.texture_rows(id, sub, x, y, data, pitch, brow, brows);
         }
-        self.emit(&Msg::UpdateTexture {
-            id,
-            subresource: sub,
-            row_pitch: pitch,
-            data,
-        });
+        // only the recording reads it (the gate's `object` skips it)
+        if !self.config.no_record {
+            self.emit(&Msg::UpdateTexture {
+                id,
+                subresource: sub,
+                row_pitch: pitch,
+                data: data.to_vec(),
+            });
+        }
     }
 
     fn present(&mut self, e: &mut Exec, a: &[u32]) -> u32 {
@@ -1603,12 +2149,16 @@ impl Gfx {
             }
         }
         let hr = self.backend.present(a[1], a[2]);
+        if self.fresh.active && hr == S_OK && a[2] & DXGI_PRESENT_TEST == 0 {
+            self.fresh.present(Instant::now());
+        }
         let f = self.frame();
         self.gate_present(e, &f);
         self.emit(&Msg::Frame(f));
         self.cmds.clear();
         self.region_copies.clear();
         self.presents += 1;
+        self.free_released(e);
         self.frame_sizes.push((0, 0, 0));
         if self
             .config
@@ -1647,7 +2197,10 @@ impl Gfx {
             .backend
             .back_buffer_size()
             .unwrap_or((self.desc.0[0], self.desc.0[1]));
-        crate::overlay::draw(size, |paint| self.paint_overlay(target, size, paint));
+        let aspect_fit = self.backend.preserves_present_aspect();
+        crate::overlay::draw_with_aspect_fit(size, aspect_fit, |paint| {
+            self.paint_overlay(target, size, paint);
+        });
     }
 
     /// A gate capture's `Present` ([`gate::Store::present`]): this frame
@@ -1724,6 +2277,86 @@ impl Gfx {
         Ok(())
     }
 
+    /// Gives the arena copies of released resources back to the heap
+    /// (w4-heap: nothing did, and a map change left 14 MB of them there;
+    /// the 512 MB heap lasted 33 map changes). Not for the recording or
+    /// a gate store, which read copies by id later. A copy goes two
+    /// `Present`s after its resource's last reference (with the first
+    /// bytes the layer keeps of an immutable buffer), and only while
+    /// the resource is neither bound (D3D11 keeps a bound resource alive,
+    /// and a game may go on using it) nor mapped (the game holds a
+    /// pointer into the copy); until then it waits here. The resource
+    /// forgets the address, so nothing reads the block afterwards: a later
+    /// `Map` of the stale object takes a new copy.
+    fn free_released(&mut self, e: &Exec) {
+        if self.released.is_empty() {
+            return;
+        }
+        if !self.config.no_record || self.gate.is_some() {
+            self.released.clear();
+            return;
+        }
+        let b = &self.bound;
+        let views = b.vs_srv.iter().chain(&b.ps_srv).chain(&b.rtv);
+        let mut bound: std::collections::HashSet<u32> = views
+            .chain([&b.dsv])
+            .filter_map(|v| self.views.get(v).map(|v| v.resource))
+            .collect();
+        bound.extend(b.vertex.iter().chain(&b.vs_cb).chain(&b.ps_cb).map(|s| s.0));
+        bound.insert(b.index.0);
+        let now = self.presents;
+        let mut waiting = Vec::new();
+        for (id, at) in std::mem::take(&mut self.released) {
+            // referenced again through a stale pointer: not released
+            if self.com.get(id).is_none_or(|o| o.refs != 0) {
+                continue;
+            }
+            let Some(r) = self
+                .resources
+                .get_mut(&id)
+                .filter(|r| r.copy != 0 || !r.seen.is_empty())
+            else {
+                continue;
+            };
+            if now.wrapping_sub(at) < 2
+                || bound.contains(&id)
+                || self.maps.keys().any(|k| k.0 == id)
+            {
+                waiting.push((id, at));
+                continue;
+            }
+            if r.copy != 0 {
+                e.release(std::mem::take(&mut r.copy));
+            }
+            r.seen = Vec::new();
+        }
+        self.released = waiting;
+    }
+
+    /// `IUnknown::Release`: the new count; at 0 the back end's object goes,
+    /// a view lets go of its resource, and the stream says so.
+    fn release(&mut self, this: u32) -> u32 {
+        let n = self.com.release(this);
+        if n == 0 {
+            self.backend.release(this);
+            crate::input::release(this);
+            self.released.push((this, self.presents));
+            if let Some(v) = self.views.get(&this) {
+                let r = v.resource;
+                if self.com.release(r) == 0 {
+                    self.released.push((r, self.presents));
+                }
+            }
+            if self.resources.contains_key(&this)
+                || self.views.contains_key(&this)
+                || self.descs.contains_key(&this)
+            {
+                self.emit(&Msg::Release { id: this });
+            }
+        }
+        n
+    }
+
     /// One method call: what it returns.
     #[allow(clippy::too_many_lines)] // one arm per method
     fn call(
@@ -1744,25 +2377,9 @@ impl Gfx {
         let mut mem = e.mem();
         let hr = match (iface, name) {
             ("IUnknown", "QueryInterface") => self.query_interface(e, this, class, a[1], a[2]),
+            // (`method` runs these two itself: `Route`)
             ("IUnknown", "AddRef") => self.com.add_ref(this),
-            ("IUnknown", "Release") => {
-                let n = self.com.release(this);
-                if n == 0 {
-                    self.backend.release(this);
-                    crate::input::release(this);
-                    if let Some(v) = self.views.get(&this) {
-                        let r = v.resource;
-                        self.com.release(r);
-                    }
-                    if self.resources.contains_key(&this)
-                        || self.views.contains_key(&this)
-                        || self.descs.contains_key(&this)
-                    {
-                        self.emit(&Msg::Release { id: this });
-                    }
-                }
-                n
-            }
+            ("IUnknown", "Release") => self.release(this),
             // ID3D11DeviceChild
             ("ID3D11DeviceChild", "GetDevice") => {
                 let d = self.device;
@@ -1856,9 +2473,10 @@ impl Gfx {
                 self.hand_out(e, c, a[1]);
                 return None;
             }
-            // ID3D11DeviceContext
-            ("ID3D11DeviceContext", m) => return self.context_call(e, m, a),
-            ("ID3D11DeviceContext1", m) => return self.context_call(e, m, a),
+            // ID3D11DeviceContext (`method` runs these itself: `Route`)
+            ("ID3D11DeviceContext" | "ID3D11DeviceContext1", m) => {
+                return self.context_call(e, Ctx::of(m), m, a);
+            }
             // IDXGISwapChain
             ("IDXGIObject", "GetParent") => {
                 let p = match class {
@@ -2085,18 +2703,17 @@ impl Gfx {
 
     /// One immediate-context call.
     #[allow(clippy::too_many_lines)] // one arm per method
-    fn context_call(&mut self, e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
+    fn context_call(&mut self, e: &mut Exec, what: Ctx, name: &str, a: &[u32]) -> Option<u32> {
         let mem = e.mem();
-        let stage = name.as_bytes()[0].to_ascii_lowercase();
-        let list = |at: u32, n: u32| words(&mem, at, n);
-        match name {
-            "IASetInputLayout" => {
+        match what {
+            Ctx::InputLayout => {
                 self.bound.layout = a[1];
                 self.backend.op(&Op::InputLayout(a[1]));
             }
-            "IASetVertexBuffers" => {
+            Ctx::VertexBuffers => {
                 let (start, n) = (a[1], a[2].min(32));
-                let (b, s, o) = (list(a[3], n), list(a[4], n), list(a[5], n));
+                let list = |at: u32| Words::<32>::read(&mem, at, n);
+                let (b, s, o) = (list(a[3]), list(a[4]), list(a[5]));
                 for i in 0..n as usize {
                     if let Some(slot) = self.bound.vertex.get_mut(start as usize + i) {
                         *slot = (
@@ -2108,16 +2725,15 @@ impl Gfx {
                 }
                 self.backend.op(&Op::VertexBuffers(start, &b, &s, &o));
             }
-            "IASetIndexBuffer" => {
+            Ctx::IndexBuffer => {
                 self.bound.index = (a[1], a[2], a[3]);
                 self.backend.op(&Op::IndexBuffer(a[1], a[2], a[3]));
             }
-            "IASetPrimitiveTopology" => {
+            Ctx::Topology => {
                 self.bound.topology = a[1];
                 self.backend.op(&Op::Topology(a[1]));
             }
-            "VSSetShader" | "PSSetShader" | "GSSetShader" | "HSSetShader" | "DSSetShader"
-            | "CSSetShader" => {
+            Ctx::Shader(stage) => {
                 match stage {
                     b'v' => self.bound.vs = a[1],
                     b'p' => self.bound.ps = a[1],
@@ -2126,21 +2742,11 @@ impl Gfx {
                 }
                 self.backend.op(&Op::Shader(stage, a[1]));
             }
-            "VSSetConstantBuffers"
-            | "PSSetConstantBuffers"
-            | "GSSetConstantBuffers"
-            | "HSSetConstantBuffers"
-            | "DSSetConstantBuffers"
-            | "CSSetConstantBuffers"
-            | "VSSetConstantBuffers1"
-            | "PSSetConstantBuffers1"
-            | "GSSetConstantBuffers1"
-            | "HSSetConstantBuffers1"
-            | "DSSetConstantBuffers1"
-            | "CSSetConstantBuffers1" => {
+            Ctx::ConstantBuffers(stage, with_ranges) => {
                 let (start, n) = (a[1], a[2].min(14));
-                let b = list(a[3], n);
-                let ranges = name.ends_with('1').then(|| (list(a[4], n), list(a[5], n)));
+                let list = |at: u32| Words::<14>::read(&mem, at, n);
+                let b = list(a[3]);
+                let ranges = with_ranges.then(|| (list(a[4]), list(a[5])));
                 let target = match stage {
                     b'v' => Some(&mut self.bound.vs_cb),
                     b'p' => Some(&mut self.bound.ps_cb),
@@ -2159,17 +2765,12 @@ impl Gfx {
                         }
                     }
                 }
-                let r = ranges.as_ref().map(|(f, c)| (f.as_slice(), c.as_slice()));
+                let r = ranges.as_ref().map(|(f, c)| (&**f, &**c));
                 self.backend.op(&Op::ConstantBuffers(stage, start, &b, r));
             }
-            "VSSetShaderResources"
-            | "PSSetShaderResources"
-            | "GSSetShaderResources"
-            | "HSSetShaderResources"
-            | "DSSetShaderResources"
-            | "CSSetShaderResources" => {
+            Ctx::ShaderResources(stage) => {
                 let (start, n) = (a[1], a[2].min(128));
-                let v = list(a[3], n);
+                let v = Words::<128>::read(&mem, a[3], n);
                 let target = match stage {
                     b'v' => Some(&mut self.bound.vs_srv),
                     b'p' => Some(&mut self.bound.ps_srv),
@@ -2184,10 +2785,9 @@ impl Gfx {
                 }
                 self.backend.op(&Op::Resources(stage, start, &v));
             }
-            "VSSetSamplers" | "PSSetSamplers" | "GSSetSamplers" | "HSSetSamplers"
-            | "DSSetSamplers" | "CSSetSamplers" => {
+            Ctx::Samplers(stage) => {
                 let (start, n) = (a[1], a[2].min(16));
-                let v = list(a[3], n);
+                let v = Words::<16>::read(&mem, a[3], n);
                 let target = match stage {
                     b'v' => Some(&mut self.bound.vs_sampler),
                     b'p' => Some(&mut self.bound.ps_sampler),
@@ -2202,17 +2802,17 @@ impl Gfx {
                 }
                 self.backend.op(&Op::Samplers(stage, start, &v));
             }
-            "OMSetRenderTargets" | "OMSetRenderTargetsAndUnorderedAccessViews" => {
+            Ctx::Targets => {
                 // D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL: the UAVs only
                 if a[1] != u32::MAX {
-                    let v = list(a[2], a[1].min(8));
+                    let v = Words::<8>::read(&mem, a[2], a[1].min(8));
                     self.bound.rtv = [0; 8];
                     self.bound.rtv[..v.len()].copy_from_slice(&v);
                     self.bound.dsv = a[3];
                     self.backend.op(&Op::Targets(&v, a[3]));
                 }
             }
-            "OMSetBlendState" => {
+            Ctx::Blend => {
                 let factor = if a[2] == 0 {
                     [1.0; 4]
                 } else {
@@ -2223,45 +2823,63 @@ impl Gfx {
                 self.bound.sample_mask = a[3];
                 self.backend.op(&Op::Blend(a[1], factor, a[3]));
             }
-            "OMSetDepthStencilState" => {
+            Ctx::Depth => {
                 self.bound.depth = a[1];
                 self.bound.stencil_ref = a[2];
                 self.backend.op(&Op::Depth(a[1], a[2]));
             }
-            "RSSetState" => {
+            Ctx::Raster => {
                 self.bound.raster = a[1];
                 self.backend.op(&Op::Raster(a[1]));
             }
-            "RSSetViewports" => {
-                let v: Vec<[f32; 6]> = (0..a[1].min(16)).map(|i| mem.read(a[2] + 24 * i)).collect();
+            Ctx::Viewports => {
+                let n = a[1].min(16) as usize;
+                let mut v = [[0f32; 6]; 16];
+                for (i, x) in v[..n].iter_mut().enumerate() {
+                    *x = mem.read(a[2] + 24 * i as u32);
+                }
+                let v = &v[..n];
                 if let Some(first) = v.first() {
                     self.bound.viewport = *first;
                 }
-                self.backend.op(&Op::Viewports(&v));
+                self.backend.op(&Op::Viewports(v));
             }
-            "RSSetScissorRects" => {
-                let v: Vec<[i32; 4]> = (0..a[1].min(16)).map(|i| mem.read(a[2] + 16 * i)).collect();
+            Ctx::Scissors => {
+                let n = a[1].min(16) as usize;
+                let mut v = [[0i32; 4]; 16];
+                for (i, x) in v[..n].iter_mut().enumerate() {
+                    *x = mem.read(a[2] + 16 * i as u32);
+                }
+                let v = &v[..n];
                 if let Some(first) = v.first() {
                     self.bound.scissor = *first;
                 }
-                self.backend.op(&Op::Scissors(&v));
+                self.backend.op(&Op::Scissors(v));
             }
-            "Draw" | "DrawIndexed" | "DrawInstanced" | "DrawIndexedInstanced" => {
+            Ctx::Draw(kind) => {
                 use ffx_gfx::DrawKind as K;
-                let kind = match name {
-                    "Draw" => K::Plain,
-                    "DrawIndexed" => K::Indexed,
-                    "DrawInstanced" => K::Instanced,
-                    _ => K::IndexedInstanced,
-                };
                 let mut p = [0u32; 5];
                 for (i, w) in a[1..].iter().take(5).enumerate() {
                     p[i] = *w;
                 }
+                if self.fresh.active
+                    && p[0] != 0
+                    && (!matches!(kind, K::Instanced | K::IndexedInstanced) || p[1] != 0)
+                    && self
+                        .bound
+                        .rtv
+                        .iter()
+                        .any(|&view| self.is_back_buffer_rtv(view))
+                {
+                    self.fresh.write();
+                }
                 self.draw(e, kind, p);
                 self.backend.op(&Op::Draw(kind, p));
             }
-            "ClearRenderTargetView" => {
+            Ctx::ClearTarget => {
+                if self.fresh.active && self.is_back_buffer_rtv(a[1]) {
+                    self.fresh.write();
+                }
                 let color = if a[2] == 0 {
                     [0.0; 4]
                 } else {
@@ -2271,7 +2889,7 @@ impl Gfx {
                 self.count_clear();
                 self.backend.op(&Op::ClearTarget(a[1], color));
             }
-            "ClearDepthStencilView" => {
+            Ctx::ClearDepth => {
                 let stencil = u8::try_from(a[4] & 0xff).unwrap_or(0);
                 self.cmds.push(Cmd::ClearDepth {
                     view: a[1],
@@ -2283,12 +2901,18 @@ impl Gfx {
                 self.backend
                     .op(&Op::ClearDepth(a[1], a[2], f(a[3]), stencil));
             }
-            "CopyResource" => {
+            Ctx::CopyResource => {
+                if self.fresh.active && a[1] == self.back_buffer {
+                    self.fresh.write();
+                }
                 self.copy_contents(e, a[1], a[2]);
                 self.texture_copied(a[1], a[2]);
                 self.backend.op(&Op::Copy(a[1], a[2]));
             }
-            "CopySubresourceRegion" | "CopySubresourceRegion1" => {
+            Ctx::CopyRegion => {
+                if self.fresh.active && a[1] == self.back_buffer {
+                    self.fresh.write();
+                }
                 let bx = read_box(&mem, a[8]);
                 self.region_copied(a[1], a[6]);
                 self.backend.op(&Op::CopyRegion(
@@ -2296,12 +2920,12 @@ impl Gfx {
                     bx,
                 ));
             }
-            "UpdateSubresource" | "UpdateSubresource1" => self.update(e, a),
-            "Map" => return Some(self.map(e, a)),
-            "Unmap" => self.unmap(e, a),
-            "Begin" => self.backend.op(&Op::Begin(a[1])),
-            "End" => self.backend.op(&Op::End(a[1])),
-            "GetData" => {
+            Ctx::Update => self.update(e, a),
+            Ctx::Map => return Some(self.map(e, a)),
+            Ctx::Unmap => self.unmap(e, a),
+            Ctx::Begin => self.backend.op(&Op::Begin(a[1])),
+            Ctx::End => self.backend.op(&Op::End(a[1])),
+            Ctx::GetData => {
                 // (query, data, size, flags)
                 let mut out = vec![0u8; a[3].min(64) as usize];
                 let hr = self.backend.query_data(a[1], &mut out);
@@ -2310,18 +2934,21 @@ impl Gfx {
                 }
                 return Some(hr);
             }
-            "GenerateMips" => self.backend.op(&Op::GenerateMips(a[1])),
-            "ResolveSubresource" => {
+            Ctx::GenerateMips => self.backend.op(&Op::GenerateMips(a[1])),
+            Ctx::Resolve => {
+                if self.fresh.active && a[1] == self.back_buffer {
+                    self.fresh.write();
+                }
                 self.region_copied(a[1], a[3]);
                 self.backend
                     .op(&Op::Resolve([a[1], a[2], a[3], a[4], a[5]]));
             }
-            "ClearState" => {
+            Ctx::ClearState => {
                 self.bound = Bound::default();
                 self.backend.op(&Op::ClearState);
             }
-            "Flush" => self.backend.op(&Op::Flush),
-            "OMGetRenderTargets" => {
+            Ctx::Flush => self.backend.op(&Op::Flush),
+            Ctx::GetTargets => {
                 // (num, views, depth): the bound views, each with a
                 // reference, as the API hands them out
                 // (`IggyPlayer_tickDraw_00a3d9f0` asks when its device
@@ -2344,22 +2971,13 @@ impl Gfx {
                     e.mem().write(depth, bound.1);
                 }
             }
-            "GetType" | "GetContextFlags" => return Some(0),
-            "SetPredication"
-            | "SetResourceMinLOD"
-            | "DiscardResource"
-            | "DiscardView"
-            | "SOSetTargets"
-            | "Dispatch"
-            | "DispatchIndirect"
-            | "CSSetUnorderedAccessViews" => {}
-            "GetResourceMinLOD" => return Some(0),
-            m if m.contains("Get") => {
-                // a getter the layer doesn't answer yet: listed
-                self.unhandled.insert(format!("ID3D11DeviceContext::{m}"));
-            }
-            m => {
-                self.unhandled.insert(format!("ID3D11DeviceContext::{m}"));
+            Ctx::Zero => return Some(0),
+            Ctx::Nothing => {}
+            Ctx::Unhandled => {
+                // a method the layer doesn't answer yet (the getters
+                // among them): listed
+                self.unhandled
+                    .insert(format!("ID3D11DeviceContext::{name}"));
             }
         }
         None
@@ -2400,6 +3018,12 @@ impl Gfx {
         if d.copy != 0 && s.copy != 0 {
             let data = bytes(&e.mem(), s.copy, s.size.min(d.size));
             e.mem().write_bytes(d.copy, &data);
+        } else if d.copy != 0 && s.dims == 0 && s.desc.get(1) == Some(&1) {
+            // from an immutable buffer kept without a copy
+            // ([`Gfx::create_buffer`]): its first bytes
+            let n = s.seen.len().min(d.size as usize);
+            e.mem().write_bytes(d.copy, &s.seen[..n]);
+            UNCOPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -2447,32 +3071,57 @@ fn adapter_desc(mem: &mut impl ffx_bridge::Mem, at: u32, one: bool) {
 /// Every COM method's trap ([`crate::com::Com::new`]): runs the call on
 /// the layer, logs it, and returns as the method's declaration says.
 pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
-    let Some((class, _, &(iface, name, _, returns))) = com::method(tag) else {
+    let Some((class, slot, &(iface, name, _, returns))) = com::method(tag) else {
         return Ret::eax(E_NOTIMPL);
     };
-    if (iface, name) == ("IDirectInput8A", "EnumDevices") {
+    let routes = routes();
+    let (route, counter) = routes.slots[routes.base[class] + slot];
+    match route {
         // calls back into the game, which creates the devices: outside
         // the layer's lock
-        return crate::stand_ins::dinput_enum_devices(e, args);
-    }
-    if (iface, name) == ("IDirectInputDevice8A", "EnumObjects") {
+        Route::EnumDevices => return crate::stand_ins::dinput_enum_devices(e, args),
         // the real device's objects to the game's callback, outside the
         // lock too
-        return crate::input::enum_objects(e, args);
+        Route::EnumObjects => return crate::input::enum_objects(e, args),
+        _ => {}
     }
+    crate::perf::count(crate::perf::Count::Methods, 1);
     let shared = Arc::clone(e.shared());
-    let mut slot = shared.gfx.lock();
+    // the frame time window keeps the wait for the layer's lock apart
+    // from the layer's own time (the main and the render thread both
+    // call in here): a wait named `gfx_lock`
+    let mut slot = if crate::perf::on() {
+        match shared.gfx.try_lock() {
+            Some(slot) => slot,
+            None => {
+                let t = std::time::Instant::now();
+                let slot = shared.gfx.lock();
+                crate::perf::blocked("gfx_lock", 0, 0, false, t, t.elapsed());
+                slot
+            }
+        }
+    } else {
+        shared.gfx.lock()
+    };
+    let _perf = crate::perf::span(crate::perf::Kind::D3d11);
     let Some(g) = slot.as_mut() else {
         return Ret::eax(E_NOTIMPL);
     };
-    let key = format!("{iface}::{name}");
-    *g.counts.entry(key).or_default() += 1;
-    let a: Vec<u32> = {
-        let mut v = args.stack.clone();
-        v.resize(v.len().max(12), 0);
-        v
+    g.counts.0[usize::from(counter)] += 1;
+    // the stack words, with zeros up to 12 (the longest method reads 10)
+    let mut padded = [0u32; 12];
+    let a: &[u32] = if args.stack.len() >= padded.len() {
+        &args.stack
+    } else {
+        padded[..args.stack.len()].copy_from_slice(&args.stack);
+        &padded
     };
-    let r = g.call(e, class, iface, name, &a);
+    let r = match route {
+        Route::AddRef => Some(g.com.add_ref(a[0])),
+        Route::Release => Some(g.release(a[0])),
+        Route::Context(c) => g.context_call(e, c, name, a),
+        _ => g.call(e, class, iface, name, a),
+    };
     if g.log.len() < LOG_LINES {
         let shown = &args.stack[1..];
         let line = match r {
@@ -2530,6 +3179,7 @@ pub fn direct_input8_create(e: &mut Exec, args: &Args) -> Ret {
         e.stats
             .milestones
             .push("DirectInput8Create before the D3D11 device: refused".into());
+        crate::log::note_always("input: DirectInput8Create before the D3D11 device: refused");
         return Ret::eax(com::E_FAIL);
     };
     if out == 0 {
@@ -2538,6 +3188,10 @@ pub fn direct_input8_create(e: &mut Exec, args: &Args) -> Ret {
     let h = g.com.create(e, class::DINPUT);
     e.mem().write(out, h);
     g.note(&format!("DirectInput8Create -> {h:#x}"));
+    crate::log::note_always(&format!(
+        "input: DirectInput8Create -> {h:#x} (real devices: {})",
+        crate::input::real()
+    ));
     Ret::eax(S_OK)
 }
 
@@ -2612,13 +3266,14 @@ pub fn report(exec: &Exec) -> String {
         return "gfx: no device\n".into();
     };
     let mut out = String::new();
-    let calls: u64 = g.counts.values().sum();
+    let counts = g.counts.by_name();
+    let calls: u64 = counts.values().sum();
     let _ = writeln!(
         out,
         "gfx: {} back end, {} presents, {calls} calls, {} methods",
         g.backend_name(),
         g.presents,
-        g.counts.len()
+        counts.len()
     );
     for (i, (d, c, k)) in g.frame_sizes.iter().enumerate() {
         if d + c + k > 0 {
@@ -2629,7 +3284,7 @@ pub fn report(exec: &Exec) -> String {
         }
     }
     let _ = writeln!(out, "gfx calls:");
-    for (m, n) in &g.counts {
+    for (m, n) in &counts {
         let _ = writeln!(out, "  {n:>8}  {m}");
     }
     let _ = writeln!(out, "gfx unhandled: {:?}", g.unhandled);
@@ -2668,6 +3323,69 @@ pub fn write_shared(shared: &crate::exec::Shared, dir: &std::path::Path) -> std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_tracker_ignores_writes_before_its_first_complete_boundary() {
+        let mut fresh = FreshWrites::default();
+        assert!(fresh.start());
+        fresh.write();
+        let start = Instant::now();
+        fresh.present(start); // baseline boundary: discard the partial interval
+        fresh.write();
+        fresh.present(start + Duration::from_millis(12));
+        let report = fresh.stop().unwrap();
+        assert_eq!(report.measured_presents, 1);
+        assert_eq!(report.fresh_presents, 1);
+        assert_eq!(report.write_commands, 1);
+        assert_eq!(report.elapsed, Duration::from_millis(12));
+    }
+
+    #[test]
+    fn fresh_tracker_counts_one_fresh_present_and_resets_after_stale_ones() {
+        let mut fresh = FreshWrites::default();
+        assert!(fresh.start());
+        let start = Instant::now();
+        fresh.present(start);
+        fresh.present(start + Duration::from_millis(5));
+        fresh.write();
+        fresh.write();
+        fresh.present(start + Duration::from_millis(20));
+        fresh.present(start + Duration::from_millis(27));
+        let report = fresh.stop().unwrap();
+        assert_eq!(report.measured_presents, 3);
+        assert_eq!(report.fresh_presents, 1);
+        assert_eq!(report.write_commands, 2);
+        assert_eq!(report.elapsed, Duration::from_millis(27));
+    }
+
+    #[test]
+    fn fresh_tracker_is_idle_until_started_and_rejects_a_second_start() {
+        let mut fresh = FreshWrites::default();
+        fresh.write();
+        fresh.present(Instant::now());
+        assert!(fresh.stop().is_none());
+        assert!(fresh.start());
+        assert!(!fresh.start());
+    }
+
+    #[test]
+    fn fresh_tracker_discards_partial_stop_and_restart_is_clean() {
+        let mut fresh = FreshWrites::default();
+        assert!(fresh.start());
+        fresh.present(Instant::now());
+        fresh.write(); // incomplete interval when stopped
+        assert_eq!(fresh.stop(), Some(FreshReport::default()));
+
+        assert!(fresh.start());
+        let start = Instant::now();
+        fresh.present(start);
+        fresh.present(start + Duration::from_millis(6));
+        let report = fresh.stop().unwrap();
+        assert_eq!(report.measured_presents, 1);
+        assert_eq!(report.fresh_presents, 0);
+        assert_eq!(report.write_commands, 0);
+        assert_eq!(report.elapsed, Duration::from_millis(6));
+    }
 
     #[test]
     fn texture_subresources_follow_d3d11_order_and_block_sizes() {
@@ -2753,6 +3471,183 @@ mod tests {
         drop(rx);
     }
 
+    /// w4-heap (2026-11-30): every `CreateBuffer` took a copy of the
+    /// buffer from the game's heap and nothing gave it back, so each map
+    /// change left its models' vertex and index buffers there. An
+    /// immutable buffer now has no copy unless the recording or a gate
+    /// store reads it: creating one moves the heap by its COM block
+    /// alone. Other buffers keep theirs, with the first bytes. The game
+    /// maps some immutable buffers all the same (D3D11 refuses; the layer
+    /// has always answered): such a one gets its copy then, with the
+    /// bytes it had, and gives it back when released.
+    /// Needs `FFX_GAME_DIR` (the arena of a booted image).
+    #[test]
+    fn an_immutable_buffer_takes_no_heap_for_its_bytes() {
+        const SIZE: u32 = 0x1_0010;
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        for gate in [false, true] {
+            let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+            let config = Config {
+                backend: Choice::Null,
+                no_record: true,
+                gate,
+                ..Config::default()
+            };
+            let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+            let at = e.alloc(64);
+            let init = e.alloc(SIZE);
+            e.mem().write_bytes(init, &vec![7u8; SIZE as usize]);
+            e.mem().write(at + 24, [init, 0u32, 0]);
+            let used = || e.shared().heap.lock().unwrap().stats().0;
+            let make = |g: &mut Gfx, usage: u32| -> u32 {
+                e.mem().write(at, [SIZE, usage, 1, 0, 0, 0]);
+                assert_eq!(g.create_buffer(&e, &[g.device, at, at + 24, at + 40]), S_OK);
+                e.mem().read(at + 40)
+            };
+            let before = used();
+            let fixed = make(&mut g, 1);
+            let r = &g.resources[&fixed];
+            if gate {
+                // a gate capture snapshots it: the copy stays
+                assert!(used() - before >= SIZE);
+                assert_eq!(bytes(&e.mem(), r.copy, SIZE), vec![7u8; SIZE as usize]);
+                continue;
+            }
+            assert_eq!((r.copy, r.seen.len()), (0, SIZE as usize));
+            // its COM object's block at most
+            assert!(used() - before <= 32, "{}", used() - before);
+            // a default buffer: its copy, with the first bytes
+            let plain = make(&mut g, 0);
+            let copy = g.resources[&plain].copy;
+            assert!(used() - before >= SIZE);
+            assert_eq!(bytes(&e.mem(), copy, SIZE), vec![7u8; SIZE as usize]);
+            // copying from the immutable one gives its bytes
+            let before = used();
+            e.mem().write_bytes(copy, &[9u8; 16]);
+            g.copy_contents(&e, plain, fixed);
+            assert_eq!(bytes(&e.mem(), copy, SIZE), vec![7u8; SIZE as usize]);
+            assert_eq!(used(), before);
+            // mapped: a copy from here on, with its bytes
+            assert_eq!(g.map(&e, &[g.context, fixed, 0, 1, 0, at + 44]), S_OK);
+            let p: u32 = e.mem().read(at + 44);
+            assert_eq!(bytes(&e.mem(), p, SIZE), vec![7u8; SIZE as usize]);
+            g.unmap(&e, &[g.context, fixed, 0]);
+            assert!(used() - before >= SIZE);
+            // released: the copy and the bytes go
+            assert_eq!(g.release(fixed), 0);
+            g.presents += 2;
+            g.free_released(&e);
+            let r = &g.resources[&fixed];
+            assert_eq!((r.copy, r.seen.len()), (0, 0));
+            assert_eq!(e.alloc(SIZE), p);
+        }
+    }
+
+    /// w4-heap (2026-11-30): a released resource's copy goes back to the
+    /// heap, and nothing reads the block afterwards. It stays while the
+    /// resource is bound (the game may still map it and must find its
+    /// bytes), while it is mapped, and for two presents; then the block
+    /// is the heap's, and maps, updates and copies of the stale object
+    /// leave it alone. Needs `FFX_GAME_DIR` (the arena of a booted image).
+    #[test]
+    fn a_released_resources_copy_is_freed_and_never_read_again() {
+        const SIZE: u32 = 0x2_0030;
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+        let config = Config {
+            backend: Choice::Null,
+            no_record: true,
+            ..Config::default()
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+        let at = e.alloc(64);
+        let make = |g: &mut Gfx, bind: u32| -> u32 {
+            e.mem().write(at, [SIZE, 2, bind, 0x1_0000, 0, 0]);
+            assert_eq!(g.create_buffer(&e, &[g.device, at, 0, at + 32]), S_OK);
+            e.mem().read(at + 32)
+        };
+        // maps the buffer without overwriting: where its bytes are
+        let map = |g: &mut Gfx, id: u32| -> u32 {
+            assert_eq!(g.map(&e, &[g.context, id, 0, 5, 0, at + 48]), S_OK);
+            e.mem().read(at + 48)
+        };
+        // a `Present`, as far as the copies go
+        let present = |g: &mut Gfx| {
+            g.presents += 1;
+            g.free_released(&e);
+        };
+        let free = || e.shared().heap.lock().unwrap().stats().3;
+        let (ring, other, cb) = (make(&mut g, 1), make(&mut g, 1), make(&mut g, 4));
+        let old = map(&mut g, ring);
+        e.mem().write_bytes(old, &[5u8; 64]);
+        g.unmap(&e, &[g.context, ring, 0]);
+        let before = free();
+
+        // released while bound and after: the copy stays, with its bytes
+        g.bound.vertex[0] = (ring, 16, 0);
+        assert_eq!(g.release(ring), 0);
+        for _ in 0..4 {
+            present(&mut g);
+        }
+        assert_eq!(map(&mut g, ring), old);
+        assert_eq!(bytes(&e.mem(), old, 64), vec![5u8; 64]);
+        // unbound but still mapped: it stays
+        g.bound.vertex[0] = (0, 0, 0);
+        present(&mut g);
+        assert_eq!((g.resources[&ring].copy, free()), (old, before));
+        g.unmap(&e, &[g.context, ring, 0]);
+        present(&mut g);
+        // neither bound nor mapped: the block is the heap's
+        assert_eq!(g.resources[&ring].copy, 0);
+        assert_eq!(free() - before, u64::from(SIZE));
+        assert!(g.released.is_empty());
+
+        // the heap hands the block out again: nothing of the layer's
+        // touches it, whatever the game does with the stale object
+        assert_eq!(e.alloc(SIZE), old);
+        e.mem().write_bytes(old, &vec![0xeeu8; SIZE as usize]);
+        e.mem().write_bytes(at, &[3u8; 16]);
+        g.update(&e, &[g.context, ring, 0, 0, at, 0, 0]);
+        g.copy_contents(&e, ring, other);
+        g.copy_contents(&e, other, ring);
+        g.unmap(&e, &[g.context, ring, 0]);
+        g.bound.vertex[0] = (ring, 16, 0);
+        g.draw(&e, ffx_gfx::DrawKind::Plain, [3, 0, 0, 0, 0]);
+        let new = map(&mut g, ring);
+        assert_ne!(new, old);
+        e.mem().write_bytes(new, &[1u8; 64]);
+        g.unmap(&e, &[g.context, ring, 0]);
+        for _ in 0..3 {
+            present(&mut g);
+        }
+        assert_eq!(bytes(&e.mem(), old, SIZE), vec![0xeeu8; SIZE as usize]);
+
+        // a release within the last two presents waits; a constant buffer
+        // bound to a shader stage waits as a bound vertex buffer does
+        let copy = g.resources[&cb].copy;
+        g.bound.ps_cb[2] = (cb, 0, 0);
+        assert_eq!(g.release(cb), 0);
+        for _ in 0..3 {
+            present(&mut g);
+        }
+        assert_eq!(g.resources[&cb].copy, copy);
+        g.bound.ps_cb[2] = (0, 0, 0);
+        assert_eq!(g.release(other), 0);
+        present(&mut g);
+        assert_eq!(g.resources[&cb].copy, 0);
+        assert_ne!(g.resources[&other].copy, 0);
+        present(&mut g);
+        assert_eq!(g.resources[&other].copy, 0);
+    }
+
     #[test]
     fn the_back_buffer_is_the_swap_chains_description() {
         let d = SwapChainDesc([
@@ -2763,5 +3658,266 @@ mod tests {
             [1280, 720, 1, 1, 0x1c, 1, 0, 0, 0x20, 0, 0]
         );
         assert_eq!(d.window(), 0x10010);
+    }
+
+    /// The routes' table against the dispatch by name it replaced, slot
+    /// by slot. Before the table, `method` compared the names for the two
+    /// `DirectInput` enumerations, `Gfx::call` matched (interface, method)
+    /// arm by arm, and its context arm handed the method's name to
+    /// `context_call`, which matched it again. The expectations here are
+    /// written out from those arms, not taken from `Route::of` or
+    /// `Ctx::of`.
+    #[test]
+    fn every_slot_routes_as_its_names_did() {
+        use ffx_gfx::DrawKind as K;
+        // `context_call`'s arms, in their order
+        let mut by_name: Vec<(String, Ctx)> = [
+            ("IASetInputLayout", Ctx::InputLayout),
+            ("IASetVertexBuffers", Ctx::VertexBuffers),
+            ("IASetIndexBuffer", Ctx::IndexBuffer),
+            ("IASetPrimitiveTopology", Ctx::Topology),
+            ("OMSetRenderTargets", Ctx::Targets),
+            ("OMSetRenderTargetsAndUnorderedAccessViews", Ctx::Targets),
+            ("OMSetBlendState", Ctx::Blend),
+            ("OMSetDepthStencilState", Ctx::Depth),
+            ("RSSetState", Ctx::Raster),
+            ("RSSetViewports", Ctx::Viewports),
+            ("RSSetScissorRects", Ctx::Scissors),
+            ("Draw", Ctx::Draw(K::Plain)),
+            ("DrawIndexed", Ctx::Draw(K::Indexed)),
+            ("DrawInstanced", Ctx::Draw(K::Instanced)),
+            ("DrawIndexedInstanced", Ctx::Draw(K::IndexedInstanced)),
+            ("ClearRenderTargetView", Ctx::ClearTarget),
+            ("ClearDepthStencilView", Ctx::ClearDepth),
+            ("CopyResource", Ctx::CopyResource),
+            ("CopySubresourceRegion", Ctx::CopyRegion),
+            ("CopySubresourceRegion1", Ctx::CopyRegion),
+            ("UpdateSubresource", Ctx::Update),
+            ("UpdateSubresource1", Ctx::Update),
+            ("Map", Ctx::Map),
+            ("Unmap", Ctx::Unmap),
+            ("Begin", Ctx::Begin),
+            ("End", Ctx::End),
+            ("GetData", Ctx::GetData),
+            ("GenerateMips", Ctx::GenerateMips),
+            ("ResolveSubresource", Ctx::Resolve),
+            ("ClearState", Ctx::ClearState),
+            ("Flush", Ctx::Flush),
+            ("OMGetRenderTargets", Ctx::GetTargets),
+            ("GetType", Ctx::Zero),
+            ("GetContextFlags", Ctx::Zero),
+            ("GetResourceMinLOD", Ctx::Zero),
+            ("SetPredication", Ctx::Nothing),
+            ("SetResourceMinLOD", Ctx::Nothing),
+            ("DiscardResource", Ctx::Nothing),
+            ("DiscardView", Ctx::Nothing),
+            ("SOSetTargets", Ctx::Nothing),
+            ("Dispatch", Ctx::Nothing),
+            ("DispatchIndirect", Ctx::Nothing),
+            ("CSSetUnorderedAccessViews", Ctx::Nothing),
+        ]
+        .into_iter()
+        .map(|(n, c)| (n.to_string(), c))
+        .collect();
+        // the per-stage setters: the stage was the name's first letter
+        for (stage, letter) in [
+            ("VS", b'v'),
+            ("PS", b'p'),
+            ("GS", b'g'),
+            ("HS", b'h'),
+            ("DS", b'd'),
+            ("CS", b'c'),
+        ] {
+            by_name.extend([
+                (format!("{stage}SetShader"), Ctx::Shader(letter)),
+                (
+                    format!("{stage}SetConstantBuffers"),
+                    Ctx::ConstantBuffers(letter, false),
+                ),
+                (
+                    format!("{stage}SetConstantBuffers1"),
+                    Ctx::ConstantBuffers(letter, true),
+                ),
+                (
+                    format!("{stage}SetShaderResources"),
+                    Ctx::ShaderResources(letter),
+                ),
+                (format!("{stage}SetSamplers"), Ctx::Samplers(letter)),
+            ]);
+        }
+        let by_name: BTreeMap<String, Ctx> = by_name.into_iter().collect();
+        let routes = routes();
+        assert_eq!(routes.base.len(), CLASSES.len());
+        let (mut slots, mut handled) = (0, BTreeSet::new());
+        for (class, c) in CLASSES.iter().enumerate() {
+            for (slot, m) in c.2.iter().enumerate() {
+                let (iface, name) = (m.0, m.1);
+                // `method`'s two comparisons, then `call`'s arms down to
+                // the context's: of the arms above it only `IUnknown`'s
+                // and `(_, "GetDesc")` can meet a slot of the context's
+                // (the others name interfaces the context has no slot of)
+                let context = matches!(iface, "ID3D11DeviceContext" | "ID3D11DeviceContext1");
+                let want = match (iface, name) {
+                    ("IDirectInput8A", "EnumDevices") => Route::EnumDevices,
+                    ("IDirectInputDevice8A", "EnumObjects") => Route::EnumObjects,
+                    ("IUnknown", "AddRef") => Route::AddRef,
+                    ("IUnknown", "Release") => Route::Release,
+                    (_, "GetDesc") => Route::Named,
+                    _ if context => {
+                        let ctx = by_name.get(name).copied().unwrap_or(Ctx::Unhandled);
+                        if ctx != Ctx::Unhandled {
+                            handled.insert(name);
+                        }
+                        Route::Context(ctx)
+                    }
+                    _ => Route::Named,
+                };
+                let (route, counter) = routes.slots[routes.base[class] + slot];
+                assert_eq!(route, want, "{} slot {slot}: {iface}::{name}", c.1);
+                assert_eq!(
+                    routes.names[usize::from(counter)],
+                    format!("{iface}::{name}"),
+                    "{} slot {slot}",
+                    c.1
+                );
+                slots += 1;
+            }
+        }
+        assert_eq!(slots, routes.slots.len());
+        // every arm met a slot: none of the expectations went unused
+        let unused: Vec<&String> = by_name
+            .keys()
+            .filter(|n| !handled.contains(n.as_str()))
+            .collect();
+        assert!(unused.is_empty(), "arms without a slot: {unused:?}");
+        // the counts read by name as before
+        let mut counts = Counts::new();
+        assert!(counts.by_name().is_empty());
+        let draw = routes
+            .names
+            .iter()
+            .position(|n| n == "ID3D11DeviceContext::DrawIndexed")
+            .expect("the method");
+        counts.0[draw] += 2;
+        assert_eq!(counts["ID3D11DeviceContext::DrawIndexed"], 2);
+        assert_eq!(counts["ID3D11DeviceContext::Draw"], 0);
+        assert_eq!(
+            counts.by_name().into_iter().collect::<Vec<_>>(),
+            [("ID3D11DeviceContext::DrawIndexed".to_string(), 2)]
+        );
+    }
+
+    /// A back end that keeps the bytes of every `Op::Update`.
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, u32)>>>;
+
+    struct Spy(Seen);
+
+    impl Backend for Spy {
+        fn name(&self) -> &'static str {
+            "spy"
+        }
+        fn create_device(&mut self, _: &SwapChainDesc, _: u32) -> u32 {
+            S_OK
+        }
+        fn back_buffer(&mut self, _: u32) -> u32 {
+            S_OK
+        }
+        fn create(&mut self, _: u32, _: &Create<'_>) -> u32 {
+            S_OK
+        }
+        fn release(&mut self, _: u32) {}
+        fn op(&mut self, op: &Op<'_>) {
+            if let Op::Update(_, _, _, data, pitch, _) = op {
+                self.0.lock().unwrap().push((data.to_vec(), *pitch));
+            }
+        }
+        fn read(&mut self, _: u32, _: u32, _: u32, _: &mut [u8]) -> bool {
+            false
+        }
+        fn query_data(&mut self, _: u32, _: &mut [u8]) -> u32 {
+            0
+        }
+        fn present(&mut self, _: u32, _: u32) -> u32 {
+            S_OK
+        }
+    }
+
+    /// w4-subres (2026-11-30): `UpdateSubresource` read the game's bytes
+    /// through a zeroed `Vec` and cloned them again for the stream; now it
+    /// reads them in place. The back end gets the same bytes, pitch and
+    /// size as before, and the arena's copy the same rows (a box update:
+    /// no copy; a pitch past the row: rows packed; no source: zeros).
+    /// Needs `FFX_GAME_DIR` (the arena of a booted image).
+    #[test]
+    fn update_subresource_hands_on_the_games_bytes_unchanged() {
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+        let config = Config {
+            backend: Choice::Null,
+            no_record: true,
+            ..Config::default()
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        g.backend = Box::new(Spy(seen.clone()));
+        // 64 x 4 R8G8B8A8, dynamic, CPU write: rows of 256 bytes
+        let at = e.alloc(0x4000);
+        e.mem()
+            .write(at, [64u32, 4, 1, 1, 28, 1, 0, 2, 8, 0x1_0000, 0]);
+        assert_eq!(g.create_texture(&e, 2, &[g.device, at, 0, at + 64]), S_OK);
+        let id: u32 = e.mem().read(at + 64);
+        let (off, row, ..) = g.resources[&id].subs[0];
+        let copy = g.resources[&id].copy;
+        assert_ne!(copy, 0);
+        let src = at + 0x100;
+        let pattern: Vec<u8> = (0..0x800u32)
+            .map(|i| u8::try_from((i * 7 + 3) & 0xFF).unwrap())
+            .collect();
+        e.mem().write_bytes(src, &pattern);
+        let copy_of = || {
+            let mut v = vec![0u8; 1024];
+            e.mem().read_bytes(copy + off, &mut v);
+            v
+        };
+        let take = || std::mem::take(&mut *seen.lock().unwrap());
+        // a box: columns 8..24, rows 1..3 (64 bytes a row, 2 rows)
+        e.mem().write(at + 0x80, [8u32, 1, 0, 24, 3, 1]);
+        g.update(&e, &[g.context, id, 0, at + 0x80, src, 320, 0]);
+        assert_eq!(take(), [(pattern[..320 + 64].to_vec(), 320)]);
+        assert_eq!(copy_of(), vec![0u8; 1024]);
+        // the whole subresource, pitch 0: the row pitch
+        g.update(&e, &[g.context, id, 0, 0, src, 0, 0]);
+        assert_eq!(take(), [(pattern[..1024].to_vec(), row)]);
+        assert_eq!(copy_of(), pattern[..1024]);
+        // a pitch larger than the row: the rows packed in the copy
+        g.update(&e, &[g.context, id, 0, 0, src, 320, 0]);
+        assert_eq!(take(), [(pattern[..320 * 3 + 256].to_vec(), 320)]);
+        let packed: Vec<u8> = (0..4)
+            .flat_map(|r| pattern[r * 320..r * 320 + 256].to_vec())
+            .collect();
+        assert_eq!(copy_of(), packed);
+        // no source, and one past the arena: zeros, as ever
+        for bad in [0, 0xFFFF_F000] {
+            g.update(&e, &[g.context, id, 0, 0, bad, 0, 0]);
+            assert_eq!(take(), [(vec![0u8; 1024], row)]);
+            assert_eq!(copy_of(), vec![0u8; 1024]);
+        }
+        // a buffer: the box's span in the copy, the bytes to the back end
+        e.mem().write(at, [64u32, 2, 1, 0x1_0000, 0, 0]);
+        assert_eq!(g.create_buffer(&e, &[g.device, at, 0, at + 32]), S_OK);
+        let buf: u32 = e.mem().read(at + 32);
+        let bcopy = g.resources[&buf].copy;
+        assert_ne!(bcopy, 0);
+        e.mem().write(at + 0x80, [16u32, 0, 0, 40, 1, 1]);
+        g.update(&e, &[g.context, buf, 0, at + 0x80, src, 0, 0]);
+        assert_eq!(take(), [(pattern[..24].to_vec(), 0)]);
+        let mut got = vec![0u8; 64];
+        e.mem().read_bytes(bcopy, &mut got);
+        assert_eq!(&got[16..40], &pattern[..24]);
+        assert_eq!(&got[..16], &[0u8; 16]);
     }
 }

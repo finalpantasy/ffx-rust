@@ -281,6 +281,10 @@ ported! {
     Phyre_PClassDescriptorForType_Phyre_PRandom_PRandomGenerator__swapEndianness @ 0x0045_eef0 => extern "thiscall" fn ft_0045eef0(_descriptor: u32, p: u32, flag: u32) -> u32 {
         t::swap(&mut mem(), const { ft::word_of(ft::SWAP, 0x0045_eef0) }, p, flag)
     }
+    /// `Phyre_PClassDescriptorForType_sce_Vectormath_Scalar_Aos_Matrix3__scalarDeletingDtor`: scalar deleting destructor: the vtable, `PClassDescriptor` destructor, free when `flags & 1`; `this`.
+    Phyre_PClassDescriptorForType_sce_Vectormath_Scalar_Aos_Matrix3__scalarDeletingDtor @ 0x0046_1270 => extern "thiscall" fn ft_00461270(this: u32, flags: u32) -> u32 {
+        t::delete(&mut mem(), this, flags, const { ft::word_of(ft::DELETE, 0x0046_1270) })
+    }
     /// `Phyre_PClassDescriptorForType_sce_Vectormath_Scalar_Aos_Matrix4__scalarDeletingDtor`: scalar deleting destructor: the vtable, `PClassDescriptor` destructor, free when `flags & 1`; `this`.
     Phyre_PClassDescriptorForType_sce_Vectormath_Scalar_Aos_Matrix4__scalarDeletingDtor @ 0x0046_12a0 => extern "thiscall" fn ft_004612a0(this: u32, flags: u32) -> u32 {
         t::delete(&mut mem(), this, flags, const { ft::word_of(ft::DELETE, 0x0046_12a0) })

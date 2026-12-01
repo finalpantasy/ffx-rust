@@ -3138,4 +3138,189 @@ ported! {
         const { t::listed(t::MEMBER_NONE, 0x0053_ae90) };
         t::bridge::no_instance_member()
     }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PSharray_Phyre_PPhysics_PPhysicsShape__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PSharray_Phyre_PPhysics_PPhysicsShape__getValueFromScriptContext @ 0x005f_e4a0 => extern "thiscall" fn pd_005fe4a0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e4a0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsBox__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsBox__getValueFromScriptContext @ 0x005f_e4c0 => extern "thiscall" fn pd_005fe4c0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e4c0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsBoxBase__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsBoxBase__getValueFromScriptContext @ 0x005f_e4e0 => extern "thiscall" fn pd_005fe4e0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e4e0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsBoxBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsBoxBullet__getValueFromScriptContext @ 0x005f_e500 => extern "thiscall" fn pd_005fe500(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e500) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCallbackData__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCallbackData__getValueFromScriptContext @ 0x005f_e520 => extern "thiscall" fn pd_005fe520(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e520) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCapsule__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCapsule__getValueFromScriptContext @ 0x005f_e540 => extern "thiscall" fn pd_005fe540(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e540) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCapsuleBase__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCapsuleBase__getValueFromScriptContext @ 0x005f_e560 => extern "thiscall" fn pd_005fe560(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e560) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCapsuleBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCapsuleBullet__getValueFromScriptContext @ 0x005f_e580 => extern "thiscall" fn pd_005fe580(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e580) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_descriptor_00b3b01c__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_descriptor_00b3b01c__getValueFromScriptContext @ 0x005f_e5a0 => extern "thiscall" fn pd_005fe5a0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e5a0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCharacterController__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCharacterController__getValueFromScriptContext @ 0x005f_e5c0 => extern "thiscall" fn pd_005fe5c0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e5c0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_descriptor_00b3b114__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_descriptor_00b3b114__getValueFromScriptContext @ 0x005f_e5e0 => extern "thiscall" fn pd_005fe5e0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e5e0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCharacterControllerBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCharacterControllerBullet__getValueFromScriptContext @ 0x005f_e600 => extern "thiscall" fn pd_005fe600(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e600) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCylinder__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCylinder__getValueFromScriptContext @ 0x005f_e620 => extern "thiscall" fn pd_005fe620(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e620) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCylinderBase__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCylinderBase__getValueFromScriptContext @ 0x005f_e640 => extern "thiscall" fn pd_005fe640(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e640) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCylinderBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsCylinderBullet__getValueFromScriptContext @ 0x005f_e660 => extern "thiscall" fn pd_005fe660(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e660) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsInterface__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsInterface__getValueFromScriptContext @ 0x005f_e680 => extern "thiscall" fn pd_005fe680(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e680) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsInterfaceBase__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsInterfaceBase__getValueFromScriptContext @ 0x005f_e6a0 => extern "thiscall" fn pd_005fe6a0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e6a0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsInterfaceBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsInterfaceBullet__getValueFromScriptContext @ 0x005f_e6c0 => extern "thiscall" fn pd_005fe6c0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e6c0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsMaterial__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsMaterial__getValueFromScriptContext @ 0x005f_e6e0 => extern "thiscall" fn pd_005fe6e0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e6e0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsMesh__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsMesh__getValueFromScriptContext @ 0x005f_e700 => extern "thiscall" fn pd_005fe700(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e700) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsMeshBase__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsMeshBase__getValueFromScriptContext @ 0x005f_e720 => extern "thiscall" fn pd_005fe720(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e720) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsMeshBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsMeshBullet__getValueFromScriptContext @ 0x005f_e740 => extern "thiscall" fn pd_005fe740(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e740) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsModel__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsModel__getValueFromScriptContext @ 0x005f_e760 => extern "thiscall" fn pd_005fe760(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e760) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsPlane__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsPlane__getValueFromScriptContext @ 0x005f_e780 => extern "thiscall" fn pd_005fe780(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e780) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsPlaneBase__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsPlaneBase__getValueFromScriptContext @ 0x005f_e7a0 => extern "thiscall" fn pd_005fe7a0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e7a0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsPlaneBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsPlaneBullet__getValueFromScriptContext @ 0x005f_e7c0 => extern "thiscall" fn pd_005fe7c0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e7c0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsRigidBody__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsRigidBody__getValueFromScriptContext @ 0x005f_e7e0 => extern "thiscall" fn pd_005fe7e0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e7e0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_descriptor_00b3ac34__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_descriptor_00b3ac34__getValueFromScriptContext @ 0x005f_e800 => extern "thiscall" fn pd_005fe800(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e800) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsRigidBodyBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsRigidBodyBullet__getValueFromScriptContext @ 0x005f_e820 => extern "thiscall" fn pd_005fe820(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e820) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsShape__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsShape__getValueFromScriptContext @ 0x005f_e840 => extern "thiscall" fn pd_005fe840(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e840) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsShapeBase__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsShapeBase__getValueFromScriptContext @ 0x005f_e860 => extern "thiscall" fn pd_005fe860(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e860) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsShapeBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsShapeBullet__getValueFromScriptContext @ 0x005f_e880 => extern "thiscall" fn pd_005fe880(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e880) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsSphere__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsSphere__getValueFromScriptContext @ 0x005f_e8a0 => extern "thiscall" fn pd_005fe8a0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e8a0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsSphereBase__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsSphereBase__getValueFromScriptContext @ 0x005f_e8c0 => extern "thiscall" fn pd_005fe8c0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e8c0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsSphereBullet__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsSphereBullet__getValueFromScriptContext @ 0x005f_e8e0 => extern "thiscall" fn pd_005fe8e0(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e8e0) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsTaperedCapsule__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsTaperedCapsule__getValueFromScriptContext @ 0x005f_e900 => extern "thiscall" fn pd_005fe900(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e900) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
+    /// `Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsTaperedCylinder__getValueFromScriptContext`: slot 3 of that class's descriptor: `PhyrePrintf(2, <message>)`; its `eax`.
+    Phyre_PClassDescriptorConcrete_Phyre_PPhysics_PPhysicsTaperedCylinder__getValueFromScriptContext @ 0x005f_e920 => extern "thiscall" fn pd_005fe920(_descriptor: u32, _state: u32, _object: u32) -> u32 {
+        const { t::listed(&t::PHYSICS_SCRIPT_GET, 0x005f_e920) };
+        t::bridge::script_get_unsupported(&mut mem())
+    }
 }

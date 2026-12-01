@@ -51,13 +51,27 @@ const INDEFINITE: u64 = 0xfff8_0000_0000_0000;
 
 /// Whether the `f32` bits are a signalling NaN.
 #[must_use]
+#[inline]
 pub const fn is_snan(bits: u32) -> bool {
     bits & 0x7f80_0000 == 0x7f80_0000 && bits & 0x007f_ffff != 0 && bits & 0x0040_0000 == 0
+}
+
+/// The `f32` bits `fld dword` then `fstp dword` leave: the same, but a
+/// signalling NaN comes out quiet.
+#[must_use]
+#[inline]
+pub const fn quiet(bits: u32) -> u32 {
+    if bits & 0x7f80_0000 == 0x7f80_0000 && bits & 0x007f_ffff != 0 {
+        bits | 0x0040_0000
+    } else {
+        bits
+    }
 }
 
 /// A float as `fld m32` loads it: exact, but a signalling NaN comes out
 /// quiet.
 #[must_use]
+#[inline]
 pub fn load(bits: u32) -> f64 {
     if bits & 0x7f80_0000 == 0x7f80_0000 && bits & 0x007f_ffff != 0 {
         let sign = u64::from(bits >> 31) << 63;
@@ -71,6 +85,7 @@ pub fn load(bits: u32) -> f64 {
 /// `fstp m32`: rounded to `f32` (to nearest; overflow gives infinity; a NaN
 /// keeps its sign and top significand bits).
 #[must_use]
+#[inline]
 pub fn store(x: f64) -> u32 {
     if x.is_nan() {
         let b = x.to_bits();
@@ -91,6 +106,7 @@ pub fn store(x: f64) -> u32 {
 /// Rust, take the first operand instead). Operands come from [`load`], so
 /// they are quiet.
 #[must_use]
+#[inline]
 pub fn nan(a: f64, b: f64) -> Option<f64> {
     match (a.is_nan(), b.is_nan()) {
         (true, true) => {
@@ -110,38 +126,46 @@ pub fn nan(a: f64, b: f64) -> Option<f64> {
 
 /// `op` on two register values: the x87's NaN for NaN operands, the
 /// indefinite NaN for an invalid operation on numbers.
+#[allow(clippy::inline_always)] // `op` must be known at each call
+#[inline(always)]
 fn arith(a: f64, b: f64, op: fn(f64, f64) -> f64) -> f64 {
-    if let Some(n) = nan(a, b) {
-        return n;
-    }
+    // a NaN operand always gives a NaN result, so a result that is none
+    // needs neither rule
     let r = op(a, b);
-    if r.is_nan() {
-        f64::from_bits(INDEFINITE)
-    } else {
-        r
-    }
+    if r.is_nan() { arith_nan(a, b) } else { r }
+}
+
+/// [`arith`] when the result is a NaN.
+#[cold]
+#[inline(never)]
+fn arith_nan(a: f64, b: f64) -> f64 {
+    nan(a, b).unwrap_or(f64::from_bits(INDEFINITE))
 }
 
 /// `a + b` on the x87 at 53 bits.
 #[must_use]
+#[inline]
 pub fn add(a: f64, b: f64) -> f64 {
     arith(a, b, |x, y| x + y)
 }
 
 /// `a - b` on the x87 at 53 bits.
 #[must_use]
+#[inline]
 pub fn sub(a: f64, b: f64) -> f64 {
     arith(a, b, |x, y| x - y)
 }
 
 /// `a * b` on the x87 at 53 bits.
 #[must_use]
+#[inline]
 pub fn mul(a: f64, b: f64) -> f64 {
     arith(a, b, |x, y| x * y)
 }
 
 /// `a / b` on the x87 at 53 bits.
 #[must_use]
+#[inline]
 pub fn div(a: f64, b: f64) -> f64 {
     arith(a, b, |x, y| x / y)
 }
@@ -150,6 +174,7 @@ pub fn div(a: f64, b: f64) -> f64 {
 /// path's `sqrtsd` rounds the same): IEEE-exact, a NaN passes through, -0
 /// stays -0, anything else negative gives the indefinite NaN.
 #[must_use]
+#[inline]
 pub fn sqrt(a: f64) -> f64 {
     if a.is_nan() {
         a
@@ -161,6 +186,8 @@ pub fn sqrt(a: f64) -> f64 {
 }
 
 /// `op` with a memory operand `m` (`f32` bits).
+#[allow(clippy::inline_always)] // `op` must be known at each call
+#[inline(always)]
 fn arith_m32(a: f64, m: u32, op: fn(f64, f64) -> f64) -> f64 {
     if is_snan(m) && a.is_nan() {
         return a;
@@ -181,6 +208,7 @@ impl Reg {
     /// `fld dword`: an `f32` onto the stack (exact; a signalling NaN becomes
     /// quiet).
     #[must_use]
+    #[inline]
     pub fn load(x: f32) -> Self {
         Self(load(x.to_bits()))
     }
@@ -188,60 +216,70 @@ impl Reg {
     /// A constant the original loads as a double (`fld qword`) or computes
     /// exactly.
     #[must_use]
+    #[inline]
     pub const fn constant(c: f64) -> Self {
         Self(c)
     }
 
     /// The value held.
     #[must_use]
+    #[inline]
     pub const fn value(self) -> f64 {
         self.0
     }
 
     /// `fadd dword [m]`.
     #[must_use]
+    #[inline]
     pub fn add_m32(self, m: f32) -> Self {
         Self(arith_m32(self.0, m.to_bits(), |x, y| x + y))
     }
 
     /// `fsub dword [m]`: `self - m`.
     #[must_use]
+    #[inline]
     pub fn sub_m32(self, m: f32) -> Self {
         Self(arith_m32(self.0, m.to_bits(), |x, y| x - y))
     }
 
     /// `fsubr dword [m]`: `m - self`.
     #[must_use]
+    #[inline]
     pub fn subr_m32(self, m: f32) -> Self {
         Self(arith_m32(self.0, m.to_bits(), |x, y| y - x))
     }
 
     /// `fmul dword [m]`.
     #[must_use]
+    #[inline]
     pub fn mul_m32(self, m: f32) -> Self {
         Self(arith_m32(self.0, m.to_bits(), |x, y| x * y))
     }
 
     /// `fdiv dword [m]`: `self / m`.
     #[must_use]
+    #[inline]
     pub fn div_m32(self, m: f32) -> Self {
         Self(arith_m32(self.0, m.to_bits(), |x, y| x / y))
     }
 
     /// `fdivr dword [m]`: `m / self`.
     #[must_use]
+    #[inline]
     pub fn divr_m32(self, m: f32) -> Self {
         Self(arith_m32(self.0, m.to_bits(), |x, y| y / x))
     }
 
     /// `fsqrt` ([`sqrt`]).
     #[must_use]
+    #[inline]
     pub fn sqrt(self) -> Self {
         Self(sqrt(self.0))
     }
 
     /// `fstp dword`: rounded to `f32`.
     #[must_use]
+    #[inline]
     pub fn store(self) -> f32 {
         f32::from_bits(store(self.0))
     }
@@ -250,6 +288,7 @@ impl Reg {
 impl std::ops::Add for Reg {
     type Output = Self;
     /// `fadd`.
+    #[inline]
     fn add(self, b: Self) -> Self {
         Self(add(self.0, b.0))
     }
@@ -258,6 +297,7 @@ impl std::ops::Add for Reg {
 impl std::ops::Sub for Reg {
     type Output = Self;
     /// `fsub`: `self - b`.
+    #[inline]
     fn sub(self, b: Self) -> Self {
         Self(sub(self.0, b.0))
     }
@@ -266,6 +306,7 @@ impl std::ops::Sub for Reg {
 impl std::ops::Mul for Reg {
     type Output = Self;
     /// `fmul`.
+    #[inline]
     fn mul(self, b: Self) -> Self {
         Self(mul(self.0, b.0))
     }
@@ -274,6 +315,7 @@ impl std::ops::Mul for Reg {
 impl std::ops::Div for Reg {
     type Output = Self;
     /// `fdiv`: `self / b`.
+    #[inline]
     fn div(self, b: Self) -> Self {
         Self(div(self.0, b.0))
     }
@@ -282,6 +324,7 @@ impl std::ops::Div for Reg {
 impl std::ops::Neg for Reg {
     type Output = Self;
     /// `fchs`: the sign flipped (NaNs too).
+    #[inline]
     fn neg(self) -> Self {
         Self(f64::from_bits(self.0.to_bits() ^ (1 << 63)))
     }
@@ -290,6 +333,7 @@ impl std::ops::Neg for Reg {
 /// `fld dword` then `fstp dword`: the value copied through the stack (only
 /// a signalling NaN changes: it becomes quiet).
 #[must_use]
+#[inline]
 pub fn round_trip(x: f32) -> f32 {
     Reg::load(x).store()
 }
@@ -313,6 +357,7 @@ pub fn ftol(mem: &impl Mem, x: f64) -> u32 {
 /// SSE2's `cvttsd2si`: toward zero; NaN and anything outside `i32` give
 /// `0x80000000`. (Rust's `as i32` saturates instead.)
 #[must_use]
+#[inline]
 pub fn cvttsd2si(x: f64) -> u32 {
     if x.is_nan() || x >= 2_147_483_648.0 || x <= -2_147_483_649.0 {
         0x8000_0000
@@ -327,6 +372,7 @@ pub fn cvttsd2si(x: f64) -> u32 {
 /// low 32 bits of the 64-bit truncation; NaN and anything outside `i64` give
 /// the x87's integer indefinite, whose low half is 0.
 #[must_use]
+#[inline]
 pub fn ftol2(x: f64) -> u32 {
     if x.is_nan() || x >= 9_223_372_036_854_775_808.0 || x < -9_223_372_036_854_775_808.0 {
         0
@@ -583,6 +629,111 @@ mod tests {
                 Reg::load(x).sqrt().store().to_bits(),
                 "{bits:#010x}"
             );
+        }
+    }
+
+    /// The operators before the NaN-last fast path: the NaN rules first.
+    fn old_arith(a: f64, b: f64, op: fn(f64, f64) -> f64) -> f64 {
+        if let Some(n) = nan(a, b) {
+            return n;
+        }
+        let r = op(a, b);
+        if r.is_nan() {
+            f64::from_bits(INDEFINITE)
+        } else {
+            r
+        }
+    }
+
+    /// xorshift64, for operands that cover the bit patterns.
+    fn next(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::many_single_char_names)]
+    fn the_fast_path_equals_the_nan_first_rules() {
+        let edge: [u64; 14] = [
+            0,
+            1 << 63,
+            1,
+            (1 << 52) - 1,
+            0x3ff0_0000_0000_0000,
+            0x7fef_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0000,
+            0xfff0_0000_0000_0000,
+            0x7ff0_0000_0000_0001,
+            0x7ff8_0000_0000_0000,
+            0xfff8_0000_0000_0001,
+            0x7ff8_0000_0000_0002,
+            0xfff8_0000_0000_0000,
+            0x3e70_0000_0000_0000,
+        ];
+        let ops: [fn(f64, f64) -> f64; 4] =
+            [|x, y| x + y, |x, y| x - y, |x, y| x * y, |x, y| x / y];
+        let fast: [fn(f64, f64) -> f64; 4] = [add, sub, mul, div];
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut vals: Vec<u64> = edge.to_vec();
+        for _ in 0..200 {
+            let r = next(&mut s);
+            vals.push(r);
+            // small exponents, denormals, f32-sized values
+            vals.push(r & 0x800f_ffff_ffff_ffff);
+            vals.push(f64::from(f32::from_bits(r as u32)).to_bits());
+        }
+        let mut n = 0u32;
+        for &x in &vals {
+            for &y in &vals {
+                let (a, b) = (f64::from_bits(x), f64::from_bits(y));
+                for k in 0..4 {
+                    assert_eq!(
+                        fast[k](a, b).to_bits(),
+                        old_arith(a, b, ops[k]).to_bits(),
+                        "{x:#018x} op{k} {y:#018x}"
+                    );
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 1_000_000);
+        // the memory-operand forms
+        for &x in &vals {
+            for i in 0..400u32 {
+                let m = (next(&mut s) as u32) ^ (i << 22);
+                let a = f64::from_bits(x);
+                let old = {
+                    let one = |op: fn(f64, f64) -> f64| {
+                        if is_snan(m) && a.is_nan() {
+                            a
+                        } else {
+                            old_arith(a, load(m), op)
+                        }
+                    };
+                    [one(ops[0]), one(ops[2]), one(ops[3])]
+                };
+                let r = Reg(a);
+                let mf = f32::from_bits(m);
+                assert_eq!(r.add_m32(mf).0.to_bits(), old[0].to_bits());
+                assert_eq!(r.mul_m32(mf).0.to_bits(), old[1].to_bits());
+                assert_eq!(r.div_m32(mf).0.to_bits(), old[2].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn quiet_is_a_load_and_a_store() {
+        let mut s = 0x1234_5678_9abc_def1u64;
+        for i in 0..2_000_000u32 {
+            let b = if i < 1_000_000 {
+                next(&mut s) as u32
+            } else {
+                0x7f80_0000 | (next(&mut s) as u32 & 0x807f_ffff)
+            };
+            assert_eq!(quiet(b), store(load(b)), "{b:#010x}");
         }
     }
 }

@@ -40,7 +40,7 @@ impl Router for Record {
 #[test]
 fn call_wide_passes_forty_words() {
     let mut rec = Record(Vec::new());
-    let mut h = ffx_bridge::RawMem { image: 0x0040_0000 };
+    let mut h = ffx_bridge::RawMem::new(0x0040_0000);
     let words: Vec<u32> = (1..=41).collect();
     {
         let p = NonNull::from(&mut rec as &mut dyn Router);
@@ -64,7 +64,7 @@ fn call_wide_passes_forty_words() {
 fn stdcall_passes_twelve_words() {
     use ffx_graphic::host::{Conv, max_words};
     let mut rec = Record(Vec::new());
-    let mut h = ffx_bridge::RawMem { image: 0x0040_0000 };
+    let mut h = ffx_bridge::RawMem::new(0x0040_0000);
     let words: Vec<u32> = (1..=12).collect();
     {
         let p = NonNull::from(&mut rec as &mut dyn Router);

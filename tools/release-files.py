@@ -141,9 +141,15 @@ def parse_spec(spec):
     return crate, target, features
 
 
-def metadata():
-    r = subprocess.run(["cargo", "metadata", "--format-version", "1", "--offline"],
-                       cwd=REPO, capture_output=True, text=True, encoding="utf-8", check=True)
+def metadata(target=None):
+    """`cargo metadata` of the workspace. With `target`, only that platform's
+    dependencies (--filter-platform): an offline machine holds the sources of
+    the package's own platform only, and the unfiltered call fails on the
+    others' (alsa, on Windows)."""
+    cmd = ["cargo", "metadata", "--format-version", "1", "--offline"]
+    if target:
+        cmd += ["--filter-platform", target]
+    r = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, encoding="utf-8", check=True)
     return json.loads(r.stdout)
 
 
@@ -168,11 +174,13 @@ def licence_files(pkg):
 
 
 def notices(out, specs, allow_gpl):
-    meta = metadata()
-    members = set(meta["workspace_members"])
     by_key = {}
-    for p in meta["packages"]:
-        by_key[(p["name"], p["version"])] = p
+    members = set()
+    for target in sorted({parse_spec(s)[1] or None for s in specs}, key=str):
+        meta = metadata(target)
+        members |= set(meta["workspace_members"])
+        for p in meta["packages"]:
+            by_key[(p["name"], p["version"])] = p
     seen = {}
     gpl = []
     for spec in specs:
@@ -375,9 +383,10 @@ def main():
     sub.add_parser("sums").add_argument("dir")
     d = sub.add_parser("pkgdir")
     d.add_argument("name")
+    d.add_argument("--target", choices=sorted(TARGETS))
     a = ap.parse_args()
     if a.cmd == "pkgdir":
-        p = next((p for p in metadata()["packages"] if p["name"] == a.name), None)
+        p = next((p for p in metadata(a.target)["packages"] if p["name"] == a.name), None)
         if p is None:
             sys.exit(f"pkgdir: no package {a.name}")
         files = licence_files(p)

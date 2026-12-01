@@ -224,13 +224,13 @@ cp LICENSE-MIT LICENSE-APACHE "$lic/"
 cp third_party/zvidlib-vp8/LICENSE "$lic/zvidlib-vp8-LICENSE"
 cp third_party/zvidlib-vp8/THIRD_PARTY_NOTICES.md "$lic/zvidlib-vp8-THIRD_PARTY_NOTICES.md"
 cp crates/ffx-movie/NOTICE "$lic/ffx-movie-NOTICE"
-ruffle="$("$py" -I tools/release-files.py pkgdir ruffle_core | tr -d '\r')"
+ruffle="$("$py" -I tools/release-files.py pkgdir ruffle_core --target "$target" | tr -d '\r')"
 cp "$ruffle/LICENSE.md" "$lic/ruffle-LICENSE.md"
 gpl=()
 if [[ $dev == 1 ]]; then
     gpl=(--allow-gpl)
     cp tools/release/unicorn-NOTICE.txt "$lic/"
-    cp "$("$py" -I tools/release-files.py pkgdir unicorn-engine-sys | tr -d '\r')/COPYING" "$lic/unicorn-COPYING"
+    cp "$("$py" -I tools/release-files.py pkgdir unicorn-engine-sys --target "$target" | tr -d '\r')/COPYING" "$lic/unicorn-COPYING"
 fi
 "$py" -I tools/release-files.py notices "$lic/THIRD-PARTY.txt" "${specs[@]}" ${gpl[@]+"${gpl[@]}"}
 "$py" -I tools/release-files.py sums "$stage"

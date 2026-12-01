@@ -28,10 +28,13 @@
 //! (docs/host.md, "Without Unicorn").
 
 mod cpu;
+#[cfg(all(test, not(feature = "dev-unicorn")))]
+mod fastpath_tests;
+mod hits;
 pub mod seh;
 pub mod spot;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
@@ -42,6 +45,7 @@ use unicorn_engine::{Arch, HookType, MemType, Mode, Prot, Unicorn};
 
 use cpu::Cpu;
 pub(crate) use cpu::RegisterX86;
+pub use hits::{ImportHits, ImportNames};
 
 use crate::arena::{Arena, ArenaMem, PAGE};
 use crate::dll::Dll;
@@ -153,9 +157,9 @@ impl Profile {
 pub struct Stats {
     /// Port entries by address (from Unicorn or from Rust; counted at
     /// every call, so a fast map: sort for a listing).
-    pub ports: crate::table::AddrMap<u64>,
+    pub ports: crate::table::PortHits,
     /// Import calls by name.
-    pub imports: BTreeMap<String, u64>,
+    pub imports: ImportHits,
     /// Unstubbed imports, in the order first called.
     pub missing_imports: Vec<String>,
     /// Calls from Rust into Unicorn.
@@ -188,10 +192,10 @@ impl Stats {
     /// Adds `other` in.
     pub fn merge(&mut self, o: &Self) {
         for (k, v) in &o.ports {
-            *self.ports.entry(*k).or_default() += v;
+            self.ports.add(*k, *v);
         }
         for (k, v) in &o.imports {
-            *self.imports.entry(k.clone()).or_default() += v;
+            self.imports.add(k, *v);
         }
         for m in &o.missing_imports {
             if !self.missing_imports.contains(m) {
@@ -296,6 +300,28 @@ pub struct Trap {
     pub words: usize,
 }
 
+/// What the call path needs of one bound import ([`Shared::import_fast`]).
+#[derive(Debug, Clone, Copy)]
+struct ImportFast {
+    /// Its Rust side, `None` when unstubbed.
+    run: Option<ImportFn>,
+    /// `RaiseException`: the call starts a dispatch.
+    raise: bool,
+    /// Where its calls are counted ([`ImportNames::first`]: an import of
+    /// the same name at an earlier index counts there).
+    count: usize,
+}
+
+/// Where a call to an address that is no port's goes
+/// ([`Exec::resolved`]).
+#[derive(Debug, Clone, Copy)]
+enum Resolved {
+    /// A port's address, behind thunks (`to`).
+    Port { to: u32, entry: Entry, id: u32 },
+    /// An import's stub (`to`), index `i`.
+    Import { to: u32, i: usize },
+}
+
 /// What every game thread shares.
 pub struct Shared {
     arena: Arc<Arena>,
@@ -303,7 +329,14 @@ pub struct Shared {
     /// The player's C runtime DLLs, in load order.
     pub dlls: Vec<Dll>,
     pub(crate) table: Table,
+    /// The table's dense port numbers, for each thread's call counts.
+    port_ids: Arc<crate::table::PortIds>,
     imports: Imports,
+    /// What a call of each import needs, by import index (the call path
+    /// reads this, not [`Imports::bound`]'s hash map and the name).
+    import_fast: Vec<ImportFast>,
+    /// The imports' names by index, for each thread's call counts.
+    import_names: Arc<ImportNames>,
     /// Import stub address → index into `imports`' bound list.
     stubs: crate::table::AddrMap<usize>,
     /// Every import of `FFX.exe` and the DLLs: `DLL!name` (`(from X)` for a
@@ -468,8 +501,11 @@ impl Shared {
             arena,
             image,
             dlls,
+            port_ids: table.port_ids(),
             table,
             imports: Imports::new(),
+            import_fast: Vec::new(),
+            import_names: Arc::default(),
             stubs: crate::table::AddrMap::default(),
             routes: Vec::new(),
             heap: Mutex::new(heap),
@@ -529,6 +565,7 @@ impl Shared {
             }
         }
         s.mark_x87();
+        s.index_imports();
         let s = Arc::new(s);
         let weak = Arc::downgrade(&s);
         std::thread::Builder::new()
@@ -536,6 +573,29 @@ impl Shared {
             .spawn(move || watchdog(&weak))
             .map_err(Error::Io)?;
         Ok(s)
+    }
+
+    /// [`Shared::import_fast`] and [`Shared::import_names`] from what
+    /// is bound.
+    fn index_imports(&mut self) {
+        let n = self.stubs.values().map(|&i| i + 1).max().unwrap_or(0);
+        let bound: Vec<_> = (0..n).map(|i| self.imports.bound(i)).collect();
+        let names = Arc::new(ImportNames::new(
+            bound
+                .iter()
+                .map(|b| b.map(|b| b.name.clone()).unwrap_or_default())
+                .collect(),
+        ));
+        self.import_fast = bound
+            .iter()
+            .enumerate()
+            .map(|(i, b)| ImportFast {
+                run: b.and_then(|b| b.run),
+                raise: b.is_some_and(|b| b.name.ends_with("!RaiseException")),
+                count: names.first(i),
+            })
+            .collect();
+        self.import_names = names;
     }
 
     /// Copies each wrapped original's prologue (`Table::wrap`) into a
@@ -1035,6 +1095,41 @@ impl Shared {
         self.table.get(at).map(|e| e.name)
     }
 
+    /// Every live thread's call and memory counters ([`spot::Count`]) as
+    /// `name value` pairs for the harness's `calls`: `main.` for the main
+    /// thread's, `t<id>.` for another's, whose `t<id>.start` names its
+    /// outermost host entry (the render thread's is its thread function).
+    #[must_use]
+    pub fn calls(&self) -> String {
+        use std::fmt::Write as _;
+        let spots = self.spots.lock().map(|s| s.clone()).unwrap_or_default();
+        let mut out = format!("threads {}", spots.len());
+        for s in spots {
+            let who = if s.id == MAIN_THREAD {
+                "main".to_string()
+            } else {
+                format!("t{:x}", s.id)
+            };
+            if s.id != MAIN_THREAD {
+                let start = s.frames().0.first().map_or_else(
+                    || "-".to_string(),
+                    |f| match f.kind {
+                        spot::Kind::Port => self
+                            .port_name(f.what)
+                            .map_or_else(|| format!("{:#x}", f.what), str::to_string),
+                        spot::Kind::Import => format!("import{}", f.what),
+                        spot::Kind::Trap => format!("trap{:#x}", f.what),
+                    },
+                );
+                let _ = write!(out, " {who}.start {start}");
+            }
+            for ((_, name), n) in spot::Count::ALL.iter().zip(s.counts()) {
+                let _ = write!(out, " {who}.{name} {n}");
+            }
+        }
+        out
+    }
+
     /// The host entries a thread is in (its spot), innermost first, by
     /// name (ports and traps by `ffx.sym`/the overlay, imports by
     /// `DLL!name`): the caller chain of an unported address, or where a
@@ -1459,6 +1554,22 @@ pub struct Exec {
     /// The ports' stack frames (`StackFrame`) on the game stack: each
     /// frame's address and the `esp` below which it was carved.
     frames: Vec<(u32, u32)>,
+    /// Why [`ffx_bridge::route::Router::with_slots`] could not put a
+    /// shim's words on the game stack (the shim did not run): the error of
+    /// the call that entered it ([`Exec::run_port_from_rust`]).
+    slots_error: Option<Error>,
+    /// Word buffers kept from earlier [`Exec::on_game_stack`] calls, for
+    /// the copy of the arguments that carries `slots` (no allocation per
+    /// call).
+    spare_words: Vec<Vec<u32>>,
+    /// Where the calls to addresses behind thunks went, once resolved
+    /// ([`Exec::call_in`]): the same answer every time, as the table,
+    /// the thunks and the import stubs are fixed once the run starts.
+    resolved: crate::table::AddrMap<Resolved>,
+    /// The call path as it was before the fast paths (`fastpath_tests`
+    /// run both and compare).
+    #[cfg(test)]
+    pub(crate) reference: bool,
     /// Nesting of [`ffx_bridge::route::Router::call_x87`] (its stubs).
     #[cfg(feature = "dev-unicorn")]
     x87_depth: u32,
@@ -1541,6 +1652,8 @@ impl Exec {
         #[cfg(not(feature = "dev-unicorn"))]
         let uc = Cpu::new(State::default());
 
+        let port_ids = Arc::clone(&shared.port_ids);
+        let import_names = Arc::clone(&shared.import_names);
         let mut exec = Self {
             uc,
             shared,
@@ -1556,13 +1669,22 @@ impl Exec {
             #[cfg(feature = "dev-unicorn")]
             mapped: BTreeSet::new(),
             stopped: None,
-            stats: Stats::default(),
+            stats: Stats {
+                ports: crate::table::PortHits::new(port_ids),
+                imports: ImportHits::new(import_names),
+                ..Stats::default()
+            },
             trace: Vec::new(),
             recent: Vec::new(),
             crt: ThreadCrt::default(),
             seh: seh::State::default(),
             scratch: [0; 4],
             frames: Vec::new(),
+            slots_error: None,
+            spare_words: Vec::new(),
+            resolved: crate::table::AddrMap::default(),
+            #[cfg(test)]
+            reference: false,
             #[cfg(feature = "dev-unicorn")]
             x87_depth: 0,
             trap_exit: None,
@@ -1929,7 +2051,23 @@ impl Exec {
     }
 
     /// Whether this thread is to unwind (its own stop, or the run's).
+    #[inline]
     fn halted(&mut self) -> bool {
+        // (four loads when nothing is wrong, which is nearly always)
+        if self.stopped.is_none()
+            && self.seh.unwinding.is_none()
+            && !self.shared.sync.any_killed()
+            && !self.shared.sync.stopping()
+        {
+            return false;
+        }
+        self.halted_slow()
+    }
+
+    /// [`Exec::halted`] when something may be wrong.
+    #[cold]
+    #[inline(never)]
+    fn halted_slow(&mut self) -> bool {
         if self.stopped.is_some() || self.seh.unwinding.is_some() {
             return true;
         }
@@ -1965,25 +2103,35 @@ impl Exec {
     /// A fault in the emulated code, an unstubbed import, an unported
     /// address, or a stop ([`Exec::stopped`]) while it ran.
     pub fn call(&mut self, addr: u32, conv: Conv, args: &Args) -> Result<Ret> {
+        self.call_in(addr, conv, args, false)
+    }
+
+    /// [`Exec::call`] for a caller that knows whether the thread's
+    /// router is this executor already (`in_router`): the call came
+    /// through [`ffx_bridge::route`] (`Router::call`), which found this
+    /// executor set as the router with its memory view, so a routed port
+    /// it runs need not set both again.
+    fn call_in(&mut self, addr: u32, conv: Conv, args: &Args, in_router: bool) -> Result<Ret> {
         if self.halted() {
             return Err(Error::Stopped);
         }
+        self.spot.count(spot::Count::Call, 1);
         // a port's address first: one lookup for the common case (m5-perf1)
-        let (addr, port) = match self.shared.table.get(addr) {
-            Some(&e) => (addr, Some(e)),
-            None => {
-                let to = self.shared.resolve_call(addr);
-                (to, self.shared.table.get(to).copied())
-            }
+        let (addr, port, stub) = match self.shared.table.get_numbered(addr) {
+            Some((&e, id)) => (addr, Some((e, id)), None),
+            None => self.resolve(addr),
         };
-        let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
-        let r = if let Some(entry) = port {
-            *self.stats.ports.entry(addr).or_default() += 1;
+        let esp_read = self.reg(RegisterX86::ESP);
+        let esp = esp_read.as_ref().copied().unwrap_or(0);
+        let r = if let Some((entry, id)) = port {
+            self.stats.ports.hit(id, addr);
+            self.spot.count(port_count(entry.port), 1);
             self.spot.enter(spot::Kind::Port, addr, esp);
+            // (this `esp` is the one the port's run would read again)
             let ret = if args.slots == 0 && matches!(entry.port, Port::Routed(_)) {
-                self.run_port_from_rust(entry, args)
+                self.run_port_from_rust_at(entry, args, esp_read.ok(), in_router)
             } else {
-                Ok(self.run_port(entry, args))
+                Ok(self.run_port_at(entry, args, esp_read.ok(), in_router))
             };
             self.spot.leave();
             let ret = ret?;
@@ -1992,12 +2140,9 @@ impl Exec {
             } else {
                 Ok(ret)
             }
-        } else if let Some(&i) = self.shared.stubs.get(&addr) {
-            let raise = self
-                .shared
-                .imports
-                .bound(i)
-                .is_some_and(|b| b.name.ends_with("!RaiseException"));
+        } else if let Some(i) = stub {
+            let raise = self.shared.import_fast.get(i).is_some_and(|f| f.raise);
+            self.spot.count(spot::Count::Import, 1);
             self.spot.enter(
                 spot::Kind::Import,
                 u32::try_from(i).unwrap_or(u32::MAX),
@@ -2018,6 +2163,7 @@ impl Exec {
             self.spot.leave();
             r
         } else if let Some(t) = self.shared.trap(addr) {
+            self.spot.count(spot::Count::Trap, 1);
             self.spot.enter(spot::Kind::Trap, addr, esp);
             let ret = (t.run)(self, t.tag, args);
             self.spot.leave();
@@ -2034,6 +2180,7 @@ impl Exec {
             .flatten()
         {
             self.stats.leaf_calls += 1;
+            self.spot.count(spot::Count::Leaf, 1);
             let first = args.stack.first().copied().unwrap_or(0);
             Ok(crate::leaf::run(&self.mem(), leaf, args.ecx, first))
         } else if let Some(target) = self
@@ -2045,6 +2192,7 @@ impl Exec {
         {
             // `*out = target(a)`: the call, then the store (m5-wp5e)
             self.stats.leaf_calls += 1;
+            self.spot.count(spot::Count::Leaf, 1);
             let a = args.stack.first().copied().unwrap_or(0);
             let out = args.stack.get(1).copied().unwrap_or(0);
             let inner = Args {
@@ -2062,16 +2210,114 @@ impl Exec {
         // callers (ports, `_initterm`) can't all carry a `Result`, so every
         // level unwinds with `Stopped`.
         match r {
-            Err(e) if !matches!(e, Error::Stopped) => {
-                let eip = match &e {
-                    Error::Unported { addr, .. } => *addr,
-                    _ => self.reg(RegisterX86::EIP).unwrap_or(0),
-                };
-                self.end(Stop::Failed(e.to_string(), eip));
-                Err(Error::Stopped)
-            }
+            Err(e) => Err(self.fail_call(&e)),
             r => r,
         }
+    }
+
+    /// Ends the thread for the failure `e` of a call (a stop that is
+    /// already in place stays); what the call returns: [`Error::Stopped`].
+    #[cold]
+    #[inline(never)]
+    fn fail_call(&mut self, e: &Error) -> Error {
+        if !matches!(e, Error::Stopped) {
+            let eip = match e {
+                Error::Unported { addr, .. } => *addr,
+                _ => self.reg(RegisterX86::EIP).unwrap_or(0),
+            };
+            self.end(Stop::Failed(e.to_string(), eip));
+        }
+        Error::Stopped
+    }
+
+    /// The common call in one piece: `addr` is a `ported!` port, called
+    /// through the router (`Router::call`: the thread's router and view
+    /// are this executor's already) with its words in `args` (no slots).
+    /// What [`Exec::call_in`] does for that case, without the cases the
+    /// rest of it serves. `None` when it is another case (nothing was
+    /// done: `call_in` takes it). A call that fails or finds the thread
+    /// halted unwinds the caller ([`halted`]), as `Router::call` does for
+    /// `call_in`'s `Err`.
+    #[inline]
+    fn call_routed(&mut self, addr: u32, args: &Args) -> Option<Ret> {
+        #[cfg(test)]
+        if self.reference {
+            return None;
+        }
+        if args.slots != 0 || !watch_list().is_empty() {
+            return None;
+        }
+        let (entry, id) = self.shared.table.get_numbered(addr)?;
+        let (port, name) = (entry.port, entry.name);
+        let Port::Routed(f) = port else {
+            return None;
+        };
+        if self.halted() {
+            return None;
+        }
+        self.spot.count(spot::Count::Call, 1);
+        self.spot.count(spot::Count::PortRouted, 1);
+        self.stats.ports.hit(id, addr);
+        let esp = self.reg(RegisterX86::ESP).ok();
+        self.spot.enter(spot::Kind::Port, addr, esp.unwrap_or(0));
+        let frames = self.frames.len();
+        let ret = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args))) {
+            Ok(ret) => ret,
+            Err(p) => self.routed_unwound(name, &*p, esp),
+        };
+        if self.frames.len() > frames {
+            self.frames.truncate(frames);
+            if let Some(esp) = esp {
+                let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
+            }
+        }
+        let failed = self.slots_error.take();
+        self.spot.leave();
+        if failed.is_some() {
+            // (as `call_in`'s `ret?` leaves it: the call fails, the thread
+            // is not stopped, and the caller unwinds)
+            halted()
+        }
+        if self.halted() {
+            halted()
+        }
+        Some(ret)
+    }
+
+    /// Where a call to `addr` (no port's address) goes: the address after
+    /// its thunks, the port there and its number, or the import stub's
+    /// index. The first call of an address works it out
+    /// ([`Shared::resolve_call`], the table and the stubs); the later ones
+    /// read it back.
+    fn resolve(&mut self, addr: u32) -> (u32, Option<(Entry, u32)>, Option<usize>) {
+        #[cfg(test)]
+        let cached = !self.reference;
+        #[cfg(not(test))]
+        let cached = true;
+        if cached && let Some(&r) = self.resolved.get(&addr) {
+            return match r {
+                Resolved::Port { to, entry, id } => (to, Some((entry, id)), None),
+                Resolved::Import { to, i } => (to, None, Some(i)),
+            };
+        }
+        let to = self.shared.resolve_call(addr);
+        let port = self.shared.table.get_numbered(to).map(|(&e, id)| (e, id));
+        let stub = if port.is_some() {
+            None
+        } else {
+            self.shared.stubs.get(&to).copied()
+        };
+        // (only these two are fixed: a trap is placed later, a leaf is
+        // read from memory)
+        let found = match (port, stub) {
+            (Some((entry, id)), _) => Some(Resolved::Port { to, entry, id }),
+            (None, Some(i)) => Some(Resolved::Import { to, i }),
+            _ => None,
+        };
+        if cached && let Some(r) = found {
+            self.resolved.insert(addr, r);
+        }
+        (to, port, stub)
     }
 
     /// Calls the original a wrapping port replaced (`Table::wrap`): the
@@ -2084,7 +2330,9 @@ impl Exec {
     /// thread.
     pub fn call_original(&mut self, addr: u32, conv: Conv, args: &Args) -> Result<Ret> {
         if let Some(entry) = self.shared.table.wrapped_port(addr).copied() {
-            *self.stats.ports.entry(addr).or_default() += 1;
+            self.stats.ports.add(addr, 1);
+            self.spot.count(spot::Count::Call, 1);
+            self.spot.count(port_count(entry.port), 1);
             let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
             self.spot.enter(spot::Kind::Port, addr, esp);
             let ret = if args.slots == 0 && matches!(entry.port, Port::Routed(_)) {
@@ -2204,17 +2452,42 @@ impl Exec {
         self.shared.spot_chain(&self.spot)
     }
 
+    /// `words` as call arguments, in a buffer kept from an earlier call
+    /// (a `to_vec` was an allocation and a release at every call).
+    fn word_args(&mut self, words: &[u32]) -> Args {
+        #[cfg(test)]
+        if self.reference {
+            return Args {
+                stack: words.to_vec(),
+                ..Args::default()
+            };
+        }
+        let mut stack = self.spare_words.pop().unwrap_or_default();
+        stack.clear();
+        stack.extend_from_slice(words);
+        Args {
+            stack,
+            ..Args::default()
+        }
+    }
+
+    /// Keeps `args`' buffer for [`Exec::word_args`].
+    fn keep_words(&mut self, args: Args) {
+        if self.spare_words.len() < SPARE_WORDS {
+            self.spare_words.push(args.stack);
+        }
+    }
+
     /// [`Exec::call`] for a cdecl function of word arguments, returning
     /// `eax`.
     ///
     /// # Errors
     /// As [`Exec::call`].
     pub fn call_cdecl(&mut self, addr: u32, words: &[u32]) -> Result<u32> {
-        let args = Args {
-            stack: words.to_vec(),
-            ..Args::default()
-        };
-        Ok(self.call(addr, Conv::Cdecl, &args)?.eax)
+        let args = self.word_args(words);
+        let ret = self.call(addr, Conv::Cdecl, &args);
+        self.keep_words(args);
+        Ok(ret?.eax)
     }
 
     /// [`Exec::call`] for a stdcall function of word arguments, returning
@@ -2223,11 +2496,10 @@ impl Exec {
     /// # Errors
     /// As [`Exec::call`].
     pub fn call_stdcall(&mut self, addr: u32, words: &[u32]) -> Result<u32> {
-        let args = Args {
-            stack: words.to_vec(),
-            ..Args::default()
-        };
-        Ok(self.call(addr, Conv::Stdcall, &args)?.eax)
+        let args = self.word_args(words);
+        let ret = self.call(addr, Conv::Stdcall, &args);
+        self.keep_words(args);
+        Ok(ret?.eax)
     }
 
     #[cfg(feature = "dev-unicorn")]
@@ -2504,7 +2776,7 @@ impl Exec {
     #[cfg(feature = "dev-unicorn")]
     fn enter_port(&mut self, at: u32) -> Result<u32> {
         let entry = *self.shared.table.get(at).ok_or(Error::Interrupt(3, at))?;
-        *self.stats.ports.entry(at).or_default() += 1;
+        self.stats.ports.add(at, 1);
         let args = self.entry_args(entry.words)?;
         let saved = self.save_regs()?;
         self.spot.enter(spot::Kind::Port, at, args.slots - 4);
@@ -2533,11 +2805,21 @@ impl Exec {
     /// ([`Halted`]), which ends here; the caller then sees the stop as for
     /// any other call.
     fn run_port(&mut self, entry: Entry, args: &Args) -> Ret {
+        let esp = self.reg(RegisterX86::ESP).ok();
+        self.run_port_at(entry, args, esp, false)
+    }
+
+    /// [`Exec::run_port`] for a caller that has read `esp` already (the
+    /// emulator's now, `None` when it could not be read).
+    ///
+    /// `in_router`: the thread's router is this executor already, with
+    /// its view ([`Exec::call_in`]).
+    fn run_port_at(&mut self, entry: Entry, args: &Args, esp: Option<u32>, in_router: bool) -> Ret {
         let watched = watched(entry.name);
         if watched {
             self.watch_note(entry.name, "enter");
         }
-        let ret = self.run_port_inner(entry, args);
+        let ret = self.run_port_inner(entry, args, esp, in_router);
         if watched {
             self.watch_note(entry.name, "leave");
         }
@@ -2561,9 +2843,16 @@ impl Exec {
         ));
     }
 
-    fn run_port_inner(&mut self, entry: Entry, args: &Args) -> Ret {
+    fn run_port_inner(
+        &mut self,
+        entry: Entry,
+        args: &Args,
+        esp: Option<u32>,
+        in_router: bool,
+    ) -> Ret {
+        #[cfg(test)]
+        let in_router = in_router && !self.reference;
         let frames = self.frames.len();
-        let esp = self.uc.reg_read(RegisterX86::ESP).ok();
         let ret = match entry.port {
             Port::Exec(f) => f(self, args),
             Port::Chain(i) => {
@@ -2575,47 +2864,93 @@ impl Exec {
                 .call(self, args)
             }
             Port::Routed(f) => {
-                let me: &mut dyn ffx_bridge::route::Router = self;
-                // SAFETY: the executor outlives the guard, and while it is
-                // set the port reaches the executor only through it.
-                let router = unsafe { ffx_bridge::route::enter(std::ptr::NonNull::from(me)) };
+                // (the arena in place for the port's scalar reads and
+                // writes; the rest still come through the router)
+                // (not again when the call came through the router: the
+                // thread's router and view are this executor's already)
+                let router = (!in_router).then(|| {
+                    let view = Some(self.shared.arena.view());
+                    let me: &mut dyn ffx_bridge::route::Router = self;
+                    // SAFETY: the executor outlives the guard, and while it
+                    // is set the port reaches the executor only through it.
+                    unsafe { ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view) }
+                });
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args)));
                 drop(router);
                 match r {
                     Ok(ret) => ret,
-                    Err(p) if p.is::<Halted>() => Ret::VOID,
-                    Err(p) => {
-                        let why = p
-                            .downcast_ref::<&str>()
-                            .map(ToString::to_string)
-                            .or_else(|| p.downcast_ref::<String>().cloned())
-                            .unwrap_or_default();
-                        let at = self.reg(RegisterX86::EIP).unwrap_or(0);
-                        self.end(Stop::Failed(
-                            format!("port {} panicked: {why}", entry.name),
-                            at,
-                        ));
-                        Ret::VOID
-                    }
+                    Err(p) => self.routed_unwound(entry.name, &*p, esp),
                 }
             }
         };
         if self.frames.len() > frames {
             self.frames.truncate(frames);
             if let Some(esp) = esp {
-                let _ = self.uc.reg_write(RegisterX86::ESP, esp);
+                let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
             }
         }
         ret
     }
 
-    /// [`Exec::run_port`] for a call from Rust (`args.slots` 0): the words
-    /// are written to the game stack below the current frame first, as a
-    /// caller in the game would have pushed them, so a shim that reads its
-    /// caller's argument slots (a varargs `printf` reads its `va_list`
-    /// there) finds them in the arena.
+    /// What a routed port that unwound leaves: `esp` back where the call
+    /// found it (a shim that had its words on the game stack,
+    /// `with_slots`, left it below them), and the stop when it panicked
+    /// (the unwind of a halted thread, [`Halted`], is no panic).
+    #[cold]
+    #[inline(never)]
+    fn routed_unwound(
+        &mut self,
+        name: &str,
+        p: &(dyn std::any::Any + Send),
+        esp: Option<u32>,
+    ) -> Ret {
+        if let Some(esp) = esp {
+            let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
+        }
+        if p.is::<Halted>() {
+            return Ret::VOID;
+        }
+        let why = p
+            .downcast_ref::<&str>()
+            .map(ToString::to_string)
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let at = self.reg(RegisterX86::EIP).unwrap_or(0);
+        self.end(Stop::Failed(format!("port {name} panicked: {why}"), at));
+        Ret::VOID
+    }
+
+    /// [`Exec::run_port`] of a `ported!` port for a call from Rust
+    /// (`args.slots` 0). A shim that reads its caller's argument slots (a
+    /// varargs `printf` reads its `va_list` there) must find the words in
+    /// the arena, as a caller in the game would have pushed them: such a
+    /// shim (`ported!`'s `; slots`) asks for them itself
+    /// ([`ffx_bridge::route::Router::with_slots`], which is
+    /// [`Exec::on_game_stack`]), so the other ports, which can't see the
+    /// game stack, run on the words as they are. Before, every port got
+    /// them written there at every call.
+    ///
+    /// # Errors
+    /// When the words don't fit the game stack (the shim did not run).
     fn run_port_from_rust(&mut self, entry: Entry, args: &Args) -> Result<Ret> {
-        self.on_game_stack(args, |e, a| e.run_port(entry, a))
+        let esp = self.reg(RegisterX86::ESP).ok();
+        self.run_port_from_rust_at(entry, args, esp, false)
+    }
+
+    /// [`Exec::run_port_from_rust`] with `esp` read already.
+    fn run_port_from_rust_at(
+        &mut self,
+        entry: Entry,
+        args: &Args,
+        esp: Option<u32>,
+        in_router: bool,
+    ) -> Result<Ret> {
+        #[cfg(test)]
+        if self.reference {
+            return self.on_game_stack(args, |e, a| e.run_port(entry, a));
+        }
+        let ret = self.run_port_at(entry, args, esp, in_router);
+        self.slots_error.take().map_or(Ok(ret), Err)
     }
 
     /// Runs `run` with `args`' words on the game stack below the current
@@ -2637,6 +2972,52 @@ impl Exec {
         if base < self.stack.0 + 0x1000 {
             return Err(Error::StackOverflow(base));
         }
+        self.spot.count(spot::Count::OnStack, 1);
+        self.spot.count(spot::Count::StackWords, u64::from(words));
+        #[cfg(test)]
+        if self.reference {
+            return self.on_game_stack_reference(args, esp, base, run);
+        }
+        // one mapped check for all the words; a stack that isn't mapped
+        // there gets them word by word, each bad access counted
+        if !self.shared.arena.write_words(base, &args.stack) {
+            let mut mem = self.mem();
+            for (i, &w) in (0u32..).zip(&args.stack) {
+                ffx_bridge::Mem::write(&mut mem, base + 4 * i, w);
+            }
+        }
+        // the return address's word, as for a call from the game
+        ffx_bridge::Mem::write(&mut self.mem(), base - 4, self.sentinel);
+        self.uc.reg_write(RegisterX86::ESP, u64::from(base - 4))?;
+        // the arguments with `slots`, their words in a kept buffer (a
+        // clone here was an allocation and a release at every call)
+        let mut stack = self.spare_words.pop().unwrap_or_default();
+        stack.clear();
+        stack.extend_from_slice(&args.stack);
+        let on_stack = Args {
+            ecx: args.ecx,
+            edx: args.edx,
+            stack,
+            slots: base,
+        };
+        let ret = run(self, &on_stack);
+        if self.spare_words.len() < SPARE_WORDS {
+            self.spare_words.push(on_stack.stack);
+        }
+        self.uc.reg_write(RegisterX86::ESP, u64::from(esp))?;
+        Ok(ret)
+    }
+
+    /// [`Exec::on_game_stack`]'s writes and call as they were before the
+    /// fast path: each word its own checked write, the arguments cloned.
+    #[cfg(test)]
+    fn on_game_stack_reference<R>(
+        &mut self,
+        args: &Args,
+        esp: u32,
+        base: u32,
+        run: impl FnOnce(&mut Self, &Args) -> R,
+    ) -> Result<R> {
         let mut mem = self.mem();
         for (i, &w) in (0u32..).zip(&args.stack) {
             ffx_bridge::Mem::write(&mut mem, base + 4 * i, w);
@@ -2944,18 +3325,42 @@ impl Exec {
     }
 
     fn run_import(&mut self, i: usize, args: &Args) -> Result<Ret> {
-        // (no clone of the binding and no new name string per call: the
-        // C runtime's memcpy alone is called millions of times; m5-perf1)
+        // (no clone of the binding, no name and no hash lookup per call:
+        // the C runtime's memcpy alone is called millions of times;
+        // m5-perf1)
+        #[cfg(test)]
+        if self.reference {
+            return self.run_import_reference(i, args);
+        }
+        let Some(fast) = self.shared.import_fast.get(i) else {
+            return Err(Error::Interrupt(3, 0));
+        };
+        let (run, count) = (fast.run, fast.count);
+        self.stats.imports.hit(count);
+        if self.shared.any_stop_at.load(Ordering::Acquire)
+            && let Some(b) = self.shared.imports.bound(i)
+            && self
+                .shared
+                .stop_at
+                .read()
+                .is_ok_and(|s| s.contains(&b.name))
+        {
+            let name = b.name.clone();
+            self.end(Stop::Milestone(name));
+            return Err(Error::Stopped);
+        }
+        self.run_bound(i, run, args)
+    }
+
+    /// [`Exec::run_import`] as it was before the call path's tables: the
+    /// binding from the hash map, the count by name.
+    #[cfg(test)]
+    fn run_import_reference(&mut self, i: usize, args: &Args) -> Result<Ret> {
         let Some(b) = self.shared.imports.bound(i) else {
             return Err(Error::Interrupt(3, 0));
         };
         let run = b.run;
-        match self.stats.imports.get_mut(b.name.as_str()) {
-            Some(n) => *n += 1,
-            None => {
-                self.stats.imports.insert(b.name.clone(), 1);
-            }
-        }
+        self.stats.imports.add(&b.name, 1);
         if self.shared.any_stop_at.load(Ordering::Acquire)
             && self
                 .shared
@@ -2967,6 +3372,11 @@ impl Exec {
             self.end(Stop::Milestone(name));
             return Err(Error::Stopped);
         }
+        self.run_bound(i, run, args)
+    }
+
+    /// Runs import `i`'s Rust side `run` (`None`: it has none).
+    fn run_bound(&mut self, i: usize, run: Option<ImportFn>, args: &Args) -> Result<Ret> {
         match run {
             Some(f) => {
                 let ret = f(self, args);
@@ -3313,10 +3723,11 @@ impl Exec {
     /// `ResumeThread`: starts a thread created suspended; the previous
     /// suspend count (1 if it was waiting, else 0).
     pub fn resume_thread(&mut self, handle: u32) -> u32 {
-        let waiting = self.shared.threads.lock().is_ok_and(|t| {
-            t.iter()
-                .any(|i| i.handle == handle && !i.started && i.outcome.is_none())
-        });
+        let waiting = self
+            .shared
+            .threads
+            .lock()
+            .is_ok_and(|t| waits_for_resume(&t, handle));
         if waiting {
             start_thread(&self.shared, handle);
             1
@@ -3426,6 +3837,7 @@ fn start_thread(shared: &Arc<Shared>, handle: u32) {
 
 fn thread_main(shared: &Arc<Shared>, handle: u32, id: u32, entry: u32, param: u32) {
     crate::sample::thread_started(id);
+    crate::perf::thread_started(id);
     let mut ex = match Exec::on_thread(Arc::clone(shared), id, THREAD_STACK_SIZE) {
         Ok(e) => e,
         Err(e) => {
@@ -3563,13 +3975,45 @@ const WATCH_NOTES: u32 = 20_000;
 /// the time ([`Exec::watch_note`]), to see which threads run what in
 /// which order (the cloth jobs against the cloth copies, docs/host.md).
 fn watched(name: &str) -> bool {
+    let w = watch_list();
+    !w.is_empty() && w.iter().any(|n| n == name)
+}
+
+/// The ports `FFX_HOST_WATCH` names (none: nearly always).
+fn watch_list() -> &'static [String] {
     static WATCH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let w = WATCH.get_or_init(|| {
+    WATCH.get_or_init(|| {
         std::env::var("FFX_HOST_WATCH")
             .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
             .unwrap_or_default()
-    });
-    !w.is_empty() && w.iter().any(|n| n == name)
+    })
+}
+
+/// Whether the thread with `handle` was created suspended and still
+/// waits for [`Exec::resume_thread`]. Newest first: the list only grows,
+/// and the thread a game resumes is the one it made last; handles are
+/// unique.
+fn waits_for_resume(threads: &[ThreadInfo], handle: u32) -> bool {
+    threads
+        .iter()
+        .rev()
+        .find(|i| i.handle == handle)
+        .is_some_and(|i| !i.started && i.outcome.is_none())
+}
+
+/// Zeros for a frame to be cleared from ([`ffx_bridge::route::Router::frame_alloc`]).
+static ZEROS: [u8; 4096] = [0; 4096];
+
+/// How many word buffers an executor keeps ([`Exec::on_game_stack`]).
+const SPARE_WORDS: usize = 32;
+
+/// Which counter a call to a port of this kind adds to.
+const fn port_count(port: Port) -> spot::Count {
+    match port {
+        Port::Routed(_) => spot::Count::PortRouted,
+        Port::Exec(_) => spot::Count::PortExec,
+        Port::Chain(_) => spot::Count::PortChain,
+    }
 }
 
 /// The payload [`Exec::run_port`] catches: the thread was halted while a
@@ -3586,6 +4030,10 @@ pub(crate) fn halted() -> ! {
 /// (`ffx_bridge::route`): calls through [`Exec::call`] (the table, the
 /// imports, Unicorn), memory from the arena, scratch and frames inside it.
 impl ffx_bridge::route::Router for Exec {
+    fn logical_client_point(&mut self, hwnd: u32, screen: (i32, i32)) -> Option<(i32, i32)> {
+        crate::window::logical_client_point(hwnd, screen)
+    }
+
     fn call(
         &mut self,
         addr: u32,
@@ -3594,6 +4042,7 @@ impl ffx_bridge::route::Router for Exec {
         float: ffx_bridge::route::Float,
     ) -> ffx_bridge::route::Raw {
         use ffx_bridge::route::{Float, Raw};
+        self.spot.count(spot::Count::Route, 1);
         // (Exec::call resolves thunks itself; the emulator's check below
         // needs the target)
         #[cfg(feature = "dev-unicorn")]
@@ -3605,8 +4054,16 @@ impl ffx_bridge::route::Router for Exec {
             && !(self.shared.image.is_code(addr)
                 && (crate::leaf::decode(&self.mem(), addr).is_some()
                     || crate::leaf::store_wrapper(&self.mem(), addr).is_some()));
-        let Ok(ret) = Exec::call(self, addr, conv, args) else {
-            halted()
+        // (a caller that did not come through the thread's router, a test
+        // calling this directly, has the port enter it: `in_router` only
+        // when this executor is the entered one)
+        let in_router = ffx_bridge::route::is_entered(std::ptr::from_ref::<Self>(self).cast());
+        let ret = match in_router.then(|| self.call_routed(addr, args)).flatten() {
+            Some(ret) => ret,
+            None => match Exec::call_in(self, addr, conv, args, in_router) {
+                Ok(ret) => ret,
+                Err(_) => halted(),
+            },
         };
         let st0 = match (float, ret.st0) {
             (Float::None, _) => 0.0,
@@ -3630,6 +4087,7 @@ impl ffx_bridge::route::Router for Exec {
 
     fn call_x87(&mut self, addr: u32, st: &[f64], float: ffx_bridge::route::Float) -> f64 {
         use ffx_bridge::route::Float;
+        self.spot.count(spot::Count::X87, 1);
         // an intrinsic with a Rust side (through its thunk or its slot's
         // stub): no emulator
         let target = self.shared.thunk(addr).unwrap_or(addr);
@@ -3648,10 +4106,14 @@ impl ffx_bridge::route::Router for Exec {
     }
 
     fn read_bytes(&mut self, addr: u32, out: &mut [u8]) {
+        self.spot.count(spot::Count::Read, 1);
+        self.spot.count(spot::Count::ReadBytes, out.len() as u64);
         self.shared.arena.read_bytes(addr, out);
     }
 
     fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+        self.spot.count(spot::Count::Write, 1);
+        self.spot.count(spot::Count::WriteBytes, data.len() as u64);
         self.shared.arena.write_bytes(addr, data);
     }
 
@@ -3676,8 +4138,21 @@ impl ffx_bridge::route::Router for Exec {
         if at < self.stack.0 + 0x1000 || at > esp {
             return 0;
         }
-        let mut mem = self.mem();
-        ffx_bridge::Mem::write_bytes(&mut mem, at, &vec![0; (esp - at) as usize]);
+        self.spot.count(spot::Count::Frame, 1);
+        let len = (esp - at) as usize;
+        // the zeros from a static block (a `vec![0; len]` was an
+        // allocation and a release at every frame); a frame over the
+        // block, which no port makes, as before
+        #[cfg(test)]
+        let in_place = !self.reference && len <= ZEROS.len();
+        #[cfg(not(test))]
+        let in_place = len <= ZEROS.len();
+        if in_place {
+            self.shared.arena.write_bytes(at, &ZEROS[..len]);
+        } else {
+            let mut mem = self.mem();
+            ffx_bridge::Mem::write_bytes(&mut mem, at, &vec![0; len]);
+        }
         if self.uc.reg_write(RegisterX86::ESP, u64::from(at)).is_err() {
             return 0;
         }
@@ -3695,6 +4170,36 @@ impl ffx_bridge::route::Router for Exec {
                 break;
             }
         }
+    }
+
+    fn with_slots(&mut self, args: &Args, run: fn(&Args) -> Ret) -> Option<Ret> {
+        // the shim reaches the executor again through the router's
+        // pointer (a call, a memory access): one made here from the borrow
+        // `on_game_stack` lends, so no other `&mut` to the executor is
+        // live under it; the guard restores the entering port's pointer
+        // before `on_game_stack` goes on
+        let on_stack = |e: &mut Self, on_stack: &Args| {
+            let view = Some(e.shared.arena.view());
+            let me: &mut dyn ffx_bridge::route::Router = e;
+            // SAFETY: the executor outlives the guard, and while it is set
+            // the shim reaches the executor only through it.
+            let _router =
+                unsafe { ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view) };
+            run(on_stack)
+        };
+        match self.on_game_stack(args, on_stack) {
+            Ok(ret) => Some(ret),
+            // no room for the words: the shim does not run, and the call
+            // that entered it fails (`Exec::run_port_from_rust`)
+            Err(e) => {
+                self.slots_error = Some(e);
+                Some(Ret::VOID)
+            }
+        }
+    }
+
+    fn mem_view(&self) -> Option<ffx_bridge::route::MemView> {
+        Some(self.shared.arena.view())
     }
 }
 

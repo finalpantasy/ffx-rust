@@ -1,0 +1,28 @@
+# Game fixes. Each one corrects a defect in the original game, and every one is
+# on by default. ffx-rust reads the file at the start of a game: a change made
+# in the F8 window applies from your next game. A newer ffx-rust replaces only
+# settings.default.toml. The player's values are in settings.toml beside the
+# mods' other settings; FFX_FIXES overrides both (docs/fixes.md).
+
+# @label Game fixes
+[fixes]
+# The Farplane's background movie plays.
+# @label Farplane video
+# @restart
+farplane-video = true
+# An action with more than 16 hits no longer writes past the damage results.
+# @label Battle actions over 16 hits
+# @restart
+battle-over-16-hits = true
+# Controller rumble strength is graded instead of wrapping.
+# @label Graded rumble
+# @restart
+rumble-graded = true
+# The window has the right pixel size on a scaled display.
+# @label DPI aware window
+# @restart
+dpi-aware = true
+# The display stays awake during play, as the game asks.
+# @label Keep the display awake
+# @restart
+keep-display-awake = true

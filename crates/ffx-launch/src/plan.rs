@@ -193,8 +193,9 @@ pub struct Launch {
 /// `ffx-rust.exe`'s command line on `game`: the game folder, the documents
 /// folder `FFX.exe` would use (`SHGetFolderPathW(CSIDL_PERSONAL)`: the
 /// settings and saves under `Square Enix\FINAL FANTASY X&X-2 HD
-/// Remaster`, shared with the original), no time limit; `SteamAppId`
-/// when Steam didn't start us. `env` reads the launcher's environment.
+/// Remaster`, shared with the original), and no time limit. The child
+/// loads enabled mods by default, with `SteamAppId` when Steam didn't
+/// start us. `env` reads the launcher's environment.
 ///
 /// # Errors
 /// No `ffx-rust.exe` beside the launcher, no documents folder, or a game
@@ -212,7 +213,7 @@ pub fn rust_launch(
     check_game(game)?;
     let documents = documents.ok_or(Problem::NoDocuments)?;
     let set = |k: &str| env(k).is_some_and(|v| !v.is_empty());
-    let mut vars = Vec::new();
+    let mut vars = vec![("FFX_LAUNCH_DEFAULT_MODS".into(), "1".into())];
     if !set("SteamAppId") {
         vars.push(("SteamAppId".into(), STEAM_APP_ID.into()));
     }
@@ -536,7 +537,13 @@ mod tests {
         );
         assert_eq!(r.cwd, g);
         assert_eq!(r.log, l.join(LOG));
-        assert_eq!(r.env, vec![("SteamAppId".into(), STEAM_APP_ID.into())]);
+        assert_eq!(
+            r.env,
+            vec![
+                ("FFX_LAUNCH_DEFAULT_MODS".into(), "1".into()),
+                ("SteamAppId".into(), STEAM_APP_ID.into()),
+            ]
+        );
         assert_eq!(r.warnings, Vec::new());
         // the budget parses as ffx-rust's does
         assert!(PLAY_BUDGET.parse::<f64>().is_ok_and(|s| s >= 86_400.0));
@@ -551,11 +558,11 @@ mod tests {
         touch(&t.0.join(STEAM_DLL));
         let env = |k: &str| (k == "SteamAppId").then(|| OsString::from("359870"));
         let r = rust_launch(&g, &t.0, Some(&t.0), env).expect("launch");
-        assert!(r.env.is_empty(), "{:?}", r.env);
+        assert_eq!(r.env, vec![("FFX_LAUNCH_DEFAULT_MODS".into(), "1".into())]);
         // an empty one is not set
         let env = |k: &str| (k == "SteamAppId").then(OsString::new);
         let r = rust_launch(&g, &t.0, Some(&t.0), env).expect("launch");
-        assert_eq!(r.env.len(), 1);
+        assert_eq!(r.env.len(), 2);
     }
 
     #[test]

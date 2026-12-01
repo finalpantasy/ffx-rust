@@ -122,6 +122,14 @@ impl Com {
         p
     }
 
+    /// How many objects were ever made, and how many of them still hold
+    /// a reference (statistics: the harness's `heap`).
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        let live = self.objects.values().filter(|o| o.refs != 0).count();
+        (self.objects.len(), live)
+    }
+
     /// The object at `handle`.
     #[must_use]
     pub fn get(&self, handle: u32) -> Option<Object> {

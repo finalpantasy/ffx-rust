@@ -199,6 +199,18 @@ impl Arena {
         Err(Error::Map(from, size, "arena full".into()))
     }
 
+    /// The arena in place for the ports' memory ([`ffx_bridge::RawMem`]
+    /// under a router that hands this out): its base and its page bitmap.
+    #[must_use]
+    pub fn view(&self) -> ffx_bridge::route::MemView {
+        // SAFETY: the 4 GB reservation and the bitmap of all its pages
+        // (`PAGE_WORDS`) live as long as the arena, which every executor
+        // that hands the view out holds; a page is committed readable and
+        // writable before its bit is set (`Arena::map`) and never
+        // unmapped.
+        unsafe { ffx_bridge::route::MemView::new(self.base, self.pages.as_ptr()) }
+    }
+
     /// Whether `addr..addr + len` lies in mapped regions.
     #[must_use]
     #[inline]
@@ -216,6 +228,23 @@ impl Arena {
         (first..=last).all(|page| {
             self.pages[(page / 64) as usize].load(Ordering::Acquire) & (1 << (page % 64)) != 0
         })
+    }
+
+    /// Stores `words` at `addr` (little-endian, as the game's) when the
+    /// whole range is mapped: one check for them all. False, with nothing
+    /// written, when part of it is not (the caller's word-by-word writes
+    /// then count each bad access).
+    #[must_use]
+    pub fn write_words(&self, addr: u32, words: &[u32]) -> bool {
+        if !self.is_mapped(addr, 4 * words.len()) {
+            return false;
+        }
+        let dst = self.ptr(addr).cast::<[u8; 4]>();
+        for (i, w) in words.iter().enumerate() {
+            // SAFETY: inside mapped regions; `[u8; 4]` has alignment 1.
+            unsafe { dst.add(i).write(w.to_le_bytes()) }
+        }
+        true
     }
 
     /// Copies `data` into the arena at `addr` (no mapping check: the
@@ -278,6 +307,37 @@ impl Arena {
         // lives.
         self.is_mapped(addr, len as usize)
             .then(|| unsafe { std::slice::from_raw_parts(self.ptr(addr), len as usize) })
+    }
+
+    /// `memmove(dst, src, n)` inside game memory: no temporary (the
+    /// overlapping case as `memmove` has it). When either range is not
+    /// mapped, the read-then-write way: the unreadable part as zeros, each
+    /// bad access counted.
+    #[inline]
+    pub fn copy_within(&self, dst: u32, src: u32, n: u32) {
+        let len = n as usize;
+        if self.is_mapped(src, len) && self.is_mapped(dst, len) {
+            // SAFETY: both ranges inside mapped regions; `ptr::copy` is
+            // `memmove`.
+            unsafe { std::ptr::copy(self.ptr(src), self.ptr(dst), len) }
+        } else {
+            let mut buf = vec![0; len];
+            self.read_bytes(src, &mut buf);
+            self.write_bytes(dst, &buf);
+        }
+    }
+
+    /// `memset(addr, byte, n)` in game memory: no temporary. An unmapped
+    /// range counts one bad access, as [`Arena::write_bytes`].
+    #[inline]
+    pub fn fill_bytes(&self, addr: u32, byte: u8, n: u32) {
+        let len = n as usize;
+        if self.is_mapped(addr, len) {
+            // SAFETY: inside mapped regions.
+            unsafe { std::ptr::write_bytes(self.ptr(addr), byte, len) }
+        } else {
+            crate::log::bad_access(addr, len, true);
+        }
     }
 
     /// Writes game memory at `addr` ([`ArenaMem`]'s write).
@@ -613,5 +673,63 @@ mod tests {
         assert_eq!(w, [1, 2, 3, 4]);
         a.read_bytes(0x0040_2ffe, &mut w);
         assert_eq!(w, [0; 4], "an unmapped read is zeros");
+    }
+
+    #[test]
+    fn copy_within_and_fill_match_the_buffered_path() {
+        let a = Arena::new().unwrap();
+        a.map(0x0040_0000, 0x2000, "a").unwrap();
+        a.map(0x0040_3000, 0x1000, "b").unwrap();
+        let seed: Vec<u8> = (0..0x2000u32).map(|i| (i * 7 + i / 13) as u8).collect();
+        let reference = |mem: &mut Vec<u8>, dst: u32, src: u32, n: u32| {
+            let (d, s, n) = (
+                (dst - 0x0040_0000) as usize,
+                (src - 0x0040_0000) as usize,
+                n as usize,
+            );
+            let buf = mem[s..s + n].to_vec();
+            mem[d..d + n].copy_from_slice(&buf);
+        };
+        // (dst, src, n): forward and backward overlap, zero length, the
+        // last bytes of the region, one byte, disjoint
+        for (dst, src, n) in [
+            (0x0040_0010u32, 0x0040_0000u32, 0x100u32),
+            (0x0040_0000, 0x0040_0010, 0x100),
+            (0x0040_0001, 0x0040_0000, 0x1fff),
+            (0x0040_0500, 0x0040_0500, 0x80),
+            (0x0040_0800, 0x0040_0000, 0),
+            (0x0040_1ff8, 0x0040_0000, 8),
+            (0x0040_0000, 0x0040_1fff, 1),
+            (0x0040_1000, 0x0040_0000, 0x1000),
+            (0x0040_0003, 0x0040_0000, 5),
+        ] {
+            a.write_bytes(0x0040_0000, &seed);
+            let mut want = seed.clone();
+            reference(&mut want, dst, src, n);
+            a.copy_within(dst, src, n);
+            let mut got = vec![0; 0x2000];
+            a.read_bytes(0x0040_0000, &mut got);
+            assert_eq!(got, want, "copy {dst:#x} <- {src:#x} x {n:#x}");
+        }
+        // unmapped source: zeros land at the destination, as the buffered path
+        a.write_bytes(0x0040_0000, &seed);
+        a.copy_within(0x0040_0000, 0x0040_2000, 4);
+        let mut w = [9u8; 4];
+        a.read_bytes(0x0040_0000, &mut w);
+        assert_eq!(w, [0; 4]);
+        // unmapped destination: nothing else changes
+        a.copy_within(0x0040_2000, 0x0040_0010, 4);
+        // fill: whole, zero length, to the last byte
+        a.fill_bytes(0x0040_0100, 0xcd, 0x300);
+        a.fill_bytes(0x0040_0000, 0xee, 0);
+        a.fill_bytes(0x0040_1fff, 0x5a, 1);
+        a.fill_bytes(0x0040_1ffe, 0x77, 4); // runs off the region: nothing written
+        let mut got = vec![0; 0x2000];
+        a.read_bytes(0x0040_0000, &mut got);
+        let mut want = seed.clone();
+        want[..4].fill(0);
+        want[0x100..0x400].fill(0xcd);
+        want[0x1fff] = 0x5a;
+        assert_eq!(got, want);
     }
 }
