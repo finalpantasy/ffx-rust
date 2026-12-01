@@ -1,0 +1,35 @@
+# Spira VR settings. ffx-rust makes settings.toml from this file on the mod's
+# first start, in the mod's folder under the game's settings folder
+# (mods/yuta.spira-vr/settings.toml beside GameSetting.ini). In the game, F8
+# opens the mod window. A newer ffx-rust replaces only settings.default.toml.
+#
+# Keys in the game: F7 makes the way you look now the front (where the menus
+# are), Shift+F7 turns head look on and off. In the headset, the runtime's own
+# recentre (its menu) does what F7 does.
+
+# @label VR
+[vr]
+# Start in the headset when one is there. Off keeps the game on the monitor.
+# @label On
+# @restart
+enabled = true
+# Turn the game's camera with your head. Off shows the whole game on a screen
+# in front of you, as on a monitor.
+# @label Head look
+head_look = true
+# How far in front of you the menus are, in metres.
+# @label Menu distance
+# @range 0.8 6
+# @step 0.1
+# @restart
+ui_distance = 2.0
+# How much wider than the headset's view the world is drawn, in percent. More
+# hides the picture's edge when you turn your head fast (the game draws at most
+# 30 times a second without FPS unlock); less keeps it sharper.
+# @label Extra field of view
+# @range 0 60
+# @step 1
+margin = 15.0
+# A line in the corner: what the headset does, the frame rate.
+# @label Status line
+status = false

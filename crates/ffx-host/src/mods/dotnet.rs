@@ -152,6 +152,25 @@ pub struct Api {
         extern "C" fn(mod_id: *const u8, mod_len: usize, data: *const u8, len: usize),
     /// Whether the mod window (F8) is open: 1, else 0.
     pub overlay_open: extern "C" fn() -> i32,
+    /// Asks for VR (`crate::xr::request`) with the UI quad at `ui_distance`
+    /// metres: 0, or -1 when the device exists already (too late).
+    pub xr_request: extern "C" fn(ui_distance: f32) -> i32,
+    /// The session's state (`crate::xr::Status` as a number).
+    pub xr_status: extern "C" fn() -> i32,
+    /// The head's rotation relative to the player's forward, predicted for
+    /// the next frame's display: 4 floats (x, y, z, w; `OpenXR`'s axes) at
+    /// `out`.
+    pub xr_head: extern "C" fn(out: *mut f32),
+    /// The headset's extent (both eyes): 4 tangents (left, right, up,
+    /// down) at `out`, zeros before the session.
+    pub xr_eyes: extern "C" fn(out: *mut f32),
+    /// The frame's views (`crate::xr::set_view`): at `view` 12 floats, the
+    /// game's tangents, the drawn world's tangents (each left, right, up,
+    /// down) and the head's rotation it was drawn with (x, y, z, w);
+    /// `flat` 1 puts the whole frame on the UI quad.
+    pub xr_set_view: extern "C" fn(view: *const f32, flat: i32),
+    /// The player's forward becomes where the head looks now.
+    pub xr_recenter: extern "C" fn(),
 }
 
 /// What a frame hands the mods (`Callbacks::frame`).
@@ -370,6 +389,14 @@ extern "C" fn api_vsync(mode: i32) -> i32 {
 }
 
 extern "C" fn api_refresh_hz() -> u32 {
+    // in VR the headset's
+    if crate::xr::status() == crate::xr::Status::Running {
+        let hz = crate::xr::refresh_hz();
+        if hz > 1.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            return hz.round() as u32;
+        }
+    }
     let Some(shared) = SHARED.get() else {
         return 0;
     };
@@ -435,6 +462,66 @@ extern "C" fn api_settings_show(mod_id: *const u8, mod_len: usize, data: *const 
 
 extern "C" fn api_overlay_open() -> i32 {
     i32::from(crate::overlay::window_open())
+}
+
+extern "C" fn api_xr_request(ui_distance: f32) -> i32 {
+    let ui_distance = if ui_distance.is_finite() && ui_distance > 0.1 {
+        ui_distance
+    } else {
+        crate::xr::Request::default().ui_distance
+    };
+    if crate::xr::request(crate::xr::Request { ui_distance }) {
+        0
+    } else {
+        -1
+    }
+}
+
+extern "C" fn api_xr_status() -> i32 {
+    crate::xr::status() as i32
+}
+
+extern "C" fn api_xr_head(out: *mut f32) {
+    if out.is_null() {
+        return;
+    }
+    let q = crate::xr::head().0;
+    // SAFETY: the SDK passes room for 4 floats.
+    unsafe { std::ptr::copy_nonoverlapping(q.as_ptr(), out, 4) };
+}
+
+extern "C" fn api_xr_eyes(out: *mut f32) {
+    if out.is_null() {
+        return;
+    }
+    let t = crate::xr::eyes();
+    let v = [t.left, t.right, t.up, t.down];
+    // SAFETY: the SDK passes room for 4 floats.
+    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, 4) };
+}
+
+extern "C" fn api_xr_set_view(view: *const f32, flat: i32) {
+    if view.is_null() {
+        return;
+    }
+    // SAFETY: the SDK passes 12 floats.
+    let v = unsafe { std::slice::from_raw_parts(view, 12) };
+    let t = |i: usize| crate::xr::Tangents {
+        left: v[i],
+        right: v[i + 1],
+        up: v[i + 2],
+        down: v[i + 3],
+    };
+    crate::xr::set_view(crate::xr::FrameView {
+        game: t(0),
+        render: t(4),
+        head: crate::xr::Quat([v[8], v[9], v[10], v[11]]).normalized(),
+        flat: flat != 0,
+    });
+}
+
+extern "C" fn api_xr_recenter() {
+    crate::xr::recenter();
 }
 
 /// Before a frame is presented (`Renderer_PresentFlip`, the render
@@ -749,6 +836,12 @@ static API_TABLE: Api = Api {
     overlay_text: api_overlay_text,
     settings_show: api_settings_show,
     overlay_open: api_overlay_open,
+    xr_request: api_xr_request,
+    xr_status: api_xr_status,
+    xr_head: api_xr_head,
+    xr_eyes: api_xr_eyes,
+    xr_set_view: api_xr_set_view,
+    xr_recenter: api_xr_recenter,
 };
 
 /// The library `hostfxr` stays loaded for the process.

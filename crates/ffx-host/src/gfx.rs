@@ -42,6 +42,7 @@ use crate::table::{Args, Ret};
 mod composite;
 pub mod gate;
 pub mod overlay;
+pub mod split;
 pub mod trace;
 #[cfg(feature = "gfx-wgpu")]
 pub mod wgpu;
@@ -357,6 +358,9 @@ pub trait Backend: Send {
     fn query_data(&mut self, id: u32, out: &mut [u8]) -> u32;
     /// `Present(sync, flags)`.
     fn present(&mut self, sync: u32, flags: u32) -> u32;
+    /// VR (`crate::xr`): hands the frame's world and UI to the `OpenXR`
+    /// session before [`Backend::present`]. Only the wgpu back end has one.
+    fn xr_present(&mut self, _frame: &crate::xr::Frame) {}
     /// The back buffer's size, when the back end has a real one (the mods'
     /// overlay lays itself out on it).
     fn back_buffer_size(&self) -> Option<(u32, u32)> {
@@ -596,6 +600,8 @@ pub struct Gfx {
     composite: composite::Objects,
     /// The objects of the mods' overlay ([`overlay`]).
     overlay: overlay::Objects,
+    /// The world/UI split for VR ([`split`]).
+    split: split::Split,
     /// What gate captures need ([`Config::gate`]).
     gate: Option<gate::Store>,
     /// This frame's `CopyTexture`s that came from region copies and
@@ -774,8 +780,17 @@ impl Gfx {
     /// # Errors
     /// When the COM stub region can't be mapped.
     pub fn new(e: &Exec, config: Config, desc: SwapChainDesc, flags: u32) -> crate::Result<Self> {
+        // from here on a mod's request for VR comes too late
+        crate::xr::device_made();
         let backend: Box<dyn Backend> = match config.backend {
             Choice::Null => Box::new(Null::default()),
+            // VR runs on the wgpu back end's Vulkan (crate::xr): on Windows,
+            // a run that asked for it gets that instead of the D3D11 device
+            Choice::Default
+                if cfg!(all(windows, feature = "xr")) && crate::xr::requested().is_some() =>
+            {
+                wgpu_backend(crate::platform::get().gfx_window())
+            }
             Choice::Default => crate::platform::get().graphics(),
             Choice::Wgpu => wgpu_backend(crate::platform::get().gfx_window()),
         };
@@ -790,6 +805,16 @@ impl Gfx {
             },
             None => backend,
         };
+        // VR runs on the wgpu back end's Vulkan only (crate::xr)
+        if backend.name() != "wgpu" && crate::xr::status() == crate::xr::Status::Requested {
+            crate::xr::set_status(
+                crate::xr::Status::Unavailable,
+                &format!(
+                    "VR needs the wgpu back end (FFX_HOST_GFX=wgpu), not {}",
+                    backend.name()
+                ),
+            );
+        }
         let mut com = Com::new(e, method)?;
         let device = com.create(e, class::DEVICE);
         let context = com.create(e, class::CONTEXT);
@@ -824,6 +849,7 @@ impl Gfx {
             frame_sizes: vec![(0, 0, 0)],
             composite: composite::Objects::default(),
             overlay: overlay::Objects::default(),
+            split: split::Split::default(),
             gate,
             region_copies: Vec::new(),
             shots: trace::shots_from_env(),
@@ -863,7 +889,8 @@ impl Gfx {
     /// The back buffer as BGRA rows (`None` on the null device): the
     /// harness's screenshots between two `Present`s (`crate::harness`).
     pub fn back_buffer_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
-        self.backend.back_buffer_image()
+        // VR's split: what the window will show (`split`)
+        self.split_window_image()
     }
 
     /// The text log: one line per call (the first [`LOG_LINES`]).
@@ -1591,6 +1618,9 @@ impl Gfx {
     fn present(&mut self, e: &mut Exec, a: &[u32]) -> u32 {
         // the mods' overlay is part of the frame shown (off under the harness)
         self.draw_overlay();
+        // VR's split (crate::xr): the frame to the session, then the world
+        // under the UI for the window (nothing without the split)
+        self.split_present();
         let backend = &mut self.backend;
         crate::harness::on_present(|| backend.back_buffer_image());
         if let Some((dir, every)) = &self.shots
@@ -1749,6 +1779,7 @@ impl Gfx {
                 let n = self.com.release(this);
                 if n == 0 {
                     self.backend.release(this);
+                    self.split_released(this);
                     crate::input::release(this);
                     if let Some(v) = self.views.get(&this) {
                         let r = v.resource;
@@ -2221,7 +2252,9 @@ impl Gfx {
                 self.bound.blend = a[1];
                 self.bound.blend_factor = factor;
                 self.bound.sample_mask = a[3];
-                self.backend.op(&Op::Blend(a[1], factor, a[3]));
+                // in the UI of a split frame, its derived state
+                let blend = self.split_blend_for(a[1]);
+                self.backend.op(&Op::Blend(blend, factor, a[3]));
             }
             "OMSetDepthStencilState" => {
                 self.bound.depth = a[1];
@@ -2259,7 +2292,9 @@ impl Gfx {
                     p[i] = *w;
                 }
                 self.draw(e, kind, p);
+                self.split_before_draw();
                 self.backend.op(&Op::Draw(kind, p));
+                self.split_after_draw();
             }
             "ClearRenderTargetView" => {
                 let color = if a[2] == 0 {
@@ -2286,11 +2321,13 @@ impl Gfx {
             "CopyResource" => {
                 self.copy_contents(e, a[1], a[2]);
                 self.texture_copied(a[1], a[2]);
+                self.split_before_copy(a[2]);
                 self.backend.op(&Op::Copy(a[1], a[2]));
             }
             "CopySubresourceRegion" | "CopySubresourceRegion1" => {
                 let bx = read_box(&mem, a[8]);
                 self.region_copied(a[1], a[6]);
+                self.split_before_copy(a[6]);
                 self.backend.op(&Op::CopyRegion(
                     [a[1], a[2], a[3], a[4], a[5], a[6], a[7]],
                     bx,
@@ -2313,6 +2350,7 @@ impl Gfx {
             "GenerateMips" => self.backend.op(&Op::GenerateMips(a[1])),
             "ResolveSubresource" => {
                 self.region_copied(a[1], a[3]);
+                self.split_before_copy(a[3]);
                 self.backend
                     .op(&Op::Resolve([a[1], a[2], a[3], a[4], a[5]]));
             }

@@ -1,3 +1,5 @@
-# The mods every package ships, enabled (docs/mods.md): folders under mods/.
+# The mods every package ships (docs/mods.md): folders under mods/; each
+# mod.toml says whether it starts enabled (Spira VR doesn't).
 # tools/build-mods.py builds each into the package's mods/<id>.
 fps-unlock
+spira-vr

@@ -20,6 +20,12 @@ internal unsafe struct NativeApi {
     public delegate* unmanaged<byte*, nuint, byte*, nuint, void> OverlayText;
     public delegate* unmanaged<byte*, nuint, byte*, nuint, void> SettingsShow;
     public delegate* unmanaged<int> OverlayOpen;
+    public delegate* unmanaged<float, int> XrRequest;
+    public delegate* unmanaged<int> XrStatus;
+    public delegate* unmanaged<float*, void> XrHead;
+    public delegate* unmanaged<float*, void> XrEyes;
+    public delegate* unmanaged<float*, int, void> XrSetView;
+    public delegate* unmanaged<void> XrRecenter;
 }
 
 /// <summary>What a frame hands the mods (<c>FrameInfo</c> in dotnet.rs).</summary>
