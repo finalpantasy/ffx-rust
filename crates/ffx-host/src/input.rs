@@ -181,6 +181,32 @@ pub(crate) mod trace {
         });
     }
 
+    /// A game controller or other device arrived (`WM_DEVICECHANGE`); the
+    /// game's rescan follows. Each one is a new value, so the cap is the
+    /// limit.
+    pub fn device_arrival() {
+        static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        changed("device-arrival", n, || {
+            format!(
+                "a device arrived (WM_DEVICECHANGE #{}): the game rescans for pads",
+                n + 1
+            )
+        });
+    }
+
+    /// The outcome of asking Windows for device notifications.
+    pub fn device_notification(ok: bool) {
+        static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        changed("device-notify", n, || {
+            format!(
+                "RegisterDeviceNotification {}",
+                if ok { "ok" } else { "failed" }
+            )
+        });
+    }
+
     /// A key the game's window got as a message (`WM_KEYDOWN`), each virtual
     /// key noted the first time, 64 at most: the route the keys of the
     /// mod window and the window's own handling take, not the game's
@@ -837,6 +863,16 @@ mod tests {
         trace::keys(&state);
         trace::keys(&state);
         assert_eq!(said("keyboard key 0x2e down for the first time"), 1);
+    }
+
+    #[test]
+    fn a_device_arrival_is_noted() {
+        trace::device_arrival();
+        assert!(
+            crate::log::notes()
+                .iter()
+                .any(|n| n.contains("a device arrived (WM_DEVICECHANGE #"))
+        );
     }
 
     #[test]

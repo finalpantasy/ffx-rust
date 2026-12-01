@@ -1301,7 +1301,7 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
         "RegisterDeviceNotificationA",
         Conv::Stdcall,
         3,
-        new_handle,
+        crate::window::register_device_notification,
     ),
     (
         "USER32.dll",

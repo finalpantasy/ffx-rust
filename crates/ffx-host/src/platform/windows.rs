@@ -194,6 +194,12 @@ unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return 0;
             }
         }
+        // a device arrived: the game's rescan (`g_InputRescan`) reads only the
+        // event, so the pointer in lParam stays here
+        wm::WM_DEVICECHANGE if w == wm::DBT_DEVICEARRIVAL as WPARAM => {
+            crate::input::trace::device_arrival();
+            SENT.with(|q| q.borrow_mut().push_back([hwnd_u32(h), msg, w as u32, 0]));
+        }
         _ => {}
     }
     // SAFETY: the arguments Windows gave us.
@@ -452,6 +458,34 @@ impl Platform for WindowsPlatform {
     fn set_window_text(&self, window: u32, text: &[u8]) -> i32 {
         // SAFETY: a NUL-terminated string.
         unsafe { wm::SetWindowTextA(hwnd(window), text.as_ptr()) }
+    }
+
+    fn register_device_notification(&self, window: u32) {
+        // HID game controllers and the XUSB class (an Xbox-style pad is
+        // both); one registration each, kept for the life of the window
+        const CLASSES: [windows_sys::core::GUID; 2] = [
+            windows_sys::core::GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030),
+            windows_sys::core::GUID::from_u128(0xec87f1e3_c13b_4100_b5f7_8b84d54260cb),
+        ];
+        for class in CLASSES {
+            #[allow(clippy::cast_possible_truncation)] // a small struct
+            let filter = wm::DEV_BROADCAST_DEVICEINTERFACE_W {
+                dbcc_size: size_of::<wm::DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+                dbcc_devicetype: wm::DBT_DEVTYP_DEVICEINTERFACE,
+                dbcc_reserved: 0,
+                dbcc_classguid: class,
+                dbcc_name: [0],
+            };
+            // SAFETY: the game's window and a filter that lives through the call.
+            let h = unsafe {
+                wm::RegisterDeviceNotificationW(
+                    hwnd(window),
+                    (&raw const filter).cast(),
+                    wm::DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            };
+            crate::input::trace::device_notification(!h.is_null());
+        }
     }
 
     fn update_window(&self, window: u32) -> i32 {

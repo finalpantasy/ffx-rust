@@ -245,6 +245,11 @@ pub trait Platform: Send + Sync {
     fn set_window_text(&self, window: u32, text: &[u8]) -> i32;
     /// `UpdateWindow`.
     fn update_window(&self, window: u32) -> i32;
+    /// `RegisterDeviceNotificationA` for the game's window: a real window
+    /// hears of game controllers arriving (`WM_DEVICECHANGE`), so a pad
+    /// that wakes after the game started is found by its rescan. Nothing
+    /// to do without one.
+    fn register_device_notification(&self, _window: u32) {}
     /// `DestroyWindow`.
     fn destroy_window(&self, window: u32) -> i32;
     /// `SetParent(child, parent)` (the embedded mode's host window): the

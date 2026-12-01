@@ -20,6 +20,8 @@
 pub const WM_DESTROY: u32 = 0x0002;
 /// `WM_SIZE`.
 pub const WM_SIZE: u32 = 0x0005;
+/// `WM_DEVICECHANGE`.
+pub const WM_DEVICECHANGE: u32 = 0x0219;
 /// `WM_ACTIVATE`.
 pub const WM_ACTIVATE: u32 = 0x0006;
 /// `WM_SETFOCUS`.
@@ -51,7 +53,7 @@ pub const WM_MOUSEWHEEL: u32 = 0x020a;
 
 /// The sent messages the game's procedure gets (the Windows platform's
 /// `host_wndproc` queues exactly these).
-pub const GAME_SENT: [u32; 3] = [WM_SIZE, WM_ACTIVATE, WM_CLOSE];
+pub const GAME_SENT: [u32; 4] = [WM_SIZE, WM_ACTIVATE, WM_CLOSE, WM_DEVICECHANGE];
 
 /// One message: `WM_*`, `wParam`, `lParam`.
 pub type Words = [u32; 3];
