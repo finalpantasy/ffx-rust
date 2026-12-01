@@ -2030,15 +2030,17 @@ impl Exec {
                 (to, self.shared.table.get(to).copied())
             }
         };
-        let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
+        let esp_read = self.reg(RegisterX86::ESP);
+        let esp = esp_read.as_ref().copied().unwrap_or(0);
         let r = if let Some(entry) = port {
             *self.stats.ports.entry(addr).or_default() += 1;
             self.spot.count(port_count(entry.port), 1);
             self.spot.enter(spot::Kind::Port, addr, esp);
+            // (this `esp` is the one the port's run would read again)
             let ret = if args.slots == 0 && matches!(entry.port, Port::Routed(_)) {
-                self.run_port_from_rust(entry, args)
+                self.run_port_from_rust_at(entry, args, esp_read.ok())
             } else {
-                Ok(self.run_port(entry, args))
+                Ok(self.run_port_at(entry, args, esp_read.ok()))
             };
             self.spot.leave();
             let ret = ret?;
@@ -2594,11 +2596,18 @@ impl Exec {
     /// ([`Halted`]), which ends here; the caller then sees the stop as for
     /// any other call.
     fn run_port(&mut self, entry: Entry, args: &Args) -> Ret {
+        let esp = self.reg(RegisterX86::ESP).ok();
+        self.run_port_at(entry, args, esp)
+    }
+
+    /// [`Exec::run_port`] for a caller that has read `esp` already (the
+    /// emulator's now, `None` when it could not be read).
+    fn run_port_at(&mut self, entry: Entry, args: &Args, esp: Option<u32>) -> Ret {
         let watched = watched(entry.name);
         if watched {
             self.watch_note(entry.name, "enter");
         }
-        let ret = self.run_port_inner(entry, args);
+        let ret = self.run_port_inner(entry, args, esp);
         if watched {
             self.watch_note(entry.name, "leave");
         }
@@ -2622,9 +2631,8 @@ impl Exec {
         ));
     }
 
-    fn run_port_inner(&mut self, entry: Entry, args: &Args) -> Ret {
+    fn run_port_inner(&mut self, entry: Entry, args: &Args, esp: Option<u32>) -> Ret {
         let frames = self.frames.len();
-        let esp = self.uc.reg_read(RegisterX86::ESP).ok();
         let ret = match entry.port {
             Port::Exec(f) => f(self, args),
             Port::Chain(i) => {
@@ -2652,7 +2660,7 @@ impl Exec {
                 {
                     // an unwound shim that had its words on the game
                     // stack (`with_slots`) left `esp` below them
-                    let _ = self.uc.reg_write(RegisterX86::ESP, esp);
+                    let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
                 }
                 match r {
                     Ok(ret) => ret,
@@ -2676,7 +2684,7 @@ impl Exec {
         if self.frames.len() > frames {
             self.frames.truncate(frames);
             if let Some(esp) = esp {
-                let _ = self.uc.reg_write(RegisterX86::ESP, esp);
+                let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
             }
         }
         ret
@@ -2695,11 +2703,22 @@ impl Exec {
     /// # Errors
     /// When the words don't fit the game stack (the shim did not run).
     fn run_port_from_rust(&mut self, entry: Entry, args: &Args) -> Result<Ret> {
+        let esp = self.reg(RegisterX86::ESP).ok();
+        self.run_port_from_rust_at(entry, args, esp)
+    }
+
+    /// [`Exec::run_port_from_rust`] with `esp` read already.
+    fn run_port_from_rust_at(
+        &mut self,
+        entry: Entry,
+        args: &Args,
+        esp: Option<u32>,
+    ) -> Result<Ret> {
         #[cfg(test)]
         if self.reference {
             return self.on_game_stack(args, |e, a| e.run_port(entry, a));
         }
-        let ret = self.run_port(entry, args);
+        let ret = self.run_port_at(entry, args, esp);
         self.slots_error.take().map_or(Ok(ret), Err)
     }
 
