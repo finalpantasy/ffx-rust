@@ -287,7 +287,10 @@ mod bench {
     fn bench_call_and_memory_paths() {
         let mut e = boot(
             table(),
-            &[("KERNEL32.dll", "SetLastError"), ("KERNEL32.dll", "GetLastError")],
+            &[
+                ("KERNEL32.dll", "SetLastError"),
+                ("KERNEL32.dll", "GetLastError"),
+            ],
         );
         e.shared().add_trap(
             TRAP,
@@ -302,7 +305,10 @@ mod bench {
         // the imports are the Rust sides
         assert_eq!(e.call_cdecl(DRIVER, &[6, 1, set, 0]).unwrap(), 0);
         assert_eq!(e.call_stdcall(get, &[]).unwrap(), 0);
-        assert_eq!(e.call_cdecl(DRIVER, &[1, 4, LEAF, 0]).unwrap(), 1 + 2 + 3 + 4);
+        assert_eq!(
+            e.call_cdecl(DRIVER, &[1, 4, LEAF, 0]).unwrap(),
+            1 + 2 + 3 + 4
+        );
         let base = time(&mut e, 0, 4_000_000, 0);
         println!("bench loop_only {base:.2} ns");
         let calls: [(&str, u32, u32); 12] = [
@@ -381,6 +387,7 @@ mod diff {
     const SLOTS_HALT: u32 = TEXT + 0x4f0;
     const LEAF_AT: u32 = TEXT + 0x500;
     const MEM_CASE: u32 = TEXT + 0x510;
+    const SLOTS_NEST: u32 = TEXT + 0x520;
     /// Where the ports write (the data section).
     const OUT: u32 = DATA + 0x400;
     const TEXT_BUF: u32 = DATA + 0x800;
@@ -551,6 +558,37 @@ mod diff {
         Ret::eax(r)
     }
 
+    /// A slots shim that calls on with its words on the game stack: itself
+    /// (`a.stack[0]` deep), another slots shim and a plain port. Each
+    /// nested call takes and returns the executor's kept buffers under
+    /// this one's; its own words must be where they were after.
+    fn slots_nest(a: &Args) -> Ret {
+        if a.slots == 0
+            && let Some(r) = route::with_slots(a, slots_nest)
+        {
+            return r;
+        }
+        let _d = Deeper::new();
+        let read = |a: &Args| -> Vec<u32> {
+            let mut m = mem();
+            (0u32..)
+                .zip(&a.stack)
+                .map(|(i, _)| m.read(a.slots + 4 * i))
+                .collect()
+        };
+        let before = read(a);
+        let mut r = seen(SLOTS_NEST, a);
+        if a.stack[0] > 0 {
+            let w = [a.stack[0] - 1, a.stack[1].rotate_left(3) ^ r, 5, 6];
+            r ^= route::cdecl::<u32>(SLOTS_NEST, &w);
+        }
+        r ^= route::cdecl::<u32>(SLOTS, &[r, 2, 3]);
+        r ^= route::cdecl::<u32>(PLAIN, &[r, 1]);
+        let kept = before == a.stack && read(a) == before;
+        log(Seen::Hook(SLOTS_NEST, u32::from(kept)));
+        Ret::eax(r)
+    }
+
     fn exec_port(e: &mut Exec, a: &Args) -> Ret {
         log(Seen::Hook(EXEC_PORT, a.slots.min(1)));
         let inner = e.call_cdecl(PLAIN, &[sum(a), 9]).unwrap_or(0xbad);
@@ -639,7 +677,9 @@ mod diff {
     }
 
     /// The word counts a call is tried with.
-    const COUNTS: [u32; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 40, 100];
+    const COUNTS: [u32; 18] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 40, 100,
+    ];
 
     fn words(n: u32, seed: u32) -> Vec<u32> {
         (0..n)
@@ -664,7 +704,9 @@ mod diff {
             {
                 s ^= (q as u32) ^ ((q >> 32) as u32).rotate_left(3);
             }
-            s ^= route::thiscall::<f64>(THIS, seed, &w).to_bits().count_ones();
+            s ^= route::thiscall::<f64>(THIS, seed, &w)
+                .to_bits()
+                .count_ones();
             s ^= route::thiscall::<f32>(THIS, seed, &w).to_bits();
             route::fastcall::<()>(FAST, &w);
             s ^= m.read::<u32>(OUT + 0x40);
@@ -746,10 +788,9 @@ mod diff {
                         addr,
                         f64::from_bits(u64::from(w(4)) << 32 | u64::from(w(0))),
                     ),
-                    16 => m.write::<[f32; 4]>(
-                        addr,
-                        std::array::from_fn(|i| f32::from_bits(w(4 * i))),
-                    ),
+                    16 => {
+                        m.write::<[f32; 4]>(addr, std::array::from_fn(|i| f32::from_bits(w(4 * i))))
+                    }
                     _ => m.write::<[u32; 16]>(addr, std::array::from_fn(|i| w(4 * i))),
                 }
             }
@@ -767,9 +808,13 @@ mod diff {
         t.register(FAST, routed("fast", Conv::Fastcall, 2, fast));
         t.register(FCP, routed("fcp", Conv::FastcallCallerPops, 1, fcp));
         t.register(SLOTS, routed("slots", Conv::Cdecl, 3, slots));
-        t.register(SLOTS_THIS, routed("slots_this", Conv::Thiscall, 2, slots_this));
+        t.register(
+            SLOTS_THIS,
+            routed("slots_this", Conv::Thiscall, 2, slots_this),
+        );
         t.register(SLOTS_HALT, routed("slots_halt", Conv::Cdecl, 2, slots_halt));
         t.register(NEST, routed("nest", Conv::Cdecl, 2, nest));
+        t.register(SLOTS_NEST, routed("slots_nest", Conv::Cdecl, 4, slots_nest));
         t.register(FRAMES, routed("frames", Conv::Cdecl, 2, frames));
         t.register(PANICS, routed("panics", Conv::Cdecl, 0, panics));
         t.register(MEM_CASE, routed("mem_case", Conv::Cdecl, 4, mem_case));
@@ -845,7 +890,12 @@ mod diff {
             entries: e.spot.frames().0.len(),
             stopped: e.stopped().map(ToString::to_string),
             ports,
-            imports: e.stats.imports.iter().map(|(k, &n)| (k.clone(), n)).collect(),
+            imports: e
+                .stats
+                .imports
+                .iter()
+                .map(|(k, &n)| (k.clone(), n))
+                .collect(),
             leaf_calls: e.stats.leaf_calls,
             last_error: e.crt.last_error,
             image: e.arena().slice(IMAGE, IMAGE_SIZE).unwrap().to_vec(),
@@ -863,7 +913,7 @@ mod diff {
     /// Runs `f` on both executors; what each returned, what its ports
     /// saw and what it left.
     fn both(pair: &mut [Exec; 2], f: impl Fn(&mut Exec) -> Result<Ret>) -> [Outcome; 2] {
-        let mut run = |e: &mut Exec| {
+        let run = |e: &mut Exec| {
             STUBS.set([import_stub(e, 0), import_stub(e, 1), import_stub(e, 2)]);
             LOG.with(|l| l.borrow_mut().clear());
             DEPTH.set(0);
@@ -945,7 +995,7 @@ mod diff {
     fn imports_match_the_reference() {
         let mut pair = pair();
         for n in [1u32, 5, 0xffff_ffff] {
-            same(&mut pair, "SetLastError", |e| {
+            let _ = same(&mut pair, "SetLastError", |e| {
                 let set = import_stub(e, 0);
                 e.call(set, Conv::Stdcall, &args(0, 0, vec![n]))
             });
@@ -1004,12 +1054,153 @@ mod diff {
     }
 
     #[test]
+    fn a_slots_shim_that_calls_on_keeps_its_words() {
+        let mut pair = pair();
+        // (deeper than the buffers the executor keeps, too)
+        for depth in [0u32, 1, 5, 40] {
+            let esp = pair[0].esp().unwrap();
+            let (r, seen, state) = same(&mut pair, &format!("slots nest {depth}"), |e| {
+                e.call(
+                    SLOTS_NEST,
+                    Conv::Cdecl,
+                    &args(0, 0, vec![depth, 0x1357_9bdf, 5, 6]),
+                )
+            });
+            assert!(r.is_ok());
+            let kept: Vec<u32> = seen
+                .iter()
+                .filter_map(|s| match s {
+                    Seen::Hook(SLOTS_NEST, kept) => Some(*kept),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(kept, vec![1; depth as usize + 1], "depth {depth}");
+            assert_eq!(state.esp, esp, "depth {depth}");
+            assert_eq!(pair[0].esp().unwrap(), esp);
+            // the kept buffers: no more than the limit, and each its own
+            let spare = &pair[0].spare_words;
+            assert!(spare.len() <= super::super::SPARE_WORDS);
+            let mut at: Vec<*const u32> = spare
+                .iter()
+                .filter(|v| v.capacity() > 0)
+                .map(|v| v.as_ptr())
+                .collect();
+            let n = at.len();
+            at.sort_unstable();
+            at.dedup();
+            assert_eq!(at.len(), n, "depth {depth}: a buffer kept twice");
+            assert!(n > 0);
+        }
+        assert!(pair.iter().all(|e| e.stopped().is_none()));
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)] // small test values
+    fn frames_are_cleared_in_place_as_before() {
+        use ffx_bridge::route::Router;
+        let mut pair = pair();
+        // (over the static block of zeros, too)
+        for len in [1u32, 0x10, 0x30, 0x44, 0xff0, 0x1000, 0x1001, 0x2400] {
+            let mut got = Vec::new();
+            for e in &mut pair {
+                let esp = e.esp().unwrap();
+                let dirt: Vec<u8> = (0..0x3000u32).map(|i| (i as u8) | 1).collect();
+                e.arena().write_bytes(esp - 0x3000, &dirt);
+                let at = e.frame_alloc(len);
+                assert_ne!(at, 0, "len {len}");
+                let bytes = e.arena().slice(at, esp - at).unwrap().to_vec();
+                assert!(bytes.iter().all(|&b| b == 0), "len {len}: cleared");
+                let below = e.arena().slice(at - 0x10, 0x10).unwrap().to_vec();
+                got.push((
+                    esp - at,
+                    esp - e.esp().unwrap(),
+                    e.frames.len(),
+                    bytes.len(),
+                    below,
+                ));
+                e.frame_free(at);
+                assert_eq!(e.esp().unwrap(), esp, "len {len}: released");
+                assert_eq!(e.frames.len(), 0);
+            }
+            assert_eq!(got[0], got[1], "len {len}");
+        }
+    }
+
+    #[test]
+    fn word_calls_match_the_reference() {
+        let mut pair = pair();
+        for n in COUNTS {
+            for std in [false, true] {
+                let _ = same(&mut pair, &format!("{n} words, stdcall {std}"), |e| {
+                    let w = words(n, 0x51ed);
+                    let r = if std {
+                        e.call_stdcall(STD, &w)
+                    } else {
+                        e.call_cdecl(PLAIN, &w)
+                    };
+                    r.map(Ret::eax)
+                });
+            }
+        }
+        // a port that makes word calls of its own, under one
+        let _ = same(&mut pair, "nested", |e| {
+            e.call_cdecl(EXEC_PORT, &[3, 4]).map(Ret::eax)
+        });
+        assert!(pair[0].spare_words.len() <= super::super::SPARE_WORDS);
+        assert!(pair.iter().all(|e| e.stopped().is_none()));
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)] // small test values
+    fn the_resumable_thread_is_found_as_before() {
+        use super::super::{ThreadInfo, waits_for_resume};
+        let info = |handle: u32, started: bool, done: bool| ThreadInfo {
+            id: handle,
+            handle,
+            entry: 0,
+            param: 0,
+            via: "test",
+            started,
+            outcome: done.then(|| "ended".to_string()),
+            at: std::time::Duration::ZERO,
+            stats: None,
+            trace: Vec::new(),
+        };
+        let mut x = 0x1234_5678_u32;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for round in 0..200 {
+            let n = (next() % 40) as usize;
+            let list: Vec<ThreadInfo> = (0..n as u32)
+                .map(|i| {
+                    let r = next();
+                    info(4 * (i + 1), r & 1 != 0, r & 2 != 0)
+                })
+                .collect();
+            for handle in (0..=4 * n as u32 + 8).step_by(4) {
+                let old = list
+                    .iter()
+                    .any(|i| i.handle == handle && !i.started && i.outcome.is_none());
+                assert_eq!(
+                    waits_for_resume(&list, handle),
+                    old,
+                    "round {round}, {handle}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_call_from_the_game_matches_the_reference() {
         // `slots` given (the words where a caller in the game pushed
         // them): neither path writes them again
         let mut pair = pair();
         for addr in [PLAIN, SLOTS, WRAPPED, CHAINED] {
-            same(&mut pair, "from the game", |e| {
+            let _ = same(&mut pair, "from the game", |e| {
                 let at = e.esp().unwrap() - 0x200;
                 let w = [3u32, 4, 5];
                 assert!(e.arena().write_words(at, &w));
@@ -1038,7 +1229,9 @@ mod diff {
         assert_eq!((s.esp, s.frames, s.entries), (before, 0, 0));
         assert_eq!(s.stopped.as_deref(), Some("returned"));
         // and every call after it is refused alike
-        let (r, ..) = same(&mut pair, "after", |e| e.call(PLAIN, Conv::Cdecl, &args(0, 0, vec![1])));
+        let (r, ..) = same(&mut pair, "after", |e| {
+            e.call(PLAIN, Conv::Cdecl, &args(0, 0, vec![1]))
+        });
         assert_eq!(r, Err(Error::Stopped.to_string()));
     }
 
@@ -1049,7 +1242,11 @@ mod diff {
             e.call(PANICS, Conv::Cdecl, &args(0, 0, vec![1, 2, 3]))
         });
         assert_eq!(r, Err(Error::Stopped.to_string()));
-        assert!(s.stopped.unwrap().contains("port panics panicked: a port's bug"));
+        assert!(
+            s.stopped
+                .unwrap()
+                .contains("port panics panicked: a port's bug")
+        );
     }
 
     #[test]
@@ -1076,7 +1273,9 @@ mod diff {
         // The one difference, by design: a port that takes no slots no
         // longer needs room for its words, so it runs where the reference
         // refused the call.
-        let [new, old] = both(&mut pair, |e| e.call(PLAIN, Conv::Cdecl, &args(0, 0, vec![1, 2])));
+        let [new, old] = both(&mut pair, |e| {
+            e.call(PLAIN, Conv::Cdecl, &args(0, 0, vec![1, 2]))
+        });
         assert!(old.0.is_err() && old.1.is_empty());
         assert_eq!(new.0.unwrap().eax, sum(&args(0, 0, vec![1, 2])) ^ PLAIN);
         assert_eq!(new.1.len(), 1);
@@ -1166,7 +1365,9 @@ mod diff {
             LAST + 0xffd,
             LAST + 0xfff,
         ];
-        let lens = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 16, 63, 64, 65, 100, 0x1000, 0x1001, 0x2000];
+        let lens = [
+            0usize, 1, 2, 3, 4, 5, 7, 8, 9, 16, 63, 64, 65, 100, 0x1000, 0x1001, 0x2000,
+        ];
         let mapped = |e: &Exec, addr: u32, len: usize| e.arena().is_mapped(addr, len);
         let one_page = |addr: u32, len: usize| len > 0 && (addr as usize & 0xfff) + len <= 0x1000;
         let mut fast = 0;
@@ -1179,10 +1380,14 @@ mod diff {
                 let (old, old_served, old_bad) = case(&mut e, 1, addr, len, 0);
                 assert_eq!(new, old, "read {what}");
                 assert_eq!(old_served, 1, "read {what}: the router's");
-                assert_eq!(served, u64::from(!(ok && one_page(addr, len))), "read {what}");
+                assert_eq!(
+                    served,
+                    u64::from(!(ok && one_page(addr, len))),
+                    "read {what}"
+                );
                 // (the count is the process's: other tests may add to it)
                 assert!(ok || (bad && old_bad), "read {what}: a bad access each");
-                if ok {
+                if ok && len > 0 {
                     let at = (addr - if addr >= LAST { LAST - LOW_SIZE } else { LOW }) as usize;
                     assert_eq!(new, start[at..at + len], "read {what}: the bytes");
                 } else {
@@ -1199,10 +1404,14 @@ mod diff {
                 restore(&e, &start);
                 assert!(after_new == after_old, "write {what}");
                 assert_eq!(old_served, 1, "write {what}: the router's");
-                assert_eq!(served, u64::from(!(ok && one_page(addr, len))), "write {what}");
+                assert_eq!(
+                    served,
+                    u64::from(!(ok && one_page(addr, len))),
+                    "write {what}"
+                );
                 assert!(ok || (bad && old_bad), "write {what}: a bad access each");
                 let mut want = start.clone();
-                if ok {
+                if ok && len > 0 {
                     let at = (addr - if addr >= LAST { LAST - LOW_SIZE } else { LOW }) as usize;
                     want[at..at + len].copy_from_slice(&bytes(seed, len));
                 }

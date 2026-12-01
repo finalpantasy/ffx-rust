@@ -2030,15 +2030,17 @@ impl Exec {
                 (to, self.shared.table.get(to).copied())
             }
         };
-        let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
+        let esp_read = self.reg(RegisterX86::ESP);
+        let esp = esp_read.as_ref().copied().unwrap_or(0);
         let r = if let Some(entry) = port {
             *self.stats.ports.entry(addr).or_default() += 1;
             self.spot.count(port_count(entry.port), 1);
             self.spot.enter(spot::Kind::Port, addr, esp);
+            // (this `esp` is the one the port's run would read again)
             let ret = if args.slots == 0 && matches!(entry.port, Port::Routed(_)) {
-                self.run_port_from_rust(entry, args)
+                self.run_port_from_rust_at(entry, args, esp_read.ok())
             } else {
-                Ok(self.run_port(entry, args))
+                Ok(self.run_port_at(entry, args, esp_read.ok()))
             };
             self.spot.leave();
             let ret = ret?;
@@ -2265,17 +2267,42 @@ impl Exec {
         self.shared.spot_chain(&self.spot)
     }
 
+    /// `words` as call arguments, in a buffer kept from an earlier call
+    /// (a `to_vec` was an allocation and a release at every call).
+    fn word_args(&mut self, words: &[u32]) -> Args {
+        #[cfg(test)]
+        if self.reference {
+            return Args {
+                stack: words.to_vec(),
+                ..Args::default()
+            };
+        }
+        let mut stack = self.spare_words.pop().unwrap_or_default();
+        stack.clear();
+        stack.extend_from_slice(words);
+        Args {
+            stack,
+            ..Args::default()
+        }
+    }
+
+    /// Keeps `args`' buffer for [`Exec::word_args`].
+    fn keep_words(&mut self, args: Args) {
+        if self.spare_words.len() < SPARE_WORDS {
+            self.spare_words.push(args.stack);
+        }
+    }
+
     /// [`Exec::call`] for a cdecl function of word arguments, returning
     /// `eax`.
     ///
     /// # Errors
     /// As [`Exec::call`].
     pub fn call_cdecl(&mut self, addr: u32, words: &[u32]) -> Result<u32> {
-        let args = Args {
-            stack: words.to_vec(),
-            ..Args::default()
-        };
-        Ok(self.call(addr, Conv::Cdecl, &args)?.eax)
+        let args = self.word_args(words);
+        let ret = self.call(addr, Conv::Cdecl, &args);
+        self.keep_words(args);
+        Ok(ret?.eax)
     }
 
     /// [`Exec::call`] for a stdcall function of word arguments, returning
@@ -2284,11 +2311,10 @@ impl Exec {
     /// # Errors
     /// As [`Exec::call`].
     pub fn call_stdcall(&mut self, addr: u32, words: &[u32]) -> Result<u32> {
-        let args = Args {
-            stack: words.to_vec(),
-            ..Args::default()
-        };
-        Ok(self.call(addr, Conv::Stdcall, &args)?.eax)
+        let args = self.word_args(words);
+        let ret = self.call(addr, Conv::Stdcall, &args);
+        self.keep_words(args);
+        Ok(ret?.eax)
     }
 
     #[cfg(feature = "dev-unicorn")]
@@ -2594,11 +2620,18 @@ impl Exec {
     /// ([`Halted`]), which ends here; the caller then sees the stop as for
     /// any other call.
     fn run_port(&mut self, entry: Entry, args: &Args) -> Ret {
+        let esp = self.reg(RegisterX86::ESP).ok();
+        self.run_port_at(entry, args, esp)
+    }
+
+    /// [`Exec::run_port`] for a caller that has read `esp` already (the
+    /// emulator's now, `None` when it could not be read).
+    fn run_port_at(&mut self, entry: Entry, args: &Args, esp: Option<u32>) -> Ret {
         let watched = watched(entry.name);
         if watched {
             self.watch_note(entry.name, "enter");
         }
-        let ret = self.run_port_inner(entry, args);
+        let ret = self.run_port_inner(entry, args, esp);
         if watched {
             self.watch_note(entry.name, "leave");
         }
@@ -2622,9 +2655,8 @@ impl Exec {
         ));
     }
 
-    fn run_port_inner(&mut self, entry: Entry, args: &Args) -> Ret {
+    fn run_port_inner(&mut self, entry: Entry, args: &Args, esp: Option<u32>) -> Ret {
         let frames = self.frames.len();
-        let esp = self.uc.reg_read(RegisterX86::ESP).ok();
         let ret = match entry.port {
             Port::Exec(f) => f(self, args),
             Port::Chain(i) => {
@@ -2642,9 +2674,8 @@ impl Exec {
                 let me: &mut dyn ffx_bridge::route::Router = self;
                 // SAFETY: the executor outlives the guard, and while it is
                 // set the port reaches the executor only through it.
-                let router = unsafe {
-                    ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view)
-                };
+                let router =
+                    unsafe { ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view) };
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args)));
                 drop(router);
                 if r.is_err()
@@ -2652,7 +2683,7 @@ impl Exec {
                 {
                     // an unwound shim that had its words on the game
                     // stack (`with_slots`) left `esp` below them
-                    let _ = self.uc.reg_write(RegisterX86::ESP, esp);
+                    let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
                 }
                 match r {
                     Ok(ret) => ret,
@@ -2676,7 +2707,7 @@ impl Exec {
         if self.frames.len() > frames {
             self.frames.truncate(frames);
             if let Some(esp) = esp {
-                let _ = self.uc.reg_write(RegisterX86::ESP, esp);
+                let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
             }
         }
         ret
@@ -2695,11 +2726,22 @@ impl Exec {
     /// # Errors
     /// When the words don't fit the game stack (the shim did not run).
     fn run_port_from_rust(&mut self, entry: Entry, args: &Args) -> Result<Ret> {
+        let esp = self.reg(RegisterX86::ESP).ok();
+        self.run_port_from_rust_at(entry, args, esp)
+    }
+
+    /// [`Exec::run_port_from_rust`] with `esp` read already.
+    fn run_port_from_rust_at(
+        &mut self,
+        entry: Entry,
+        args: &Args,
+        esp: Option<u32>,
+    ) -> Result<Ret> {
         #[cfg(test)]
         if self.reference {
             return self.on_game_stack(args, |e, a| e.run_port(entry, a));
         }
-        let ret = self.run_port(entry, args);
+        let ret = self.run_port_at(entry, args, esp);
         self.slots_error.take().map_or(Ok(ret), Err)
     }
 
@@ -3444,10 +3486,11 @@ impl Exec {
     /// `ResumeThread`: starts a thread created suspended; the previous
     /// suspend count (1 if it was waiting, else 0).
     pub fn resume_thread(&mut self, handle: u32) -> u32 {
-        let waiting = self.shared.threads.lock().is_ok_and(|t| {
-            t.iter()
-                .any(|i| i.handle == handle && !i.started && i.outcome.is_none())
-        });
+        let waiting = self
+            .shared
+            .threads
+            .lock()
+            .is_ok_and(|t| waits_for_resume(&t, handle));
         if waiting {
             start_thread(&self.shared, handle);
             1
@@ -3704,6 +3747,21 @@ fn watched(name: &str) -> bool {
     !w.is_empty() && w.iter().any(|n| n == name)
 }
 
+/// Whether the thread with `handle` was created suspended and still
+/// waits for [`Exec::resume_thread`]. Newest first: the list only grows,
+/// and the thread a game resumes is the one it made last; handles are
+/// unique.
+fn waits_for_resume(threads: &[ThreadInfo], handle: u32) -> bool {
+    threads
+        .iter()
+        .rev()
+        .find(|i| i.handle == handle)
+        .is_some_and(|i| !i.started && i.outcome.is_none())
+}
+
+/// Zeros for a frame to be cleared from ([`ffx_bridge::route::Router::frame_alloc`]).
+static ZEROS: [u8; 4096] = [0; 4096];
+
 /// How many word buffers an executor keeps ([`Exec::on_game_stack`]).
 const SPARE_WORDS: usize = 32;
 
@@ -3827,8 +3885,20 @@ impl ffx_bridge::route::Router for Exec {
             return 0;
         }
         self.spot.count(spot::Count::Frame, 1);
-        let mut mem = self.mem();
-        ffx_bridge::Mem::write_bytes(&mut mem, at, &vec![0; (esp - at) as usize]);
+        let len = (esp - at) as usize;
+        // the zeros from a static block (a `vec![0; len]` was an
+        // allocation and a release at every frame); a frame over the
+        // block, which no port makes, as before
+        #[cfg(test)]
+        let in_place = !self.reference && len <= ZEROS.len();
+        #[cfg(not(test))]
+        let in_place = len <= ZEROS.len();
+        if in_place {
+            self.shared.arena.write_bytes(at, &ZEROS[..len]);
+        } else {
+            let mut mem = self.mem();
+            ffx_bridge::Mem::write_bytes(&mut mem, at, &vec![0; len]);
+        }
         if self.uc.reg_write(RegisterX86::ESP, u64::from(at)).is_err() {
             return 0;
         }
@@ -3849,7 +3919,21 @@ impl ffx_bridge::route::Router for Exec {
     }
 
     fn with_slots(&mut self, args: &Args, run: fn(&Args) -> Ret) -> Option<Ret> {
-        match self.on_game_stack(args, |_, on_stack| run(on_stack)) {
+        // the shim reaches the executor again through the router's
+        // pointer (a call, a memory access): one made here from the borrow
+        // `on_game_stack` lends, so no other `&mut` to the executor is
+        // live under it; the guard restores the entering port's pointer
+        // before `on_game_stack` goes on
+        let on_stack = |e: &mut Self, on_stack: &Args| {
+            let view = Some(e.shared.arena.view());
+            let me: &mut dyn ffx_bridge::route::Router = e;
+            // SAFETY: the executor outlives the guard, and while it is set
+            // the shim reaches the executor only through it.
+            let _router =
+                unsafe { ffx_bridge::route::enter_viewed(std::ptr::NonNull::from(me), view) };
+            run(on_stack)
+        };
+        match self.on_game_stack(args, on_stack) {
             Ok(ret) => Some(ret),
             // no room for the words: the shim does not run, and the call
             // that entered it fails (`Exec::run_port_from_rust`)

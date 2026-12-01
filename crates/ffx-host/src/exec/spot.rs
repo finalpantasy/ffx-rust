@@ -10,22 +10,56 @@
 //! no lock); read by the harness thread at any time. A read can see an
 //! entry being replaced: a sampling aid, as the hook's `stacks` is.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+/// How many entries of an OS thread [`ENTRIES`] keeps (deeper ones are
+/// counted, not kept).
+const KEPT: usize = 256;
+
 thread_local! {
-    /// This OS thread's host entries (kind and what), innermost last: what
-    /// [`crate::log::bad_access`] names (the port that read outside the
-    /// arena).
-    static ENTRIES: RefCell<Vec<(Kind, u32)>> = const { RefCell::new(Vec::new()) };
+    /// This OS thread's host entries (kind in the high word, what in the
+    /// low one), innermost last: what [`crate::log::bad_access`] names (the
+    /// port that read outside the arena). Plain cells, const-initialized:
+    /// no destructor to register, no borrow flag, no growth at an entry
+    /// (the `RefCell<Vec>` it was cost all three at every call).
+    static ENTRIES: [Cell<u64>; KEPT] = const { [const { Cell::new(0) }; KEPT] };
+    /// How many entries are open on this OS thread (kept or not).
+    static OPEN: Cell<usize> = const { Cell::new(0) };
 }
 
 /// This thread's innermost host entries, innermost first (at most `n`).
 #[must_use]
 pub fn innermost(n: usize) -> Vec<(Kind, u32)> {
+    let open = OPEN.get();
     ENTRIES
-        .try_with(|e| e.borrow().iter().rev().take(n).copied().collect())
+        .try_with(|e| {
+            (0..open.min(KEPT))
+                .rev()
+                .take(n)
+                .map(|i| {
+                    let w = e[i].get();
+                    let kind = match w >> 32 {
+                        1 => Kind::Port,
+                        2 => Kind::Import,
+                        _ => Kind::Trap,
+                    };
+                    #[allow(clippy::cast_possible_truncation)] // the low half
+                    (kind, w as u32)
+                })
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+/// [`ENTRIES`]' word for an entry.
+fn word(kind: Kind, what: u32) -> u64 {
+    let k: u64 = match kind {
+        Kind::Port => 1,
+        Kind::Import => 2,
+        Kind::Trap => 3,
+    };
+    (k << 32) | u64::from(what)
 }
 
 /// Host entries kept per thread (deeper ones are counted, not kept).
@@ -173,25 +207,24 @@ impl Spot {
     pub fn enter(&self, kind: Kind, what: u32, esp: u32) {
         let d = self.depth.load(Ordering::Relaxed) as usize;
         if let Some(slot) = self.frames.get(d) {
-            let k: u64 = match kind {
-                Kind::Port => 1,
-                Kind::Import => 2,
-                Kind::Trap => 3,
-            };
-            slot.0.store((k << 32) | u64::from(what), Ordering::Relaxed);
+            slot.0.store(word(kind, what), Ordering::Relaxed);
             slot.1.store(esp, Ordering::Relaxed);
         }
         self.last_esp.store(esp, Ordering::Relaxed);
         self.depth
             .store(u32::try_from(d + 1).unwrap_or(u32::MAX), Ordering::Release);
-        let _ = ENTRIES.try_with(|e| e.borrow_mut().push((kind, what)));
+        let open = OPEN.get();
+        if open < KEPT {
+            ENTRIES.with(|e| e[open].set(word(kind, what)));
+        }
+        OPEN.set(open + 1);
     }
 
     /// The owning thread leaves its innermost host entry.
     pub fn leave(&self) {
         let d = self.depth.load(Ordering::Relaxed);
         self.depth.store(d.saturating_sub(1), Ordering::Release);
-        let _ = ENTRIES.try_with(|e| e.borrow_mut().pop());
+        OPEN.set(OPEN.get().saturating_sub(1));
     }
 
     /// The entries now, outermost first, and how many more were too deep
@@ -230,6 +263,53 @@ impl Spot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the entries were when they were a `RefCell<Vec>`: the model
+    /// the cells are held against, over random entries and leaves.
+    #[test]
+    fn innermost_matches_a_vec() {
+        let s = Spot::new(1, (0, 0x1000));
+        let mut model: Vec<(Kind, u32)> = Vec::new();
+        let mut peak = 0;
+        let mut x = 0x2545_f491_u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        // (deep enough to pass what is kept: the innermost then are the
+        // deepest kept ones)
+        for step in 0..6000 {
+            let up = if model.len() < 40 || (step / 1500) % 2 == 0 && model.len() < 400 {
+                next() % 4 != 0
+            } else {
+                next() % 4 == 0
+            };
+            if up {
+                let kind = [Kind::Port, Kind::Import, Kind::Trap][(next() % 3) as usize];
+                let what = next();
+                s.enter(kind, what, 0);
+                model.push((kind, what));
+            } else {
+                s.leave();
+                model.pop();
+            }
+            peak = peak.max(model.len());
+            if step % 7 == 0 {
+                for n in [0, 1, 3, 8, 1000] {
+                    let kept = &model[..model.len().min(KEPT)];
+                    let want: Vec<_> = kept.iter().rev().take(n).copied().collect();
+                    assert_eq!(innermost(n), want, "step {step}, n {n}");
+                }
+            }
+        }
+        assert!(peak > KEPT);
+        while model.pop().is_some() {
+            s.leave();
+        }
+        assert_eq!(innermost(5), Vec::new());
+    }
 
     #[test]
     fn entries_nest_and_unpack() {
