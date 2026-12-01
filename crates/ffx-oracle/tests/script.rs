@@ -19337,3 +19337,70 @@ fn m5_script_natives_5_words_match_the_original() {
         );
     }
 }
+
+/// `Native_b00a_MovieStartPicture` (`0x0076eb80`) with `graphicInitFMVPlayer`
+/// (`0x00641690`) answering 0, 1 and a negative number, and flags with and
+/// without bit 7, against the original (the `je` at `0x0076ebb4`). The
+/// oracle's fix bits are 0, so this is the port with `farplane-video` off:
+/// the original's inverted check exactly (a 0 skips the start). The random
+/// natives test hits only whatever the player's real setup answers.
+#[test]
+fn movie_start_picture_matches_the_original() {
+    use ffx_script::vm::bridge::native_chr::native_b00a;
+    let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+        eprintln!("FFX_GAME_DIR is not set; skipping");
+        return;
+    };
+    let exe = PathBuf::from(dir).join("FFX.exe");
+    let mut a = Oracle::load(&exe).unwrap();
+    let mut b = Oracle::load(&exe).unwrap();
+    let mut rng = Xorshift(0x5eed_0b0a);
+    let mut started = 0;
+    for init in [0u32, 1, u32::MAX, 0x100] {
+        for flags in [0u32, 0x80, 0x480, 0x7f] {
+            for movie in [0u32, 104, 0x34] {
+                for o in [&mut a, &mut b] {
+                    let at = o.rebase(0x0064_1690);
+                    o.stub_return(at, init).unwrap();
+                    let at = o.rebase(0x0064_27c0);
+                    o.stub_return(at, 0x55).unwrap();
+                }
+                // none of the cells the start writes holds what it writes
+                for (sym, x) in [
+                    (0x00c4_0e28u32, 0x77u32),
+                    (0x00c4_0e2c, 0),
+                    (0x0112_a008, 0x66),
+                    (0x0112_a00c, 0),
+                ] {
+                    let at = a.rebase(sym);
+                    poke(&mut a, &mut b, at, x);
+                }
+                let w = r22_worker(&mut a, &mut b, &mut rng, 0);
+                let s = w + worker::STACK;
+                let lvl = i32::from(Mem::read::<u8>(&b, w + worker::LEVEL));
+                let args = v::script_worker_level(&b, w, lvl) + 0x2c;
+                poke(&mut a, &mut b, s, 0i32);
+                // the movie is pushed first, the flags pop first
+                push_both(&mut a, &mut b, s, stack::INT, movie);
+                push_both(&mut a, &mut b, s, stack::INT, flags);
+                let what = format!("b00a init {init:#x} flags {flags:#x} movie {movie:#x}");
+                r22_case(
+                    &mut a,
+                    &mut b,
+                    0x0076_eb80,
+                    &[w, args, s],
+                    true,
+                    &what,
+                    |r| native_b00a(r, w, args, s),
+                );
+                started += u32::from(Mem::read::<u32>(&b, b.rebase(0x0112_a00c)) == 1);
+            }
+        }
+    }
+    // init != 0 starts in the original: 3 of the 4 results, every case
+    assert_eq!(
+        started,
+        3 * 4 * 3,
+        "the original starts on a nonzero answer"
+    );
+}

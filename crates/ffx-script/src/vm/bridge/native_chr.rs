@@ -1345,7 +1345,10 @@ natives! {
     /// `0xb00a` (`0x0076eb80`, start): `(movie, flags)`: the movie =
     /// movie, `graphicInitFMVPlayer(movie, flags & 0x80)`; when it starts,
     /// `0x006427c0(0)`, `g_WaitFramesByTime`, the done flag and
-    /// `0x0112a00c` = 1. `EAX` the last call's.
+    /// `0x0112a00c` = 1. `EAX` the last call's. The original starts only
+    /// on a nonzero `graphicInitFMVPlayer` result (an inverted check, so
+    /// the Farplane loop never plays); `farplane-video` starts on 0
+    /// instead ([`movie_start_with`]).
     native_b00a(h, w, a, s) => {
         let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::FarplaneVideo);
         let flags = pop(h, s);
@@ -2237,30 +2240,44 @@ mod tests {
         }
     }
 
-    fn start(init: u32, fix: bool) -> (u32, Vec<u32>, bool) {
+    /// Returns (EAX, calls, done flag, `g_MoviePictureOn`,
+    /// `g_WaitFramesByTime`); the cells start at 9 so "left unchanged" shows.
+    fn start(init: u32, fix: bool) -> (u32, Vec<u32>, bool, u32, u32) {
         let mut h = Rec {
             init,
             calls: vec![],
-            mem: HashMap::new(),
+            mem: HashMap::from([(0x0112_a00c, 9), (WAIT_FRAMES_BY_TIME, 9)]),
         };
         let r = movie_start_with(&mut h, 104, 0x480, fix);
         let done = h.mem.get(&MOVIE_DONE) == Some(&1);
-        (r, h.calls, done)
+        (
+            r,
+            h.calls,
+            done,
+            h.mem[&0x0112_a00c],
+            h.mem[&WAIT_FRAMES_BY_TIME],
+        )
     }
 
     /// Flag off: the original's inverted check. Success (0) returns without
     /// starting; a failure (nonzero) starts the movie.
     #[test]
     fn movie_start_keeps_the_inverted_check() {
-        assert_eq!(start(0, false), (0, vec![0x0064_1690], false));
-        assert_eq!(start(1, false), (7, vec![0x0064_1690, 0x0064_27c0], true));
+        assert_eq!(start(0, false), (0, vec![0x0064_1690], false, 9, 9));
+        assert_eq!(
+            start(1, false),
+            (7, vec![0x0064_1690, 0x0064_27c0], true, 1, 1)
+        );
     }
 
     /// Flag on: success (0) starts the movie (the Farplane background plays
     /// and the done flag is set); a failure skips it.
     #[test]
     fn movie_start_fixed_plays_on_success() {
-        assert_eq!(start(0, true), (7, vec![0x0064_1690, 0x0064_27c0], true));
-        assert_eq!(start(1, true), (0, vec![0x0064_1690], false));
+        assert_eq!(
+            start(0, true),
+            (7, vec![0x0064_1690, 0x0064_27c0], true, 1, 1)
+        );
+        assert_eq!(start(1, true), (0, vec![0x0064_1690], false, 9, 9));
     }
 }

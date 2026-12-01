@@ -56,7 +56,7 @@ registry, the implementer's work not landed.
 
 | Id | Symptom | Function, address | Change | Source | Tests | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| `farplane-video` | The Farplane's background movie never plays on PC | `Native_b00a_MovieStartPicture` `0x0076eb80` (`native_chr::native_b00a`, inner `movie_start_with`) | The original takes `je` at `0x0076ebb4` when `graphicInitFMVPlayer` returns 0 (the player is set up), skipping `graphicPlayVideo(0)`, `g_WaitFramesByTime`, `g_MovieDone` and `g_MoviePictureOn`. On: 0 starts the movie and a nonzero result skips it. Off: the original's inverted check | docs/formats/platform.md (the `0x0076ebb4` branch); ffx-demaster and Nexus mod 355 patch the branch to `90 90` | `movie_start_keeps_the_inverted_check` (off), `movie_start_fixed_plays_on_success` (on); headless game run at the Farplane, below | landed |
+| `farplane-video` | The Farplane's background movie never plays on PC | `Native_b00a_MovieStartPicture` `0x0076eb80` (`native_chr::native_b00a`, inner `movie_start_with`) | The original takes `je` at `0x0076ebb4` when `graphicInitFMVPlayer` returns 0 (the player is set up), skipping `graphicPlayVideo(0)`, `g_WaitFramesByTime`, `g_MovieDone` and `g_MoviePictureOn`. On: 0 starts the movie and a nonzero result skips it. Off: the original's inverted check | docs/formats/platform.md (the `0x0076ebb4` branch); ffx-demaster and Nexus mod 355 patch the branch to `90 90` | `movie_start_keeps_the_inverted_check` (off), `movie_start_fixed_plays_on_success` (on), both also checking `g_MoviePictureOn` and `g_WaitFramesByTime`; `movie_start_picture_matches_the_original` (ffx-oracle, off, against the original for `graphicInitFMVPlayer` answers 0, 1, -1 and 0x100); headless game run at the Farplane, below (start and leaving the map; audio, D3D11 and other languages not checked) | landed |
 | `battle-over-16-hits` | An action with more than 16 hits on one target writes past the 16-entry damage results block (docs/formats/battle.md, "Known original bug") | `MsCalcDamage` `0x00789740` (`ffx_battle::damage::bridge::ms_calc_damage`) | The hit count is clamped at entry to 16 minus the results already in the block, so the loop and the count write stay within 16; the first 16 results are the original's | docs/formats/battle.md; FFX.exe `0x00789740` | `hits_to_append_caps_at_16_results` | landed |
 | `rumble-graded` | Rumble strength wraps instead of grading: the game keeps the low word of the 0..255 strength byte times 65535.0 (the double at `0x00b170d8`), so 1 gives 0xffff and 255 gives 0xff01 | `PadXInput_Update` `0x0062dba0` (`ffx_pother_b::m5p_framework_input_left2::xinput_pad_update`) | The product is divided by 255 first (byte times 257), so 0..255 maps onto 0..65535 in order and 255 is full motor speed | the original machine code and the constant in FFX.exe | `motor_word_original_wraps`, `motor_word_fixed_is_graded` | landed |
 | `dpi-aware` | The window has the wrong pixel size on a scaled display: without DPI awareness Windows scales the window, so 3840x2160 on a 150% display gives a smaller window | host (window), no port | The process is per-monitor DPI aware (V2), so the window has the pixel size the settings ask for; `FFX_HOST_DPI_AWARE=0` or `1` still wins when set | crates/ffx-host/src/platform/windows.rs `dpi_awareness` | `dpi_awareness_is_opt_in_without_the_fix`, `dpi_awareness_is_on_with_the_fix_unless_the_variable_says_0` | landed |
@@ -79,12 +79,46 @@ with no fixes unless asked.
 The movie is a loop: `graphicInitFMVPlayer(104, 0x80)` loops, and
 `graphicGetVideoEndTime` (`0x00641140`) answers 90 frames, so the frame
 counter (it counts shown frames, not the position in the file) passes the
-end about 160 times in 14,400 updates with the file opened once. The
-shots two loops apart (frames 462 and 552, both 12 into the loop) are
-identical pixel for pixel over the video's visible edges, and differ from
-the shot half a loop away. A looping movie never reports ended
-(`platform.md`, "Threads, timing and sound"), so "ends" never happens at
-the Farplane; the other movies (`0xb000`) are not changed.
+end about 160 times in 14,400 updates with the file opened once. Five
+shots taken 45 frames apart (counter 462, 508, 552, 597, 642) all differ
+byte for byte, including the two a loop apart (462 and 552, both 12 into
+the loop, but the counter was read two frames after the wait, so the
+shots are not exactly aligned); the shots show the movie moving, not that
+it repeats. A looping movie never reports ended (`platform.md`, "Threads,
+timing and sound"), so "ends" never happens at the Farplane; the other
+movies (`0xb000`) are not changed.
+
+#### Leaving the Farplane (2026-12-01)
+
+The same save and build, 600 updates in the Farplane, then the harness
+command `devsave 12` (the game's `TkDebugLoadViewerSave`, which calls
+`AtelSetEventJump` `0x0086fec0` to map 148, the S.S. Liki's corridor), 900
+updates there, wgpu offscreen:
+
+| Run | In the Farplane (+600) | After the jump and 900 updates |
+| --- | --- | --- |
+| `none` | `g_MoviePictureOn` 0, player not playing, frame 0 | `g_MoviePictureOn` 0, `g_WaitFramesByTime` 0, not playing, frame 0 |
+| `farplane-video` | `g_MoviePictureOn` 1, `g_WaitFramesByTime` 1, playing, frame 599 | `g_MoviePictureOn` 0, `g_WaitFramesByTime` 0, not playing (the frame word stays at 603 and no longer advances), nothing paused or ended |
+
+`g_MovieDone` (`0x00c40e2c`) is 1 in both. The shot of map 148 after the
+jump is byte-identical between the two runs (sha-256 prefix `4ca0cf4e`), and
+no `fal_jp.webm` is opened again. So the map change clears the picture flag
+and stops the player without the movie natives, and nothing carries into
+the next map in these flags. Limits: the jump is the developer warp, not
+the Farplane's own exit script (which was not run), the player object is
+stopped, and whether it is freed was not checked (the manager at
+`0x32e4f4a0` is the same before and after), and no battle or second movie
+followed. Run once.
+
+#### Not checked
+
+- Audio: `FFX_RUST_AUDIO_OUT=0` throughout, so the file's Vorbis track was
+  not heard, and the earlier runs showed the same FMOD/VIRTUOS file-open
+  errors with the fix on and off (not re-checked); only the decode, the frame counter and the picture were checked.
+- The real D3D11 presentation: the pictures come from the wgpu offscreen
+  path (and the Null path for the flags), not a window.
+- Other languages: only `fal_jp.webm` ran; the per-language
+  `FFX_VideoList.txt` was not varied.
 
 ## Adding a fix
 
