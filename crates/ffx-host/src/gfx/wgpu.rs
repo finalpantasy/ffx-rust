@@ -564,13 +564,58 @@ macro_rules! ev {
 /// The bytes buffer `id` has from `from`, at most `len` of them (fewer
 /// past its end, where a reader sees zeros); `None` for no buffer, or one
 /// without a copy on the CPU.
-fn shadow(objects: &HashMap<u32, Obj>, id: u32, from: usize, len: usize) -> Option<&[u8]> {
+fn shadow(objects: &IdMap<u32, Obj>, id: u32, from: usize, len: usize) -> Option<&[u8]> {
     let Some(Obj::Buf(b)) = objects.get(&id) else {
         return None;
     };
     let s = b.shadow.as_ref()?;
     s.get(from.min(s.len())..(from + len).min(s.len()))
 }
+
+/// The hasher of the maps keyed by the layer's own numbers (object ids,
+/// serials, hashes): a rotate, an exclusive or and a multiply a word,
+/// where the standard one's `SipHash` showed in the render thread's
+/// profile. The keys are the game's handles and counters, not input to
+/// defend against.
+#[derive(Default, Clone, Copy)]
+struct IdHasher(u64);
+
+impl IdHasher {
+    fn word(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.word(u64::from(b));
+        }
+    }
+
+    fn write_u8(&mut self, x: u8) {
+        self.word(u64::from(x));
+    }
+
+    fn write_u32(&mut self, x: u32) {
+        self.word(u64::from(x));
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.word(x);
+    }
+
+    fn write_usize(&mut self, x: usize) {
+        self.word(x as u64);
+    }
+}
+
+/// A map keyed by the layer's own numbers ([`IdHasher`]).
+type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
 
 /// A persistent arena buffer, written in full before each submission.
 struct Arena {
@@ -647,7 +692,7 @@ struct Dev {
 pub struct Wgpu {
     window: Option<Arc<dyn GfxWindow>>,
     dev: Option<Dev>,
-    objects: HashMap<u32, Obj>,
+    objects: IdMap<u32, Obj>,
     bound: Bound,
     cmds: Vec<Cmd>,
     uniform: Arena,
@@ -655,14 +700,14 @@ pub struct Wgpu {
     upload: Arena,
     /// Uniform windows already in this flush's arena: (buffer, version,
     /// first, count, size) → offset.
-    uniform_memo: HashMap<(u32, u64, u32, u32, u64), u64>,
+    uniform_memo: IdMap<(u32, u64, u32, u32, u64), u64>,
     epoch: u64,
     serials: u64,
     /// Interned state and layout descriptions → key (from 1).
     intern: HashMap<(u8, Vec<u8>), u32>,
-    linked: HashMap<(u64, u64), Option<Arc<Linked>>>,
+    linked: IdMap<(u64, u64), Option<Arc<Linked>>>,
     pipelines: HashMap<PipelineKey, Option<Arc<w::RenderPipeline>>>,
-    samplers: HashMap<(u32, bool), (Arc<w::Sampler>, u64)>,
+    samplers: IdMap<(u32, bool), (Arc<w::Sampler>, u64)>,
     dummies: HashMap<(u8, u8), (Arc<w::TextureView>, u64)>,
     bind_groups: HashMap<BindKey, Arc<w::BindGroup>>,
     /// The key of the pipeline being looked up ([`Wgpu::pipeline`]).
@@ -671,7 +716,7 @@ pub struct Wgpu {
     bind_key: BindKey,
     /// Float copies of depth textures read as float textures: texture
     /// serial → (copy, view, serial, stale).
-    depth_copies: HashMap<u64, (w::Texture, Arc<w::TextureView>, u64, bool)>,
+    depth_copies: IdMap<u64, (w::Texture, Arc<w::TextureView>, u64, bool)>,
     depth_to_float: HashMap<bool, (w::RenderPipeline, w::BindGroupLayout)>,
     back_buffer: u32,
     back: Option<w::Texture>,
@@ -707,24 +752,24 @@ impl Wgpu {
         Self {
             window,
             dev: None,
-            objects: HashMap::new(),
+            objects: IdMap::default(),
             bound: Bound::default(),
             cmds: Vec::new(),
             uniform: Arena::new(w::BufferUsages::UNIFORM),
             geometry: Arena::new(w::BufferUsages::VERTEX | w::BufferUsages::INDEX),
             upload: Arena::new(w::BufferUsages::COPY_SRC),
-            uniform_memo: HashMap::new(),
+            uniform_memo: IdMap::default(),
             epoch: 1,
             serials: 0,
             intern: HashMap::new(),
-            linked: HashMap::new(),
+            linked: IdMap::default(),
             pipelines: HashMap::new(),
-            samplers: HashMap::new(),
+            samplers: IdMap::default(),
             dummies: HashMap::new(),
             bind_groups: HashMap::new(),
             pipeline_key: PipelineKey::default(),
             bind_key: BindKey::default(),
-            depth_copies: HashMap::new(),
+            depth_copies: IdMap::default(),
             depth_to_float: HashMap::new(),
             back_buffer: 0,
             back: None,
