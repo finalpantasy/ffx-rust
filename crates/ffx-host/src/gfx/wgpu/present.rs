@@ -24,10 +24,11 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use super::{Handle, Wgpu, w};
+use crate::exec::Shared;
 use crate::platform::GfxWindow;
 
 /// `Lost` answers in a row before the surface is made again (the first
@@ -179,6 +180,8 @@ pub(super) struct State {
     device_lost: Arc<AtomicBool>,
     /// Every how many shown frames the probe reads one (0: never).
     pub probe_every: u32,
+    /// Fit the game's back buffer inside the surface instead of stretching.
+    pub aspect_fit: bool,
     shown: Cell<u32>,
     probed: Mutex<Option<Probed>>,
 }
@@ -218,6 +221,7 @@ impl State {
             idle: None,
             device_lost,
             probe_every: var("FFX_HOST_WGPU_SURFACE_PROBE").parse().unwrap_or(0),
+            aspect_fit: var("FFX_HOST_WGPU_ASPECT_FIT") == "1",
             shown: Cell::new(0),
             probed: Mutex::new(None),
         }
@@ -267,7 +271,13 @@ impl State {
     /// A frame is about to be presented from `texture` (the surface's):
     /// the `Lost` count starts over, and the probe reads the frame when
     /// its turn has come.
-    pub fn shown(&self, device: &w::Device, queue: &w::Queue, texture: &w::Texture) {
+    pub fn shown(
+        &self,
+        device: &w::Device,
+        queue: &w::Queue,
+        texture: &w::Texture,
+        run: &Weak<Shared>,
+    ) {
         self.lost.set(0);
         let n = self.shown.get().wrapping_add(1);
         self.shown.set(n);
@@ -277,7 +287,7 @@ impl State {
         {
             return;
         }
-        let Some(p) = probe(device, queue, texture) else {
+        let Some(p) = probe(device, queue, texture, run) else {
             return;
         };
         crate::log::note(&format!(
@@ -303,7 +313,15 @@ impl State {
 }
 
 /// Reads `texture` (a surface's, 8-bit BGRA or RGBA) back.
-fn probe(device: &w::Device, queue: &w::Queue, texture: &w::Texture) -> Option<Probed> {
+fn probe(
+    device: &w::Device,
+    queue: &w::Queue,
+    texture: &w::Texture,
+    run: &Weak<Shared>,
+) -> Option<Probed> {
+    if super::run_overdue(run) {
+        return None;
+    }
     let red = match texture.format().remove_srgb_suffix() {
         w::TextureFormat::Bgra8Unorm => 2,
         w::TextureFormat::Rgba8Unorm => 0,
@@ -339,8 +357,11 @@ fn probe(device: &w::Device, queue: &w::Queue, texture: &w::Texture) -> Option<P
             depth_or_array_layers: 1,
         },
     );
-    queue.submit([enc.finish()]);
-    let data = super::map_read(device, &buffer)?;
+    if super::run_overdue(run) {
+        return None;
+    }
+    let index = queue.submit([enc.finish()]);
+    let data = super::map_read(device, &buffer, index, run)?;
     let (mut sum, mut lit) = ([0u64; 3], 0u64);
     for row in data.chunks_exact(pitch as usize) {
         for px in row[..(wd * 4) as usize].as_chunks::<4>().0 {

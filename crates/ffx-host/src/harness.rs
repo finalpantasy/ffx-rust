@@ -1491,6 +1491,33 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             }
             Ok(out)
         }
+        // fresh start|stop counts game-issued writes eligible for the
+        // swap-chain back buffer per complete present interval. It does no
+        // readback and does not claim those writes changed visible pixels.
+        "fresh" => match words.as_slice() {
+            ["fresh", "start"] => {
+                let mut gfx = shared.gfx.lock();
+                let g = gfx.as_mut().ok_or("no device yet")?;
+                g.fresh_start()?;
+                Ok(format!(
+                    "ok armed at present {}; ignoring next boundary",
+                    g.presents
+                ))
+            }
+            ["fresh", "stop"] => {
+                let mut gfx = shared.gfx.lock();
+                let g = gfx.as_mut().ok_or("no device yet")?;
+                let report = g.fresh_stop().ok_or("not running")?;
+                Ok(format!(
+                    "ok fresh {}/{} presents; {} write-eligible commands; {} ns",
+                    report.fresh_presents,
+                    report.measured_presents,
+                    report.write_commands,
+                    report.elapsed.as_nanos(),
+                ))
+            }
+            _ => Err("fresh start|stop".into()),
+        },
         // a scene-gate capture (docs/drawdiff.md, "Scene gates"):
         // `gfxcapture <dir> [hash] [frames N] [now] [async]`, `gfxcapture
         // result` (crate::gfx::gate)

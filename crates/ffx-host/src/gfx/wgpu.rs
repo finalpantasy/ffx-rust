@@ -53,7 +53,8 @@ mod present;
 mod regress;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use ::wgpu as w;
 use ffx_dxbc::Container;
@@ -63,6 +64,7 @@ use ffx_gfx::{DrawKind, Element, StateKind, Subresource};
 
 use crate::com::{E_FAIL, E_INVALIDARG, S_FALSE, S_OK};
 use crate::com_methods::class;
+use crate::exec::Shared;
 use crate::gfx::{Backend, Create, Op, SwapChainDesc};
 use crate::platform::GfxWindow;
 
@@ -74,8 +76,9 @@ const SRV_SLOTS: usize = 32;
 const SAMPLER_SLOTS: usize = 16;
 /// Constant buffer slots per stage (`D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT`).
 const CB_SLOTS: usize = 14;
-/// The most frames the CPU runs ahead of the GPU without a window.
+/// The number of submitted frames kept in flight after Present returns.
 const FRAMES_AHEAD: usize = 2;
+const GPU_WAIT_SLICE: Duration = Duration::from_millis(50);
 /// Bind groups kept before the cache starts over.
 const BIND_GROUP_CACHE: usize = 8192;
 
@@ -734,6 +737,7 @@ struct Dev {
 /// The wgpu back end.
 pub struct Wgpu {
     window: Option<Arc<dyn GfxWindow>>,
+    run: Weak<Shared>,
     dev: Option<Dev>,
     objects: IdMap<u32, Obj>,
     bound: Bound,
@@ -802,6 +806,7 @@ impl Wgpu {
     pub fn new(window: Option<Arc<dyn GfxWindow>>) -> Self {
         Self {
             window,
+            run: Weak::new(),
             dev: None,
             objects: IdMap::default(),
             bound: Bound::default(),
@@ -874,6 +879,16 @@ impl Wgpu {
     fn intern(&mut self, kind: u8, desc: &[u8]) -> u32 {
         let next = self.intern.len() as u32 + 1;
         *self.intern.entry((kind, desc.to_vec())).or_insert(next)
+    }
+
+    /// The fixed logical client size, when this back end's surface belongs
+    /// to the windowed swap chain that opted in.
+    fn fixed_client_size(&self) -> Option<(u32, u32)> {
+        self.window.as_ref()?;
+        let hwnd = self.swap_desc[11];
+        (hwnd != 0)
+            .then(|| crate::window::fixed_client_size(hwnd))
+            .flatten()
     }
 
     /// Makes the device (and the surface on the platform's window).
@@ -966,8 +981,12 @@ impl Wgpu {
             desc.height(),
             desc.format()
         ));
+        let mut present = present::State::new(instance, &device);
+        present.aspect_fit |= self.window.is_some()
+            && desc.window() != 0
+            && crate::window::fixed_client_size(desc.window()).is_some();
         self.dev = Some(Dev {
-            present: present::State::new(instance, &device),
+            present,
             adapter,
             device,
             queue,
@@ -3543,7 +3562,13 @@ impl Wgpu {
         mip: u32,
         layer: u32,
     ) -> Option<(u32, u32, Vec<u8>)> {
+        if run_overdue(&self.run) {
+            return None;
+        }
         self.flush();
+        if run_overdue(&self.run) {
+            return None;
+        }
         let dev = self.dev.as_ref()?;
         let (bytes, bw) = formats::block(format);
         let ext = texture.size().mip_level_size(mip, texture.dimension());
@@ -3593,8 +3618,11 @@ impl Wgpu {
                 depth_or_array_layers: depth,
             },
         );
-        dev.queue.submit([enc.finish()]);
-        let data = map_read(&dev.device, &buffer)?;
+        if run_overdue(&self.run) {
+            return None;
+        }
+        let index = dev.queue.submit([enc.finish()]);
+        let data = map_read(&dev.device, &buffer, index, &self.run)?;
         let mut out = Vec::with_capacity((row * rows * depth) as usize);
         for y in 0..(rows * depth) as usize {
             let at = y * pitch as usize;
@@ -3604,7 +3632,13 @@ impl Wgpu {
     }
 
     fn read_buffer(&mut self, buffer: &w::Buffer) -> Option<Vec<u8>> {
+        if run_overdue(&self.run) {
+            return None;
+        }
         self.flush();
+        if run_overdue(&self.run) {
+            return None;
+        }
         let dev = self.dev.as_ref()?;
         let rb = dev.device.create_buffer(&w::BufferDescriptor {
             label: Some("read-back"),
@@ -3616,8 +3650,30 @@ impl Wgpu {
             .device
             .create_command_encoder(&w::CommandEncoderDescriptor::default());
         enc.copy_buffer_to_buffer(buffer, 0, &rb, 0, buffer.size());
-        dev.queue.submit([enc.finish()]);
-        map_read(&dev.device, &rb)
+        if run_overdue(&self.run) {
+            return None;
+        }
+        let index = dev.queue.submit([enc.finish()]);
+        map_read(&dev.device, &rb, index, &self.run)
+    }
+
+    /// Keeps the oldest render submission tracked until the GPU confirms completion.
+    fn limit_in_flight(&mut self) -> bool {
+        if self.in_flight.len() <= FRAMES_AHEAD {
+            return true;
+        }
+        let (Some(dev), Some(oldest)) = (&self.dev, self.in_flight.front()) else {
+            return false;
+        };
+        let completed = {
+            let _span = crate::perf::span(crate::perf::Kind::GfxPollWait);
+            wait_for_submission(&dev.device, oldest, &self.run)
+        };
+        if !completed {
+            return false;
+        }
+        self.in_flight.pop_front();
+        true
     }
 
     /// The window's surface, configured for the window's size and the
@@ -3689,27 +3745,53 @@ impl Wgpu {
         true
     }
 
-    /// Shows the back buffer on the window.
-    fn show(&mut self) {
-        if !self.configure() {
-            self.surface_idle();
-            return;
+    /// Shows the back buffer on the window and returns the blit submission.
+    fn show(&mut self) -> Option<w::SubmissionIndex> {
+        if run_overdue(&self.run) {
+            return None;
         }
-        let Some(back) = self.back.clone() else {
-            return;
+        if !self.configure() {
+            if !run_overdue(&self.run) {
+                self.surface_idle();
+            }
+            return None;
+        }
+        if run_overdue(&self.run) {
+            return None;
+        }
+        let back = self.back.clone()?;
+        let dev = self.dev.as_ref()?;
+        let surface = dev.surface.as_ref()?;
+        let (_, pipeline, bgl, sampler) = dev.blit.as_ref()?;
+        let fit = if dev.present.aspect_fit {
+            dev.config.as_ref().and_then(|config| {
+                super::present_viewport::Viewport::fit(
+                    (back.width(), back.height()),
+                    (config.width, config.height),
+                )
+            })
+        } else {
+            None
         };
-        let Some(dev) = self.dev.as_ref() else {
-            return;
-        };
-        let (Some(surface), Some((_, pipeline, bgl, sampler))) = (&dev.surface, &dev.blit) else {
-            return;
-        };
-        let frame = match surface.get_current_texture() {
+        let acquired = surface.get_current_texture();
+        if run_overdue(&self.run) {
+            return None;
+        }
+        let frame = match acquired {
             w::CurrentSurfaceTexture::Success(t) | w::CurrentSurfaceTexture::Suboptimal(t) => t,
-            w::CurrentSurfaceTexture::Outdated => return self.surface_stale(false),
-            w::CurrentSurfaceTexture::Lost => return self.surface_stale(true),
+            w::CurrentSurfaceTexture::Outdated => {
+                self.surface_stale(false);
+                return None;
+            }
+            w::CurrentSurfaceTexture::Lost => {
+                self.surface_stale(true);
+                return None;
+            }
             // a timeout, an occluded surface, a validation error (noted)
-            _ => return self.surface_idle(),
+            _ => {
+                self.surface_idle();
+                return None;
+            }
         };
         let src = back.create_view(&w::TextureViewDescriptor {
             format: Some(back.format().remove_srgb_suffix()),
@@ -3756,28 +3838,80 @@ impl Wgpu {
             });
             rp.set_pipeline(pipeline);
             rp.set_bind_group(0, &bg, &[]);
+            if let Some(fit) = fit {
+                rp.set_viewport(fit.x, fit.y, fit.width, fit.height, 0.0, 1.0);
+            }
             rp.draw(0..3, 0..1);
         }
-        dev.queue.submit([enc.finish()]);
-        dev.present.shown(&dev.device, &dev.queue, &frame.texture);
-        dev.queue.present(frame);
+        if run_overdue(&self.run) {
+            return None;
+        }
+        let index = dev.queue.submit([enc.finish()]);
+        dev.present
+            .shown(&dev.device, &dev.queue, &frame.texture, &self.run);
+        if !run_overdue(&self.run) {
+            dev.queue.present(frame);
+        }
+        Some(index)
     }
 }
 
+fn run_overdue(run: &Weak<Shared>) -> bool {
+    run.upgrade().is_some_and(|shared| shared.overdue())
+}
+
+fn wait_for_submission(device: &w::Device, index: &w::SubmissionIndex, run: &Weak<Shared>) -> bool {
+    retry_gpu_wait(
+        || run_overdue(run),
+        || {
+            device.poll(w::PollType::Wait {
+                submission_index: Some(index.clone()),
+                timeout: Some(GPU_WAIT_SLICE),
+            })
+        },
+    )
+}
+
+fn retry_gpu_wait(
+    mut overdue: impl FnMut() -> bool,
+    mut poll: impl FnMut() -> Result<w::PollStatus, w::PollError>,
+) -> bool {
+    while !overdue() {
+        match poll() {
+            Ok(w::PollStatus::QueueEmpty | w::PollStatus::WaitSucceeded) => return true,
+            Err(w::PollError::Timeout) => continue,
+            result => {
+                crate::log::note(&format!("wgpu: unexpected GPU wait result: {result:?}"));
+                return false;
+            }
+        }
+    }
+    false
+}
+
 /// Maps `buffer` for reading and copies it out.
-fn map_read(device: &w::Device, buffer: &w::Buffer) -> Option<Vec<u8>> {
+fn map_read(
+    device: &w::Device,
+    buffer: &w::Buffer,
+    index: w::SubmissionIndex,
+    run: &Weak<Shared>,
+) -> Option<Vec<u8>> {
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(w::MapMode::Read, move |r| {
         let _ = tx.send(r.is_ok());
     });
-    device.poll(w::PollType::wait_indefinitely()).ok()?;
-    if !rx.recv().unwrap_or(false) {
-        return None;
-    }
-    let data = slice.get_mapped_range().ok()?.to_vec();
+    // A completed native wait also runs the mapping callback.
+    let data = if wait_for_submission(device, &index, run)
+        && !run_overdue(run)
+        && rx.try_recv() == Ok(true)
+    {
+        slice.get_mapped_range().ok().map(|mapped| mapped.to_vec())
+    } else {
+        None
+    };
     buffer.unmap();
-    Some(data)
+    data
 }
 
 fn view_dimension(d: Dim) -> w::TextureViewDimension {
@@ -3950,7 +4084,40 @@ fn put(out: &mut [u8], at: usize, b: &[u8]) {
     out[at..at + n].copy_from_slice(&b[..n]);
 }
 
+/// Resolves a windowed resize. `None` keeps the current buffer, including
+/// when a minimized surface has a zero physical extent.
+fn windowed_resize_extent(
+    requested: (u32, u32),
+    surface: (u32, u32),
+    fixed: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if fixed.is_some()
+        && (surface.0 == 0 || surface.1 == 0)
+        && (requested.0 == 0 || requested.1 == 0)
+    {
+        return None;
+    }
+    let (fallback_w, fallback_h) = fixed.unwrap_or(surface);
+    let size = (
+        if requested.0 == 0 {
+            fallback_w
+        } else {
+            requested.0
+        },
+        if requested.1 == 0 {
+            fallback_h
+        } else {
+            requested.1
+        },
+    );
+    (size.0 != 0 && size.1 != 0).then_some(size)
+}
+
 impl Backend for Wgpu {
+    fn attach_run(&mut self, shared: &Arc<Shared>) {
+        self.run = Arc::downgrade(shared);
+    }
+
     fn name(&self) -> &'static str {
         "wgpu"
     }
@@ -3977,7 +4144,9 @@ impl Backend for Wgpu {
         let sc = SwapChainDesc(self.swap_desc);
         let mut d = sc.back_buffer();
         if d[0] == 0 || d[1] == 0 {
-            let (ww, wh) = self.window.as_ref().map_or((1920, 1080), |w| w.size());
+            let (ww, wh) = self
+                .fixed_client_size()
+                .unwrap_or_else(|| self.window.as_ref().map_or((1920, 1080), |w| w.size()));
             if d[0] == 0 {
                 d[0] = if ww == 0 { 1920 } else { ww };
             }
@@ -4006,20 +4175,28 @@ impl Backend for Wgpu {
         // With no window, a zero dimension retains the current back buffer's
         // size. Before the first GetBuffer, use the swap-chain description or
         // the same defaults GetBuffer uses for missing dimensions.
-        let (ww, wh) = if let Some(window) = &self.window {
-            window.size()
+        let (w, h) = if let Some(window) = &self.window {
+            let Some(size) =
+                windowed_resize_extent((width, height), window.size(), self.fixed_client_size())
+            else {
+                // A minimized surface stays absent. Keep the logical buffer
+                // for a later restore rather than recreating it at this size.
+                return Some((self.swap_desc[0], self.swap_desc[1]));
+            };
+            size
         } else {
-            self.back_buffer_size().unwrap_or_else(|| {
+            let (ww, wh) = self.back_buffer_size().unwrap_or_else(|| {
                 let [w, h, ..] = self.swap_desc;
                 (if w == 0 { 1920 } else { w }, if h == 0 { 1080 } else { h })
-            })
+            });
+            let w = if width == 0 { ww } else { width };
+            let h = if height == 0 { wh } else { height };
+            if w == 0 || h == 0 {
+                // minimised: keep the buffer (DXGI keeps a size of at least 1)
+                return Some((self.swap_desc[0], self.swap_desc[1]));
+            }
+            (w, h)
         };
-        let w = if width == 0 { ww } else { width };
-        let h = if height == 0 { wh } else { height };
-        if w == 0 || h == 0 {
-            // minimised: keep the buffer (DXGI keeps a size of at least 1)
-            return Some((self.swap_desc[0], self.swap_desc[1]));
-        }
         self.swap_desc[0] = w;
         self.swap_desc[1] = h;
         if format != 0 {
@@ -4030,6 +4207,9 @@ impl Backend for Wgpu {
         if id == self.back_buffer {
             self.release(id);
             self.back = None;
+        }
+        if self.fixed_client_size().is_some() {
+            crate::window::update_fixed_client_size(self.swap_desc[11], (w, h));
         }
         Some((w, h))
     }
@@ -4321,22 +4501,19 @@ impl Backend for Wgpu {
 
     fn present(&mut self, sync: u32, _flags: u32) -> u32 {
         self.sync = sync;
+        if !self.limit_in_flight() || run_overdue(&self.run) {
+            return E_FAIL;
+        }
         let Some(index) = self.flush() else {
             return S_OK;
         };
-        {
+        let last = {
             let _span = crate::perf::span(crate::perf::Kind::GfxShow);
-            self.show();
-        }
-        self.in_flight.push_back(index);
-        if self.in_flight.len() > FRAMES_AHEAD
-            && let (Some(old), Some(dev)) = (self.in_flight.pop_front(), self.dev.as_ref())
-        {
-            let _span = crate::perf::span(crate::perf::Kind::GfxPollWait);
-            let _ = dev.device.poll(w::PollType::Wait {
-                submission_index: Some(old),
-                timeout: None,
-            });
+            self.show().unwrap_or(index)
+        };
+        self.in_flight.push_back(last);
+        if !self.limit_in_flight() || run_overdue(&self.run) {
+            return E_FAIL;
         }
         if let Some(dev) = self.dev.as_ref() {
             let _span = crate::perf::span(crate::perf::Kind::GfxPoll);
@@ -4347,6 +4524,10 @@ impl Backend for Wgpu {
 
     fn back_buffer_size(&self) -> Option<(u32, u32)> {
         self.back.as_ref().map(|t| (t.width(), t.height()))
+    }
+
+    fn preserves_present_aspect(&self) -> bool {
+        self.dev.as_ref().is_some_and(|dev| dev.present.aspect_fit)
     }
 
     fn back_buffer_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
@@ -4410,6 +4591,68 @@ impl Backend for Wgpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_wait_checks_the_watchdog_before_retrying_a_timeout() {
+        let mut deadlines = [false, true].into_iter();
+        let mut results = [Err(w::PollError::Timeout)].into_iter();
+        assert!(!retry_gpu_wait(
+            || deadlines.next().expect("two deadline checks"),
+            || results.next().expect("one GPU poll"),
+        ));
+        assert_eq!(deadlines.len(), 0);
+        assert_eq!(results.len(), 0);
+    }
+
+    #[test]
+    fn gpu_wait_retries_until_the_submission_has_completed() {
+        for complete in [w::PollStatus::WaitSucceeded, w::PollStatus::QueueEmpty] {
+            let mut deadlines = [false, false].into_iter();
+            let mut results = [Err(w::PollError::Timeout), Ok(complete)].into_iter();
+            assert!(retry_gpu_wait(
+                || deadlines.next().expect("two deadline checks"),
+                || results.next().expect("two GPU polls"),
+            ));
+            assert_eq!(deadlines.len(), 0);
+            assert_eq!(results.len(), 0);
+        }
+    }
+
+    #[test]
+    fn an_overdue_gpu_wait_never_polls_the_device() {
+        assert!(!retry_gpu_wait(
+            || true,
+            || panic!("overdue before polling")
+        ));
+    }
+
+    #[test]
+    fn windowed_resize_policy_keeps_fixed_extent_and_minimized_buffer() {
+        let fixed = Some((3840, 2160));
+        assert_eq!(
+            windowed_resize_extent((0, 0), (1280, 720), fixed),
+            Some((3840, 2160))
+        );
+        assert_eq!(
+            windowed_resize_extent((800, 0), (1280, 720), fixed),
+            Some((800, 2160))
+        );
+        assert_eq!(
+            windowed_resize_extent((0, 900), (1280, 720), fixed),
+            Some((3840, 900))
+        );
+        assert_eq!(
+            windowed_resize_extent((800, 600), (0, 0), fixed),
+            Some((800, 600))
+        );
+        assert_eq!(windowed_resize_extent((800, 0), (0, 0), fixed), None);
+        assert_eq!(windowed_resize_extent((0, 0), (0, 0), fixed), None);
+        assert_eq!(
+            windowed_resize_extent((0, 0), (1280, 720), None),
+            Some((1280, 720))
+        );
+        assert_eq!(windowed_resize_extent((0, 0), (0, 0), None), None);
+    }
 
     /// A device on any adapter (lavapipe on a machine without a GPU);
     /// `None` skips the test where there is none.

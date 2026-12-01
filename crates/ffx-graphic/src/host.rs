@@ -185,6 +185,11 @@ pub trait Host: Mem {
     /// address (matrices handed to `PhyreEngine`). Private to the calling
     /// thread; a bridge must not keep it across calls.
     fn scratch(&mut self) -> u32;
+
+    /// A screen position mapped into the game's fixed client, when enabled.
+    fn logical_client_point(&mut self, _hwnd: u32, _screen: (i32, i32)) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 /// The size of [`Host::scratch`].
@@ -206,6 +211,10 @@ thread_local! {
 /// are the ones this host always passed (`max_words`; a longer list is cut
 /// at the limit, as the fixed signatures cut it).
 impl Host for ffx_bridge::RawMem {
+    fn logical_client_point(&mut self, hwnd: u32, screen: (i32, i32)) -> Option<(i32, i32)> {
+        route::logical_client_point(hwnd, screen)
+    }
+
     fn scratch(&mut self) -> u32 {
         if let Some(at) = route::scratch(route::Scratch::Graphic) {
             return at;

@@ -606,7 +606,9 @@ pub mod mouse {
         if style & 0x00c0_0000 != 0 {
             y = y.wrapping_sub(import(h, GET_SYSTEM_METRICS, &[4]));
         }
-        let y = y as i32;
+        let (x, y) = h
+            .logical_client_point(hwnd, (px as i32, py as i32))
+            .unwrap_or((x, y as i32));
         h.write(mouse.wrapping_add(0x10c), x.wrapping_mul(0xff));
         h.write(mouse.wrapping_add(0x110), y.wrapping_mul(0xff));
         let z: i32 = h.read(frame + STATE + 8);

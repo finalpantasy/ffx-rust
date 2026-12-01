@@ -187,6 +187,8 @@ struct State {
     input: Vec<Input>,
     /// The pointer (fractions of the client area).
     pointer: Option<(f32, f32)>,
+    /// The fitted image size from the last overlay draw.
+    fitted_back_buffer: Option<(u32, u32)>,
     modifiers: egui::Modifiers,
     held: [bool; 256],
     presses: Vec<u16>,
@@ -316,6 +318,7 @@ pub fn init(found: &[Mod], running: &[Mod], settings: Option<&Path>) {
         texts: BTreeMap::new(),
         input: Vec::new(),
         pointer: None,
+        fitted_back_buffer: None,
         modifiers: egui::Modifiers::default(),
         held: [false; 256],
         presses: Vec::new(),
@@ -508,8 +511,7 @@ pub fn message(window: u32, message: u32, wparam: u32, lparam: u32) -> Taken {
             let (_, r) = crate::platform::get().client_rect(window);
             let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
             let (x, y) = point(lparam);
-            #[allow(clippy::cast_precision_loss)] // client pixels
-            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            let (fx, fy) = pointer_fraction(s.fitted_back_buffer, (w, h), (x, y));
             s.pointer = Some((fx, fy));
             let button = match message {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => Some(egui::PointerButton::Primary),
@@ -524,6 +526,21 @@ pub fn message(window: u32, message: u32, wparam: u32, lparam: u32) -> Taken {
             });
             Taken::Yes
         }
+    }
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_sign_loss)] // client extents are positive pixels
+fn pointer_fraction(
+    fitted_back_buffer: Option<(u32, u32)>,
+    (w, h): (i32, i32),
+    (x, y): (i32, i32),
+) -> (f32, f32) {
+    let (x, y) = (x as f32, y as f32);
+    match fitted_back_buffer.and_then(|source| {
+        crate::gfx::present_viewport::Viewport::fit(source, (w as u32, h as u32))
+    }) {
+        Some(fit) => fit.fractions(x, y),
+        None => (x / w as f32, y / h as f32),
     }
 }
 
@@ -662,8 +679,16 @@ pub fn show_values(mod_id: &str, pairs: &[(String, String)]) {
 /// Draws the overlay over the back buffer (the D3D11 layer's `Present`):
 /// `paint` draws egui's meshes and texture changes on the layer's back end
 /// (`crate::gfx::overlay`). `size` is the back buffer's.
-#[allow(clippy::too_many_lines)] // one frame of egui, in order
 pub fn draw(size: (u32, u32), paint: impl FnOnce(&crate::gfx::overlay::Paint<'_>)) {
+    draw_with_aspect_fit(size, false, paint);
+}
+
+#[allow(clippy::too_many_lines)] // one frame of egui, in order
+pub(crate) fn draw_with_aspect_fit(
+    size: (u32, u32),
+    aspect_fit: bool,
+    paint: impl FnOnce(&crate::gfx::overlay::Paint<'_>),
+) {
     if !on() || size.0 == 0 || size.1 == 0 {
         return;
     }
@@ -671,6 +696,7 @@ pub fn draw(size: (u32, u32), paint: impl FnOnce(&crate::gfx::overlay::Paint<'_>
     let Some(s) = guard.as_mut() else {
         return;
     };
+    s.fitted_back_buffer = aspect_fit.then_some(size);
     let open = OPEN.load(Ordering::Relaxed);
     let corner_text = s.texts.values().any(|t| t.corner != Corner::Window);
     if !corner_text && !open && !s.was_open {

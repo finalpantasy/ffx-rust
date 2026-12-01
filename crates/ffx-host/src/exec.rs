@@ -4030,6 +4030,10 @@ pub(crate) fn halted() -> ! {
 /// (`ffx_bridge::route`): calls through [`Exec::call`] (the table, the
 /// imports, Unicorn), memory from the arena, scratch and frames inside it.
 impl ffx_bridge::route::Router for Exec {
+    fn logical_client_point(&mut self, hwnd: u32, screen: (i32, i32)) -> Option<(i32, i32)> {
+        crate::window::logical_client_point(hwnd, screen)
+    }
+
     fn call(
         &mut self,
         addr: u32,

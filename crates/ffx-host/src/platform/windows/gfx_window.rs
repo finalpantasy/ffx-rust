@@ -99,15 +99,18 @@ pub(super) fn destroyed(h: HWND) {
 /// one, and with `FFX_HOST_WGPU_WINDOW=0` (the back end then draws
 /// offscreen, as it did on Windows before it had a window).
 pub(super) fn game() -> Option<Arc<dyn GfxWindow>> {
+    by_handle(GAME.load(Ordering::Relaxed) as HWND)
+}
+
+pub(super) fn by_handle(h: HWND) -> Option<Arc<dyn GfxWindow>> {
     if std::env::var("FFX_HOST_WGPU_WINDOW").is_ok_and(|v| v == "0") {
         return None;
     }
-    let h = GAME.load(Ordering::Relaxed);
     // SAFETY: a query of a handle value.
-    if h == 0 || unsafe { wm::IsWindow(h as HWND) } == 0 {
+    if h.is_null() || unsafe { wm::IsWindow(h) } == 0 {
         return None;
     }
-    Some(Arc::new(Win32Window::new(h as HWND)))
+    Some(Arc::new(Win32Window::new(h)))
 }
 
 /// A real window for the wgpu back end.

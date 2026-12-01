@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use ffx_bridge::Mem as _;
 use ffx_gfx::{Cmd, Element, Msg, StateKind, Subresource, ViewKind};
@@ -36,12 +37,13 @@ use crate::com::{
     E_POINTER, S_FALSE, S_OK,
 };
 use crate::com_methods::{CLASSES, Returns, class};
-use crate::exec::{Exec, Stop};
+use crate::exec::{Exec, Shared, Stop};
 use crate::table::{Args, Ret};
 
 mod composite;
 pub mod gate;
 pub mod overlay;
+pub(crate) mod present_viewport;
 pub mod trace;
 #[cfg(feature = "gfx-wgpu")]
 pub mod wgpu;
@@ -357,6 +359,8 @@ pub enum Op<'a> {
 pub trait Backend: Send {
     /// Its name, for the report.
     fn name(&self) -> &'static str;
+    /// Connects blocking backend work to the executor's stop signal and budget.
+    fn attach_run(&mut self, _shared: &Arc<Shared>) {}
     /// The device and the swap chain (`D3D11CreateDeviceAndSwapChain`):
     /// an `HRESULT`.
     fn create_device(&mut self, desc: &SwapChainDesc, flags: u32) -> u32;
@@ -405,6 +409,10 @@ pub trait Backend: Send {
     /// overlay lays itself out on it).
     fn back_buffer_size(&self) -> Option<(u32, u32)> {
         None
+    }
+    /// Whether presenting centers an aspect-preserving viewport on the client area.
+    fn preserves_present_aspect(&self) -> bool {
+        false
     }
     /// The back buffer as it is now, BGRA rows (the harness's `shot`);
     /// `None` without a real one.
@@ -593,6 +601,86 @@ struct Mapping {
 
 /// `D3D11_MAP_WRITE_DISCARD`.
 const MAP_WRITE_DISCARD: u32 = 4;
+
+/// Queries presentation availability.
+const DXGI_PRESENT_TEST: u32 = 1;
+
+/// Counts write-eligible commands targeting the swap-chain back buffer.
+///
+/// The first present after arming is a baseline boundary: writes before it
+/// may belong to a partial frame and are discarded. Later writes count only
+/// when their interval reaches present; stopping drops the incomplete
+/// interval. This observes commands, not changed pixels or scanout.
+#[derive(Debug, Default)]
+struct FreshWrites {
+    active: bool,
+    first_present: Option<Instant>,
+    elapsed: Duration,
+    pending_commands: u64,
+    write_commands: u64,
+    measured_presents: u64,
+    fresh_presents: u64,
+}
+
+/// A completed write-eligibility window from fresh start|stop.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FreshReport {
+    /// Complete presents measured after the baseline boundary.
+    pub(crate) measured_presents: u64,
+    /// Measured presents with at least one write-eligible command.
+    pub(crate) fresh_presents: u64,
+    /// Write-eligible commands in complete measured intervals.
+    pub(crate) write_commands: u64,
+    /// Time between the baseline present and the last complete interval.
+    pub(crate) elapsed: Duration,
+}
+
+impl FreshWrites {
+    fn start(&mut self) -> bool {
+        if self.active {
+            return false;
+        }
+        *self = Self {
+            active: true,
+            ..Self::default()
+        };
+        true
+    }
+    fn write(&mut self) {
+        if self.active {
+            self.pending_commands = self.pending_commands.saturating_add(1);
+        }
+    }
+    fn present(&mut self, now: Instant) {
+        if !self.active {
+            return;
+        }
+        if let Some(start) = self.first_present {
+            self.elapsed = now.saturating_duration_since(start);
+            self.measured_presents = self.measured_presents.saturating_add(1);
+            self.write_commands = self.write_commands.saturating_add(self.pending_commands);
+            if self.pending_commands > 0 {
+                self.fresh_presents = self.fresh_presents.saturating_add(1);
+            }
+        } else {
+            self.first_present = Some(now);
+        }
+        self.pending_commands = 0;
+    }
+    fn stop(&mut self) -> Option<FreshReport> {
+        if !self.active {
+            return None;
+        }
+        let report = FreshReport {
+            measured_presents: self.measured_presents,
+            fresh_presents: self.fresh_presents,
+            write_commands: self.write_commands,
+            elapsed: self.elapsed,
+        };
+        *self = Self::default();
+        Some(report)
+    }
+}
 
 /// Discarding maps of buffers upload only the pages written
 /// ([`Op::Unmapped`]) unless `FFX_HOST_UNMAP_ALL=1`.
@@ -878,6 +966,8 @@ pub struct Gfx {
     cmds: Vec<Cmd>,
     /// `Present` calls so far.
     pub presents: u32,
+    /// The opt-in host diagnostic for back-buffer write eligibility.
+    fresh: FreshWrites,
     stream: Vec<u8>,
     log: Vec<String>,
     /// Calls per method (`Interface::Method`).
@@ -1096,11 +1186,20 @@ impl Gfx {
     /// # Errors
     /// When the COM stub region can't be mapped.
     pub fn new(e: &Exec, config: Config, desc: SwapChainDesc, flags: u32) -> crate::Result<Self> {
-        let backend: Box<dyn Backend> = match config.backend {
+        let mut backend: Box<dyn Backend> = match config.backend {
             Choice::Null => Box::new(Null::default()),
             Choice::Default => crate::platform::get().graphics(),
-            Choice::Wgpu => wgpu_backend(crate::platform::get().gfx_window()),
+            Choice::Wgpu => {
+                let platform = crate::platform::get();
+                let window = if crate::window::fixed_client_size(desc.window()).is_some() {
+                    platform.gfx_window_for(desc.window())
+                } else {
+                    platform.gfx_window()
+                };
+                wgpu_backend(window)
+            }
         };
+        backend.attach_run(e.shared());
         // `FFX_HOST_GFX_TRACE`: every back-end call on file too ([`trace`])
         let backend = match std::env::var_os("FFX_HOST_GFX_TRACE").filter(|v| !v.is_empty()) {
             Some(path) => match trace::Tee::create(std::path::Path::new(&path)) {
@@ -1140,6 +1239,7 @@ impl Gfx {
             bound: Bound::default(),
             cmds: Vec::new(),
             presents: 0,
+            fresh: FreshWrites::default(),
             stream: Vec::new(),
             log: Vec::new(),
             counts: Counts::new(),
@@ -1710,6 +1810,26 @@ impl Gfx {
         v
     }
 
+    /// Arms the diagnostic, skipping the next present as a baseline.
+    pub(crate) fn fresh_start(&mut self) -> Result<(), &'static str> {
+        if self.fresh.start() {
+            Ok(())
+        } else {
+            Err("already running")
+        }
+    }
+
+    /// Stops the diagnostic and returns only complete measured intervals.
+    pub(crate) fn fresh_stop(&mut self) -> Option<FreshReport> {
+        self.fresh.stop()
+    }
+
+    fn is_back_buffer_rtv(&self, id: u32) -> bool {
+        self.views
+            .get(&id)
+            .is_some_and(|view| view.rtv && view.resource == self.back_buffer)
+    }
+
     fn draw(&mut self, e: &Exec, kind: ffx_gfx::DrawKind, p: [u32; 5]) {
         use ffx_gfx::DrawKind as K;
         // the draw's record (its constant buffers' bytes, its bindings)
@@ -1927,6 +2047,9 @@ impl Gfx {
     fn update(&mut self, e: &Exec, a: &[u32]) {
         let mem = e.mem();
         let (id, sub, bx, src, pitch, depth) = (a[1], a[2], read_box(&mem, a[3]), a[4], a[5], a[6]);
+        if self.fresh.active && id == self.back_buffer {
+            self.fresh.write();
+        }
         let Some(r) = self.resources.get(&id) else {
             return;
         };
@@ -2026,6 +2149,9 @@ impl Gfx {
             }
         }
         let hr = self.backend.present(a[1], a[2]);
+        if self.fresh.active && hr == S_OK && a[2] & DXGI_PRESENT_TEST == 0 {
+            self.fresh.present(Instant::now());
+        }
         let f = self.frame();
         self.gate_present(e, &f);
         self.emit(&Msg::Frame(f));
@@ -2071,7 +2197,10 @@ impl Gfx {
             .backend
             .back_buffer_size()
             .unwrap_or((self.desc.0[0], self.desc.0[1]));
-        crate::overlay::draw(size, |paint| self.paint_overlay(target, size, paint));
+        let aspect_fit = self.backend.preserves_present_aspect();
+        crate::overlay::draw_with_aspect_fit(size, aspect_fit, |paint| {
+            self.paint_overlay(target, size, paint);
+        });
     }
 
     /// A gate capture's `Present` ([`gate::Store::present`]): this frame
@@ -2728,14 +2857,29 @@ impl Gfx {
                 self.backend.op(&Op::Scissors(v));
             }
             Ctx::Draw(kind) => {
+                use ffx_gfx::DrawKind as K;
                 let mut p = [0u32; 5];
                 for (i, w) in a[1..].iter().take(5).enumerate() {
                     p[i] = *w;
+                }
+                if self.fresh.active
+                    && p[0] != 0
+                    && (!matches!(kind, K::Instanced | K::IndexedInstanced) || p[1] != 0)
+                    && self
+                        .bound
+                        .rtv
+                        .iter()
+                        .any(|&view| self.is_back_buffer_rtv(view))
+                {
+                    self.fresh.write();
                 }
                 self.draw(e, kind, p);
                 self.backend.op(&Op::Draw(kind, p));
             }
             Ctx::ClearTarget => {
+                if self.fresh.active && self.is_back_buffer_rtv(a[1]) {
+                    self.fresh.write();
+                }
                 let color = if a[2] == 0 {
                     [0.0; 4]
                 } else {
@@ -2758,11 +2902,17 @@ impl Gfx {
                     .op(&Op::ClearDepth(a[1], a[2], f(a[3]), stencil));
             }
             Ctx::CopyResource => {
+                if self.fresh.active && a[1] == self.back_buffer {
+                    self.fresh.write();
+                }
                 self.copy_contents(e, a[1], a[2]);
                 self.texture_copied(a[1], a[2]);
                 self.backend.op(&Op::Copy(a[1], a[2]));
             }
             Ctx::CopyRegion => {
+                if self.fresh.active && a[1] == self.back_buffer {
+                    self.fresh.write();
+                }
                 let bx = read_box(&mem, a[8]);
                 self.region_copied(a[1], a[6]);
                 self.backend.op(&Op::CopyRegion(
@@ -2786,6 +2936,9 @@ impl Gfx {
             }
             Ctx::GenerateMips => self.backend.op(&Op::GenerateMips(a[1])),
             Ctx::Resolve => {
+                if self.fresh.active && a[1] == self.back_buffer {
+                    self.fresh.write();
+                }
                 self.region_copied(a[1], a[3]);
                 self.backend
                     .op(&Op::Resolve([a[1], a[2], a[3], a[4], a[5]]));
@@ -3170,6 +3323,69 @@ pub fn write_shared(shared: &crate::exec::Shared, dir: &std::path::Path) -> std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_tracker_ignores_writes_before_its_first_complete_boundary() {
+        let mut fresh = FreshWrites::default();
+        assert!(fresh.start());
+        fresh.write();
+        let start = Instant::now();
+        fresh.present(start); // baseline boundary: discard the partial interval
+        fresh.write();
+        fresh.present(start + Duration::from_millis(12));
+        let report = fresh.stop().unwrap();
+        assert_eq!(report.measured_presents, 1);
+        assert_eq!(report.fresh_presents, 1);
+        assert_eq!(report.write_commands, 1);
+        assert_eq!(report.elapsed, Duration::from_millis(12));
+    }
+
+    #[test]
+    fn fresh_tracker_counts_one_fresh_present_and_resets_after_stale_ones() {
+        let mut fresh = FreshWrites::default();
+        assert!(fresh.start());
+        let start = Instant::now();
+        fresh.present(start);
+        fresh.present(start + Duration::from_millis(5));
+        fresh.write();
+        fresh.write();
+        fresh.present(start + Duration::from_millis(20));
+        fresh.present(start + Duration::from_millis(27));
+        let report = fresh.stop().unwrap();
+        assert_eq!(report.measured_presents, 3);
+        assert_eq!(report.fresh_presents, 1);
+        assert_eq!(report.write_commands, 2);
+        assert_eq!(report.elapsed, Duration::from_millis(27));
+    }
+
+    #[test]
+    fn fresh_tracker_is_idle_until_started_and_rejects_a_second_start() {
+        let mut fresh = FreshWrites::default();
+        fresh.write();
+        fresh.present(Instant::now());
+        assert!(fresh.stop().is_none());
+        assert!(fresh.start());
+        assert!(!fresh.start());
+    }
+
+    #[test]
+    fn fresh_tracker_discards_partial_stop_and_restart_is_clean() {
+        let mut fresh = FreshWrites::default();
+        assert!(fresh.start());
+        fresh.present(Instant::now());
+        fresh.write(); // incomplete interval when stopped
+        assert_eq!(fresh.stop(), Some(FreshReport::default()));
+
+        assert!(fresh.start());
+        let start = Instant::now();
+        fresh.present(start);
+        fresh.present(start + Duration::from_millis(6));
+        let report = fresh.stop().unwrap();
+        assert_eq!(report.measured_presents, 1);
+        assert_eq!(report.fresh_presents, 0);
+        assert_eq!(report.write_commands, 0);
+        assert_eq!(report.elapsed, Duration::from_millis(6));
+    }
 
     #[test]
     fn texture_subresources_follow_d3d11_order_and_block_sizes() {

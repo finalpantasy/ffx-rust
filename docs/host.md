@@ -1065,9 +1065,23 @@ client size, and `on_window_thread`, which runs the surface's creation on
 the thread that owns the window (Metal wants the main thread). With a
 window the back end makes a surface and presents onto it; without one it
 draws offscreen (headless runs, tests, replays). Either way it draws into
-an offscreen back buffer of the swap chain's size and format; `Present`
-stretches it over the surface (linear), which has the window's client
-size. `FFX_HOST_WGPU_BACKEND` (`vulkan`, `dx12`, `metal`, `gl`) and
+an offscreen back buffer of the swap chain's size and format. `Present`
+stretches it over the surface (linear) by default. With
+`FFX_HOST_WGPU_ASPECT_FIT=1`, it centers an aspect-preserving viewport and
+leaves black bars from the existing clear. It uses the game's back-buffer
+dimensions and configured surface size; the internal render size is
+unchanged. The mod overlay maps client input through that same viewport.
+The option has no effect without a window.
+
+In Windows windowed mode with `FFX_HOST_GFX=wgpu`, set
+`FFX_HOST_WGPU_CLIENT=1280x720` to choose the initial physical client
+size. `Resolution` in `GameSetting.ini` still sets the game's internal
+size. For example, `Resolution=3840*2160` renders at 4K inside a
+1280×720 window. The window fits the image to its current client area
+and maps pointer input through the fitted viewport. This option applies
+to the standalone game's captioned window.
+
+`FFX_HOST_WGPU_BACKEND` (`vulkan`, `dx12`, `metal`, `gl`) and
 `FFX_HOST_WGPU_ADAPTER` (a part of the adapter's name, e.g. `llvmpipe`)
 choose the API and the GPU; with a window the named adapter must be able
 to show on it (`Adapter::is_surface_supported`): a match that can't is

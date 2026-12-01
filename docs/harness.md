@@ -2455,8 +2455,9 @@ records).
   archive reader under `debugLoadForViewer` in the table,
   `crates/ffx-host/src/devsave.rs`; "Developer saves"), `trace`, `events`,
   `read`, `readp`, `readabs`, `write`, `writep`, `keys`, `key`, `pad`,
-  `press`, `shot`, `gfxcapture`, `notes` (the run's notes so far, a
-  failed game thread among them, listed as `events` lists), `stacks`
+  `press`, `shot`, `fresh start|stop` (the successful-present write
+  counter, below), `gfxcapture`, `notes` (the run's notes so far, a failed
+  game thread among them, listed as `events` lists), `stacks`
   (every game thread's emulated call stack on one line, threads apart by
   ` | `: first the clock's state, the render lock's owner, recursion and
   waiters and the loader's two request lists; then per thread its role
@@ -2542,6 +2543,28 @@ records).
   later one, into a 32-bit BMP; the reply says `update <n>`, as the hook's.
   With the null device (`--gfx-null`) there is nothing to read and `shot`
   fails.
+- **Fresh presents.** `fresh start` arms a write-eligibility counter. Its
+  reply gives the current host Present-call count and says the next boundary
+  is ignored; the first later successful `S_OK`, non-test `Present` is the
+  baseline, so writes before it are discarded. Each later successful
+  `S_OK`, non-test `Present` closes a measured interval. `fresh stop` replies
+  `ok fresh <eligible>/<total> presents; <commands> write-eligible
+  commands; <ns> ns`: eligible counts intervals with at least one recognized
+  command targeting the swap-chain back buffer, total counts all complete
+  successful intervals, commands counts those eligible commands, and elapsed
+  time runs from the baseline through the last complete interval. Stopping
+  drops any incomplete interval. The counter recognizes draws, clears,
+  updates, copies and resolves. It does not read pixels, prove pixel changes,
+  observe scanout, or count shader UAV/compute and other uninstrumented writes.
+  The result is a game-side submission rate; it does not establish monitor
+  refresh or displayed FPS.
+
+  For a wall-clock cadence probe, set `FFX_HOST_CLOCK=real` and leave
+  lockstep off; fast or virtual-clock runs measure how quickly the host can
+  process frames, not real-time cadence. To use wgpu without a window, set
+  `FFX_HOST_PLATFORM=headless` and `FFX_HOST_GFX=wgpu`. The harness `notes`
+  command reports the chosen adapter, backend and driver in its `gfx wgpu:`
+  note; `FFX_HOST_WGPU_ADAPTER` can select an adapter by name substring.
 - **Draw streams.** `gfxcapture <dir>` writes ffx-rust's recording so far
   (`capture.ffxgfx` from the first `Present`, `calls.txt`); the recording
   is kept only with `FFX_HOST_GFX_RECORD=1` (it grows by every frame's
