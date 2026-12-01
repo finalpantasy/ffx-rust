@@ -100,7 +100,7 @@ fn group_layout(
             TextureKind::Multisampled => wgpu::TextureSampleType::Float { filterable: false },
             TextureKind::Uint => wgpu::TextureSampleType::Uint,
             TextureKind::Sint => wgpu::TextureSampleType::Sint,
-            TextureKind::Depth => wgpu::TextureSampleType::Depth,
+            TextureKind::Depth | TextureKind::MultisampledDepth => wgpu::TextureSampleType::Depth,
         };
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: wgsl::TEXTURE_BINDING + t.slot,
@@ -108,7 +108,7 @@ fn group_layout(
             ty: wgpu::BindingType::Texture {
                 sample_type,
                 view_dimension: view_dimension(t.dim),
-                multisampled: t.kind == TextureKind::Multisampled,
+                multisampled: t.kind.is_multisampled(),
             },
             count: None,
         });
@@ -676,15 +676,13 @@ impl Renderer {
         let format = match kind {
             TextureKind::Uint => wgpu::TextureFormat::Rgba8Uint,
             TextureKind::Sint => wgpu::TextureFormat::Rgba8Sint,
-            TextureKind::Depth => wgpu::TextureFormat::Depth32Float,
+            TextureKind::Depth | TextureKind::MultisampledDepth => {
+                wgpu::TextureFormat::Depth32Float
+            }
             _ => wgpu::TextureFormat::Rgba8Unorm,
         };
         let layers = if dim == Dim::TextureCube { 6 } else { 1 };
-        let samples = if kind == TextureKind::Multisampled {
-            4
-        } else {
-            1
-        };
+        let samples = if kind.is_multisampled() { 4 } else { 1 };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("dummy"),
             size: wgpu::Extent3d {
@@ -769,7 +767,12 @@ impl Renderer {
         for t in &shader.textures {
             let id = srvs.iter().find(|s| u32::from(s.0) == t.slot).map(|s| s.1);
             let view = id
-                .and_then(|id| self.texture_view(id, t.kind == TextureKind::Depth))
+                .and_then(|id| {
+                    self.texture_view(
+                        id,
+                        matches!(t.kind, TextureKind::Depth | TextureKind::MultisampledDepth),
+                    )
+                })
                 .unwrap_or_else(|| self.dummy(t.kind, t.dim));
             views.push((t.slot, view));
         }

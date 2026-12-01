@@ -147,6 +147,14 @@ pub enum TextureKind {
     Sint,
     Depth,
     Multisampled,
+    MultisampledDepth,
+}
+
+impl TextureKind {
+    #[must_use]
+    pub const fn is_multisampled(self) -> bool {
+        matches!(self, Self::Multisampled | Self::MultisampledDepth)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -630,6 +638,12 @@ impl Gen {
                 let s = self.src(&o[3], Ty::I32)?;
                 let tn = o[2].number();
                 let value = format!("textureLoad(t{tn}, ({c}).xy, ({s}).x)");
+                let value = if t.kind == TextureKind::MultisampledDepth {
+                    // D3D's single-channel depth view puts the depth in red.
+                    format!("vec4<f32>({value}, 0.0, 0.0, 1.0)")
+                } else {
+                    value
+                };
                 let raw = Self::texel(&value, &o[2], t.kind);
                 self.store(&o[0], &raw, Ty::U32, false)?;
             }
@@ -638,12 +652,12 @@ impl Gen {
                 let tn = o[2].number();
                 let t = self.texture(&o[2])?.clone();
                 let swz = swizzle(o[2].select);
-                let dims = if t.kind == TextureKind::Multisampled {
+                let dims = if t.kind.is_multisampled() {
                     format!("textureDimensions(t{tn})")
                 } else {
                     format!("textureDimensions(t{tn}, {mip})")
                 };
-                let levels = if t.kind == TextureKind::Multisampled {
+                let levels = if t.kind.is_multisampled() {
                     "1u".to_owned()
                 } else {
                     format!("textureNumLevels(t{tn})")
@@ -678,6 +692,7 @@ fn texture_type(t: &TextureBinding) -> String {
             _ => "texture_depth_2d".into(),
         },
         TextureKind::Multisampled => "texture_multisampled_2d<f32>".into(),
+        TextureKind::MultisampledDepth => "texture_depth_multisampled_2d".into(),
         TextureKind::Uint => format!("texture_{dim}<u32>"),
         TextureKind::Sint => format!("texture_{dim}<i32>"),
         TextureKind::Float => format!("texture_{dim}<f32>"),
@@ -689,8 +704,22 @@ fn texture_type(t: &TextureBinding) -> String {
 ///
 /// # Errors
 /// When the bytecode does not decode or uses something unsupported.
-#[allow(clippy::too_many_lines)] // one pass over declarations and code
 pub fn translate(c: &Container, varyings: &[Varying], group: u32) -> Result<Shader> {
+    translate_with_multisampled_depth(c, varyings, group, 0)
+}
+
+/// Translates a stage with depth-only views in the specified multisampled SRV slots.
+/// DXBC describes both color and depth views as floating-point resources.
+///
+/// # Errors
+/// When the bytecode does not decode or uses something unsupported.
+#[allow(clippy::too_many_lines)] // one pass over declarations and code
+pub fn translate_with_multisampled_depth(
+    c: &Container,
+    varyings: &[Varying],
+    group: u32,
+    depth_slots: u32,
+) -> Result<Shader> {
     let program = c.program_code()?;
     let vertex = program.kind == 1;
     if !matches!(program.kind, 0 | 1) {
@@ -720,7 +749,11 @@ pub fn translate(c: &Container, varyings: &[Varying], group: u32) -> Result<Shad
                 let kind = if comparison.contains(slot) {
                     TextureKind::Depth
                 } else if matches!(dim, Dim::Texture2DMs(_)) {
-                    TextureKind::Multisampled
+                    if depth_slots & 1u32.checked_shl(*slot).unwrap_or(0) != 0 {
+                        TextureKind::MultisampledDepth
+                    } else {
+                        TextureKind::Multisampled
+                    }
                 } else {
                     match ret {
                         3 => TextureKind::Sint,
