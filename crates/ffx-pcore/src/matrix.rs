@@ -578,7 +578,7 @@ mod tests {
                 // infinities, the largest numbers
                 4 => [0x7f80_0000, 0xff80_0000, 0x7f7f_ffff, 0x8000_0000][(b & 3) as usize],
                 // ordinary values, mixed magnitudes
-                5 => (1.0f32 + (b % 1000) as f32 / 7.0).to_bits(),
+                5 => ((1.0 + f64::from(b % 1000) / 7.0) as f32).to_bits(),
                 6 => (-(f64::from(b % 20_000) / 3.0) as f32).to_bits(),
                 7 => 0x3f80_0000 | (b & 0x007f_ffff),
                 _ => 0x3380_0000 | (b & 0x00ff_ffff),
@@ -602,8 +602,8 @@ mod tests {
         let mut rng = Rng(seed);
         for i in 0..30_000 {
             let mut mem = VecMem::new(BASE, LEN);
-            for w in mem.bytes.chunks_exact_mut(4) {
-                w.copy_from_slice(&rng.word().to_le_bytes());
+            for w in mem.bytes.as_chunks_mut::<4>().0 {
+                *w = rng.word().to_le_bytes();
             }
             let mut a = [0u32; 4];
             let kind = rng.below(4);
