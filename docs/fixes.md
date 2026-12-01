@@ -56,11 +56,35 @@ registry, the implementer's work not landed.
 
 | Id | Symptom | Function, address | Change | Source | Tests | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| `farplane-video` | The Farplane's background movie does not play | `Native_b00a_MovieStartPicture` `0x0076eb80` (`native_chr::native_b00a`) | Not in this build: the change is on the branch `claude/fx-farplane` until a game run at the Farplane shows the movie plays and ends | native_chr.rs (design scout); docs/formats/platform.md | on the branch | held |
+| `farplane-video` | The Farplane's background movie never plays on PC | `Native_b00a_MovieStartPicture` `0x0076eb80` (`native_chr::native_b00a`, inner `movie_start_with`) | The original takes `je` at `0x0076ebb4` when `graphicInitFMVPlayer` returns 0 (the player is set up), skipping `graphicPlayVideo(0)`, `g_WaitFramesByTime`, `g_MovieDone` and `g_MoviePictureOn`. On: 0 starts the movie and a nonzero result skips it. Off: the original's inverted check | docs/formats/platform.md (the `0x0076ebb4` branch); ffx-demaster and Nexus mod 355 patch the branch to `90 90` | `movie_start_keeps_the_inverted_check` (off), `movie_start_fixed_plays_on_success` (on); headless game run at the Farplane, below | landed |
 | `battle-over-16-hits` | An action with more than 16 hits on one target writes past the 16-entry damage results block (docs/formats/battle.md, "Known original bug") | `MsCalcDamage` `0x00789740` (`ffx_battle::damage::bridge::ms_calc_damage`) | The hit count is clamped at entry to 16 minus the results already in the block, so the loop and the count write stay within 16; the first 16 results are the original's | docs/formats/battle.md; FFX.exe `0x00789740` | `hits_to_append_caps_at_16_results` | landed |
 | `rumble-graded` | Rumble strength wraps instead of grading: the game keeps the low word of the 0..255 strength byte times 65535.0 (the double at `0x00b170d8`), so 1 gives 0xffff and 255 gives 0xff01 | `PadXInput_Update` `0x0062dba0` (`ffx_pother_b::m5p_framework_input_left2::xinput_pad_update`) | The product is divided by 255 first (byte times 257), so 0..255 maps onto 0..65535 in order and 255 is full motor speed | the original machine code and the constant in FFX.exe | `motor_word_original_wraps`, `motor_word_fixed_is_graded` | landed |
 | `dpi-aware` | The window has the wrong pixel size on a scaled display: without DPI awareness Windows scales the window, so 3840x2160 on a 150% display gives a smaller window | host (window), no port | The process is per-monitor DPI aware (V2), so the window has the pixel size the settings ask for; `FFX_HOST_DPI_AWARE=0` or `1` still wins when set | crates/ffx-host/src/platform/windows.rs `dpi_awareness` | `dpi_awareness_is_opt_in_without_the_fix`, `dpi_awareness_is_on_with_the_fix_unless_the_variable_says_0` | landed |
 | `keep-display-awake` | The system and display can sleep during play: the host's `SetThreadExecutionState` stand-in answered 1 and ignored the flags | host (imports), no port | The game's flags (as `PApplication_Startup` `0x00629a40` passes them, docs/formats/platform.md) go to the real `SetThreadExecutionState` on Windows, and the state is cleared at `ExitProcess`; not forwarded under `FFX_HARNESS` | crates/ffx-host/src/imports.rs `set_thread_execution_state` | `execution_state_is_not_forwarded_without_the_fix`, `execution_state_is_forwarded_with_the_fix_except_in_the_harness` | landed |
+
+### Evidence: `farplane-video` (2026-12-01)
+
+A headless run of `ffx-rust` (null gfx and wgpu offscreen, `FFX_HOST_PLATFORM=headless`,
+harness, no window) on a copy of a mid-game save (Guadosalam) whose
+map word was set to `ikai0800` (map 213; entry 213 of the map name table
+`eventid.bin` builds, `initEventList` `0x00907f50`; the save's CRC
+recomputed, `loadsave <path>`). `FFX_FIXES` set per run; the harness runs
+with no fixes unless asked.
+
+| Run | `g_MoviePictureOn` (`0x0112a00c`) | Player (`+0x6d0` playing, `+0x6d8` frame) | Files opened | Picture |
+| --- | --- | --- | --- | --- |
+| `FFX_FIXES=none` (the original's branch) | 0 | not playing, frame 0 for 3,600 updates | no `fal_jp.webm` | grey void behind the rock path |
+| `FFX_FIXES=farplane-video` | 1 (`g_WaitFramesByTime` 1) | playing, frame 0, 14, 30, 47 ... 14,470 over 14,400 updates; never paused or ended | `video/fal_jp.webm` once | the golden Farplane video fills the sides |
+
+The movie is a loop: `graphicInitFMVPlayer(104, 0x80)` loops, and
+`graphicGetVideoEndTime` (`0x00641140`) answers 90 frames, so the frame
+counter (it counts shown frames, not the position in the file) passes the
+end about 160 times in 14,400 updates with the file opened once. The
+shots two loops apart (frames 462 and 552, both 12 into the loop) are
+identical pixel for pixel over the video's visible edges, and differ from
+the shot half a loop away. A looping movie never reports ended
+(`platform.md`, "Threads, timing and sound"), so "ends" never happens at
+the Farplane; the other movies (`0xb000`) are not changed.
 
 ## Adding a fix
 

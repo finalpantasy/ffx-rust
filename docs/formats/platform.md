@@ -535,7 +535,9 @@ picture movie is never played. Its only real user is the Farplane
 (`ikai0800`, worker 25 entry 0: movie 104, flags `0x480`, `0x80` the
 loop; the others are the dev maps `test01`/`test11`), whose background
 video therefore never shows on PC. ffx-demaster (`docs/patches.md`) and
-Nexus mod 355 replace the branch with `90 90`.
+Nexus mod 355 replace the branch with `90 90`. ffx-rust's `farplane-video`
+fix (`docs/fixes.md`) starts the movie on 0 instead; a headless run at the
+Farplane played it (a 90-frame loop).
 
 Texture videos (video on map geometry, no sound) use a second player in
 the scene (`scene+0xde8`, `PhyreScene_textureVideoLoad` `0x0066fb70`,
