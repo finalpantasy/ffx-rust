@@ -36,16 +36,20 @@ pub enum Fix {
     /// `keep-display-awake`: the display stays awake during play, as the
     /// game asks.
     KeepDisplayAwake,
+    /// `english-text-typos`: typos in the English game text are corrected
+    /// as the tables load.
+    EnglishTextTypos,
 }
 
 impl Fix {
     /// Every fix, in bit order.
-    pub const ALL: [Fix; 5] = [
+    pub const ALL: [Fix; 6] = [
         Fix::FarplaneVideo,
         Fix::BattleOver16Hits,
         Fix::RumbleGraded,
         Fix::DpiAware,
         Fix::KeepDisplayAwake,
+        Fix::EnglishTextTypos,
     ];
 
     /// The id players and `FFX_FIXES` use (the settings key).
@@ -57,6 +61,7 @@ impl Fix {
             Fix::RumbleGraded => "rumble-graded",
             Fix::DpiAware => "dpi-aware",
             Fix::KeepDisplayAwake => "keep-display-awake",
+            Fix::EnglishTextTypos => "english-text-typos",
         }
     }
 

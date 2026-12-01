@@ -154,6 +154,30 @@ my story.") and finds the modded table in the running game; a screenshot
 (`examples/mod_probe.rs` with a screenshot folder) showed the new
 subtitle.
 
+## English typo corrections
+
+With the `english-text-typos` fix (`docs/fixes.md`) on, `TKMallocAndReadEventMessage`
+(`ffx_menu::m5m_k::bridge::event_file`) corrects typos in three shipped English
+strings as it reads the file: the block it allocates is `text_fix::GROWTH` (0x100)
+bytes larger, the file's bytes are read back from it, `ffx_kernel::text_fix`
+rewrites them and the result replaces them in the block. Only
+`new_uspc` files with an entry in `text_fix::PATCHES` are touched, and an entry
+applies only when the string still has the length and FNV-1a hash it has in the
+shipped file and the word to change occurs once in it.
+
+| File below `new_uspc/` | String | Change |
+|---|---|---|
+| `battle/kernel/monster3.bin` | record 187 (Adamantoise), `scan` | "mutliple" to "multiple" |
+| `battle/kernel/monster1.bin` | record 47 (Land Worm), `text_1` | two spaces after "hits all." to one |
+| `event/obj_ps3/mm/mmmc0000/mmmc0000.bin` | message 2 | "youthe" to "you the" |
+
+The monster texts are copied into the monster's slot at the start of a battle
+(`MsBtlReadMonster`: name `+0x50`, `text_1` `+0x90`, `scan` `+0x190`,
+`docs/formats/battle.md`), so the corrected table is what the battle shows.
+`western_code` in `text_fix` gives the codes the corrections are written in
+(digits, space, the first punctuation marks, letters; checked against the
+shipped charset by `english_text_typos_apply`).
+
 ## Open questions
 
 - Codes `02`, `05`, `06`, `08`, `0c`, `0d`, `0f`, `11`, `24`-`2b`: no

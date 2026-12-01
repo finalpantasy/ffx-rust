@@ -26,3 +26,7 @@ dpi-aware = true
 # @label Keep the display awake
 # @restart
 keep-display-awake = true
+# Typos in the English text (a Scan entry, a line of dialogue) are corrected.
+# @label English text typos
+# @restart
+english-text-typos = true

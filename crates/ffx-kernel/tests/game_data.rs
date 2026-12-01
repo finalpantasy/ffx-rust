@@ -173,3 +173,106 @@ fn edits_land_where_the_game_reads_them() {
     // Everything else is untouched.
     assert_eq!(edited.record(1), Table::parse(&original).unwrap().record(1));
 }
+
+/// The `english-text-typos` corrections (`ffx_kernel::text_fix`) against the
+/// shipped English files: each patch's guard matches the shipped string, the
+/// corrected string reads as intended, and nothing else in the file changes.
+#[test]
+fn english_text_typos_apply() {
+    use ffx_kernel::text_fix::{PATCHES, Place, fnv1a, patch_file, western_code};
+    use ffx_text::messages::MessageTable;
+
+    let Some(archive) = archive() else { return };
+    let english = Language::English;
+    let charset =
+        Charset::from_table(&read(&archive, &english.charset_path()).unwrap(), english).unwrap();
+
+    // `western_code` is the charset's own encoding for every character it covers
+    for c in ('a'..='z')
+        .chain('A'..='Z')
+        .chain('0'..='9')
+        .chain(" !#$%&()*+,-./:;<=>?".chars())
+    {
+        assert_eq!(
+            charset.encode(&c.to_string()).unwrap(),
+            [western_code(c).unwrap()],
+            "{c:?}"
+        );
+    }
+    for c in ['\u{201d}', '\u{2019}'] {
+        assert_eq!(
+            charset.encode(&c.to_string()).unwrap(),
+            [western_code(c).unwrap()]
+        );
+    }
+
+    let mut files: Vec<&str> = PATCHES.iter().map(|p| p.file).collect();
+    files.dedup();
+    for file in files {
+        let path = format!("ffx_ps2/ffx/master/new_uspc/{file}");
+        let original = read(&archive, &path).unwrap_or_else(|| panic!("{path} missing"));
+        let mine: Vec<_> = PATCHES.iter().filter(|p| p.file == file).collect();
+        let out = patch_file(file, &original);
+        assert_eq!((out.applied, out.skipped), (mine.len(), 0), "{file}");
+        let fixed = out.bytes.expect("patched bytes");
+        assert_ne!(fixed, original);
+
+        if file.starts_with("battle/kernel/") {
+            let (before, after) = (
+                Table::parse(&original).unwrap(),
+                Table::parse(&fixed).unwrap(),
+            );
+            let schema = Schema::by_file(file.rsplit('/').next().unwrap()).unwrap();
+            let want =
+                |id: u16, field: usize| mine.iter().any(|p| p.place == Place::Kernel { id, field });
+            for id in before.ids() {
+                assert_eq!(
+                    before.record(id).unwrap().len(),
+                    after.record(id).unwrap().len()
+                );
+                for field in 0..schema.strings.len() {
+                    let (a, b) = (
+                        before.string(id, field).unwrap(),
+                        after.string(id, field).unwrap(),
+                    );
+                    if want(id, field) {
+                        let p = mine
+                            .iter()
+                            .find(|p| p.place == Place::Kernel { id, field })
+                            .unwrap();
+                        assert_eq!((a.len(), fnv1a(a)), (p.len, p.hash), "{file} {id} {field}");
+                        let (da, db) = (charset.decode(a), charset.decode(b));
+                        assert_eq!(da.replacen(p.find, p.replace, 1), db, "{file} {id} {field}");
+                        assert_ne!(da, db);
+                    } else {
+                        assert_eq!(a, b, "{file} {id} {field} must not change");
+                    }
+                }
+            }
+        } else {
+            let (before, after) = (
+                MessageTable::parse(&original).unwrap(),
+                MessageTable::parse(&fixed).unwrap(),
+            );
+            assert_eq!(before.messages.len(), after.messages.len());
+            for (i, (a, b)) in before.messages.iter().zip(&after.messages).enumerate() {
+                match mine.iter().find(|p| p.place == Place::Message { index: i }) {
+                    Some(p) => {
+                        let (ta, tb) = (a.text.as_deref().unwrap(), b.text.as_deref().unwrap());
+                        assert_eq!((ta.len(), fnv1a(ta)), (p.len, p.hash), "{file} #{i}");
+                        let (da, db) = (charset.decode(ta), charset.decode(tb));
+                        assert_eq!(da.replacen(p.find, p.replace, 1), db);
+                        assert_eq!(a.flags, b.flags);
+                    }
+                    None => assert_eq!(a, b, "{file} #{i} must not change"),
+                }
+            }
+        }
+        // the fixes only touch the English files: the same patches on the
+        // Japanese file of the same name find no string they know
+        let jp = format!("ffx_ps2/ffx/master/new_jppc/{file}");
+        if let Some(bytes) = read(&archive, &jp) {
+            assert_eq!(patch_file(file, &bytes).applied, 0, "{jp}");
+        }
+    }
+}

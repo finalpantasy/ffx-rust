@@ -687,7 +687,29 @@ pub mod bridge {
     /// read whole into `user_malloc` memory (size rounded up to 16, the
     /// block to 2 KB, signed, `Sg_MemSetAlign(0x40)` first; the first
     /// word cleared), which it returns.
+    ///
+    /// With the `english-text-typos` fix (`docs/fixes.md`) on, a message
+    /// file of the English text that `ffx_kernel::text_fix` has corrections
+    /// for gets them in the block before it is returned: the block is
+    /// `ffx_kernel::text_fix::GROWTH` bytes larger (a correction may
+    /// lengthen a string), the file's bytes are read back, patched, and
+    /// written over the original's. Every other file is read exactly as
+    /// without the fix.
     pub fn event_file(h: &mut impl Host, ebp: u32, kind: EventFile, name: u32) -> u32 {
+        let fix = kind == EventFile::Message
+            && ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::EnglishTextTypos);
+        event_file_with(h, ebp, kind, name, fix)
+    }
+
+    /// [`event_file`] with the fix on or off (the tests call this with
+    /// both; `false` is the original, byte for byte).
+    pub fn event_file_with(
+        h: &mut impl Host,
+        ebp: u32,
+        kind: EventFile,
+        name: u32,
+        fix: bool,
+    ) -> u32 {
         let dir = ebp.wrapping_sub(0x44);
         let path = ebp.wrapping_sub(0xc4);
         let unified = ebp.wrapping_sub(0x1c4);
@@ -724,16 +746,63 @@ pub mod bridge {
             cdecl(h, DBG_PRINTF, &[msg, path]);
             return 0;
         }
+        let key = fix.then(|| patch_key(h, path)).flatten();
         let f = cdecl(h, FIOS_OPEN, &[path, 1]);
-        let size = cdecl(h, FIOS_FILE_SIZE, &[f]).wrapping_add(0xf) & 0xffff_fff0;
+        let file_size = cdecl(h, FIOS_FILE_SIZE, &[f]);
+        let size = file_size.wrapping_add(0xf) & 0xffff_fff0;
         cdecl(h, SG_MEM_SET_ALIGN, &[0x40]);
-        let t = size.wrapping_add(0x7ff) as i32;
+        let reserve = if key.is_some() {
+            ffx_kernel::text_fix::GROWTH
+        } else {
+            0
+        };
+        let t = size.wrapping_add(reserve).wrapping_add(0x7ff) as i32;
         let block = (t.wrapping_add((t >> 31) & 0x7ff) as u32) & 0xffff_f800;
         let data = cdecl(h, USER_MALLOC, &[block]);
         h.write(data, 0u32);
         cdecl(h, FIOS_READ, &[f, data, size]);
         cdecl(h, FIOS_CLOSE, &[f]);
+        if let Some(key) = key {
+            let patched = |bytes: &[u8]| ffx_kernel::text_fix::patch_file(&key, bytes).bytes;
+            patch_text(h, data, file_size.min(block), block, patched);
+        }
         data
+    }
+
+    /// The `english-text-typos` key (`ffx_kernel::text_fix::english_key`)
+    /// of the file at `path`, when the fix has corrections for it.
+    pub(crate) fn patch_key(h: &impl Mem, path: u32) -> Option<String> {
+        let mut text = [0u8; 0x80];
+        h.read_bytes(path, &mut text);
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        let key = ffx_kernel::text_fix::english_key(&text[..end])?;
+        ffx_kernel::text_fix::has_patches(&key).then_some(key)
+    }
+
+    /// Replaces the `len` bytes of the file at `data` (in a block of
+    /// `block` bytes) with `patched` of them, when it gives a result and
+    /// that fits; the old bytes a shorter result leaves behind are
+    /// cleared.
+    pub(crate) fn patch_text(
+        h: &mut impl Mem,
+        data: u32,
+        len: u32,
+        block: u32,
+        patched: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) {
+        let mut bytes = vec![0u8; len as usize];
+        h.read_bytes(data, &mut bytes);
+        let Some(new) = patched(&bytes) else {
+            return;
+        };
+        if new.len() > block as usize {
+            return;
+        }
+        h.write_bytes(data, &new);
+        if new.len() < bytes.len() {
+            let gap = vec![0u8; bytes.len() - new.len()];
+            h.write_bytes(data.wrapping_add(new.len() as u32), &gap);
+        }
     }
 
     // ---- the character viewer's motion window ----
@@ -2126,5 +2195,74 @@ pub mod bridge {
         // junk read: [ebp-0x5c..ebp-0x10] never written; 0 (brief 2026-10-24)
         let e = h.rebase(UI_ELEMENT_00C5B440);
         cdecl(h, GRAPHIC_DRAW_UI_ELEMENT, &[q, e, 1, 0, 0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ffx_bridge::{Mem, VecMem};
+    use ffx_kernel::text_fix::GROWTH;
+
+    use super::bridge::{patch_key, patch_text};
+
+    #[test]
+    fn the_key_is_the_english_files_with_corrections() {
+        let mut m = VecMem::new(0x1000, 0x400);
+        let mut put = |at: u32, s: &[u8]| {
+            let mut v = s.to_vec();
+            v.push(0);
+            m.write_bytes(at, &v);
+        };
+        put(
+            0x1000,
+            b"/ffx_ps2/ffx/master/new_uspc/battle/kernel/monster3.bin",
+        );
+        put(
+            0x1100,
+            b"/ffx_ps2/ffx/master/new_jppc/battle/kernel/monster3.bin",
+        );
+        put(
+            0x1200,
+            b"/ffx_ps2/ffx/master/new_uspc/battle/kernel/monster2.bin",
+        );
+        assert_eq!(
+            patch_key(&m, 0x1000).as_deref(),
+            Some("battle/kernel/monster3.bin")
+        );
+        assert_eq!(patch_key(&m, 0x1100), None, "another language");
+        assert_eq!(patch_key(&m, 0x1200), None, "no corrections");
+    }
+
+    #[test]
+    fn a_corrected_file_replaces_the_original_in_its_block() {
+        let mut m = VecMem::new(0x1000, 0x2000);
+        let file: Vec<u8> = (1..=100u8).collect();
+        m.write_bytes(0x1000, &file);
+        let read = |m: &VecMem, n: usize| {
+            let mut v = vec![0; n];
+            m.read_bytes(0x1000, &mut v);
+            v
+        };
+        // nothing to change: untouched
+        patch_text(&mut m, 0x1000, 100, 0x800, |_| None);
+        assert_eq!(read(&m, 100), file);
+        // longer, within the block
+        let longer: Vec<u8> = file.iter().copied().chain([7, 7, 7]).collect();
+        patch_text(&mut m, 0x1000, 100, 0x800, |b| {
+            assert_eq!(b, file);
+            Some(longer.clone())
+        });
+        assert_eq!(read(&m, 103), longer);
+        // shorter: the leftover bytes are cleared
+        let shorter = file[..90].to_vec();
+        patch_text(&mut m, 0x1000, 100, 0x800, |_| Some(shorter.clone()));
+        assert_eq!(read(&m, 90), shorter);
+        assert_eq!(read(&m, 100)[90..], [0; 10]);
+        // past the block: left as it was
+        let mut m = VecMem::new(0x1000, 0x2000);
+        m.write_bytes(0x1000, &file);
+        patch_text(&mut m, 0x1000, 100, 0x80, |_| Some(vec![9; 0x81]));
+        assert_eq!(read(&m, 100), file);
+        const { assert!(GROWTH >= 0x40) };
     }
 }
