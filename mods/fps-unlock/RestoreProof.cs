@@ -65,7 +65,8 @@ internal sealed class RestoreProof {
         string? mode = Environment.GetEnvironmentVariable("YUTA_FPS_UNLOCK_RESTORE");
         string? path = Environment.GetEnvironmentVariable("YUTA_FPS_UNLOCK_RESTORE_TRACE");
         int m = mode switch { "setters" => Setters, "copy" => Copy, "check" => Check, _ => 0 };
-        if (m == 0 && string.IsNullOrEmpty(path)) return null;
+        bool timing = Environment.GetEnvironmentVariable("YUTA_FPS_UNLOCK_RESTORE_TIME") == "1";
+        if (m == 0 && string.IsNullOrEmpty(path) && !timing) return null;
         if (m == 0) m = Copy;
         StreamWriter? file = null;
         if (!string.IsNullOrEmpty(path)) {
