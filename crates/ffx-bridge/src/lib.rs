@@ -13,6 +13,7 @@
 //! [`IMAGE_BASE`]; [`Global`] rebases them through [`Mem::image_base`]
 //! (the game runs with ASLR). Heap addresses are used as they are.
 
+pub mod fixes;
 pub mod frame;
 pub mod route;
 pub mod snapshot;

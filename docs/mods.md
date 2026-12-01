@@ -55,6 +55,9 @@ ffx-rust/
   `FFX_NO_MODS=1` starts the game without any mod. Under the test
   harness and in replays no mod runs unless `FFX_MODS` names it.
 
+The game fixes (`mods/ffx-rust.fixes`, a mod without code that gives the
+launcher and the F8 window a switch per fix) are in `docs/fixes.md`.
+
 ## `mod.toml`
 
 ```toml

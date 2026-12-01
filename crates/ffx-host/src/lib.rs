@@ -49,6 +49,7 @@ pub mod devsave;
 pub mod dll;
 pub mod exec;
 pub mod files;
+pub mod fixes;
 pub mod gfx;
 pub mod harness;
 pub mod hitch;
