@@ -60,7 +60,6 @@ use ffx_gfx::{DrawKind, Element, StateKind, Subresource};
 
 use crate::com::{E_FAIL, E_INVALIDARG, S_FALSE, S_OK};
 use crate::com_methods::class;
-use crate::gfx::prof::{self, C};
 use crate::gfx::{Backend, Create, Op, SwapChainDesc};
 use crate::platform::GfxWindow;
 
@@ -1201,7 +1200,6 @@ impl Wgpu {
         let Some(dev) = &self.dev else {
             return;
         };
-        prof::add(C::DirectBytes, data.len() as u64);
         dev.queue.write_texture(
             w::TexelCopyTextureInfo {
                 texture,
@@ -1503,7 +1501,6 @@ impl Wgpu {
                 size: bytes.len() as u64,
             });
         } else if let Some(dev) = &self.dev {
-            prof::add(C::DirectBytes, bytes.len() as u64);
             dev.queue.write_buffer(&buffer, start as u64, &bytes);
         }
     }
@@ -1600,8 +1597,6 @@ impl Wgpu {
     /// was made with.
     fn touch_view_texture(&mut self, id: u32, serial: u64) {
         let epoch = self.epoch;
-        prof::add(C::Touches, 1);
-        prof::add(C::TouchVisited, 1);
         if let Some(Obj::Tex(t)) = self.objects.get_mut(&id)
             && t.serial == serial
         {
@@ -2488,7 +2483,6 @@ impl Wgpu {
         if self.dev.is_none() {
             return;
         }
-        let _span = prof::span(C::DrawNs, Some(C::DrawAllocs));
         let b = self.bound.clone();
         if b.gs != 0 {
             self.fail("a geometry shader (not drawn)");
@@ -2898,13 +2892,11 @@ impl Wgpu {
             k.samplers.extend(spec.samplers.iter().map(|s| s.2));
             k.arena = self.uniform.serial;
             if let Some(bg) = self.bind_groups.get(&self.bind_key) {
-                prof::add(C::BindGroupHits, 1);
                 return Some(bg.clone());
             }
         }
         let key = linked.dynamic.then(|| self.bind_key.clone());
         let uniform = self.uniform.buffer.clone();
-        prof::add(C::BindGroupsMade, 1);
         let device = self.device()?.clone();
         let mut entries = Vec::new();
         for &(slot, at, size) in &spec.uniforms {
@@ -3023,17 +3015,9 @@ impl Wgpu {
     fn flush(&mut self) -> Option<w::SubmissionIndex> {
         let dev = self.dev.as_ref()?;
         let (device, queue) = (dev.device.clone(), dev.queue.clone());
-        let _span = prof::span(C::FlushNs, Some(C::FlushAllocs));
-        prof::add(C::Flushes, 1);
-        prof::add(C::UniformBytes, self.uniform.data.len() as u64);
-        prof::add(C::GeometryBytes, self.geometry.data.len() as u64);
-        prof::add(C::UploadBytes, self.upload.data.len() as u64);
-        prof::add(C::Cmds, self.cmds.len() as u64);
-        let t = prof::start();
         self.uniform.upload(&device, &queue, &mut self.serials);
         self.geometry.upload(&device, &queue, &mut self.serials);
         self.upload.upload(&device, &queue, &mut self.serials);
-        prof::end(C::UploadNs, t);
         self.uniform_memo.clear();
         let cmds = std::mem::take(&mut self.cmds);
         // the next list is about as long: one allocation, not a growth
@@ -3042,14 +3026,12 @@ impl Wgpu {
         if cmds.is_empty() {
             return Some(queue.submit([]));
         }
-        let t = prof::start();
         let geometry = self.geometry.buffer.clone();
         let upload = self.upload.buffer.clone();
         #[allow(clippy::cast_precision_loss)]
         let max = device.limits().max_texture_dimension_2d as f32;
         let mut set = PassState::default();
         let mut offsets: Vec<u32> = Vec::new();
-        let (mut sets, mut skipped) = (0u64, 0u64);
         let mut enc = device.create_command_encoder(&w::CommandEncoderDescriptor {
             label: Some("ffx frame"),
         });
@@ -3080,7 +3062,6 @@ impl Wgpu {
                             })
                         })
                         .collect();
-                    prof::add(C::Passes, 1);
                     ev!(
                         self,
                         Ev::Begin(
@@ -3115,7 +3096,6 @@ impl Wgpu {
                     pass = Some((rp.forget_lifetime(), key));
                     set.begin();
                 }
-                prof::add(C::Draws, 1);
                 let groups = [
                     self.bind_group(&d.linked, 0, &d.binds[0]),
                     self.bind_group(&d.linked, 1, &d.binds[1]),
@@ -3154,7 +3134,6 @@ impl Wgpu {
                         index: d.call.indexed.as_ref().map(|(v, f)| (At::of(v), *f)),
                     }))
                 });
-                let before = sets;
                 if !set
                     .pipeline
                     .as_ref()
@@ -3163,7 +3142,6 @@ impl Wgpu {
                     rp.set_pipeline(&d.pipeline);
                     ev!(self, Ev::Pipeline(d.pipeline.clone()));
                     set.pipeline = Some(d.pipeline.clone());
-                    sets += 1;
                 }
                 for (g, group) in [&g0, &g1].into_iter().enumerate() {
                     offsets.clear();
@@ -3180,20 +3158,17 @@ impl Wgpu {
                     set.groups[g] = Some(group.clone());
                     set.offsets[g].clear();
                     set.offsets[g].extend_from_slice(&offsets);
-                    sets += 1;
                 }
                 let bits = vp.map(f32::to_bits);
                 if set.viewport != Some(bits) {
                     rp.set_viewport(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
                     ev!(self, Ev::Viewport(vp));
                     set.viewport = Some(bits);
-                    sets += 1;
                 }
                 if set.scissor != Some(d.scissor) {
                     rp.set_scissor_rect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
                     ev!(self, Ev::Scissor(d.scissor));
                     set.scissor = Some(d.scissor);
-                    sets += 1;
                 }
                 let bits = d.blend_constant.map(f32::to_bits);
                 if set.blend_constant != Some(bits) {
@@ -3205,15 +3180,12 @@ impl Wgpu {
                     });
                     ev!(self, Ev::BlendConstant(d.blend_constant));
                     set.blend_constant = Some(bits);
-                    sets += 1;
                 }
                 if set.stencil_ref != Some(d.stencil_ref) {
                     rp.set_stencil_reference(d.stencil_ref);
                     ev!(self, Ev::StencilReference(d.stencil_ref));
                     set.stencil_ref = Some(d.stencil_ref);
-                    sets += 1;
                 }
-                skipped += 7 - (sets - before);
                 let mut ok = true;
                 for (slot, src) in &d.vertex {
                     match src {
@@ -3457,13 +3429,8 @@ impl Wgpu {
             ev!(self, Ev::End);
         }
         drop(pass);
-        prof::add(C::Sets, sets);
-        prof::add(C::SetsSkipped, skipped);
         let buffer = enc.finish();
-        prof::end(C::EncodeNs, t);
-        let t = prof::start();
         let index = queue.submit([buffer]);
-        prof::end(C::SubmitNs, t);
         Some(index)
     }
 
@@ -4028,7 +3995,6 @@ impl Backend for Wgpu {
     }
 
     fn op(&mut self, op: &Op<'_>) {
-        let _span = prof::span(C::OpNs, None);
         let b = &mut self.bound;
         let stage = |s: u8| match s {
             b'v' => Some(0usize),
@@ -4226,11 +4192,8 @@ impl Backend for Wgpu {
         let Some(index) = self.flush() else {
             return S_OK;
         };
-        let t = prof::start();
         self.show();
-        prof::end(C::ShowNs, t);
         self.in_flight.push_back(index);
-        let t = prof::start();
         if self.in_flight.len() > FRAMES_AHEAD
             && let (Some(old), Some(dev)) = (self.in_flight.pop_front(), self.dev.as_ref())
         {
@@ -4239,12 +4202,9 @@ impl Backend for Wgpu {
                 timeout: None,
             });
         }
-        prof::end(C::PollWaitNs, t);
-        let t = prof::start();
         if let Some(dev) = self.dev.as_ref() {
             let _ = dev.device.poll(w::PollType::Poll);
         }
-        prof::end(C::PollNs, t);
         S_OK
     }
 

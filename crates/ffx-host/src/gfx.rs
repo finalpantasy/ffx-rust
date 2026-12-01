@@ -42,7 +42,6 @@ use crate::table::{Args, Ret};
 mod composite;
 pub mod gate;
 pub mod overlay;
-pub(crate) mod prof;
 pub mod trace;
 #[cfg(feature = "gfx-wgpu")]
 pub mod wgpu;
@@ -1840,8 +1839,6 @@ impl Gfx {
     }
 
     fn present(&mut self, e: &mut Exec, a: &[u32]) -> u32 {
-        let _span = prof::span(prof::C::PresentNs, None);
-        prof::present(&|| self.counts.by_name());
         // the mods' overlay is part of the frame shown (off under the harness)
         self.draw_overlay();
         let backend = &mut self.backend;
@@ -2695,8 +2692,6 @@ pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
         Route::EnumObjects => return crate::input::enum_objects(e, args),
         _ => {}
     }
-    let _span = prof::span(prof::C::MethodNs, Some(prof::C::MethodAllocs));
-    prof::add(prof::C::Methods, 1);
     let shared = Arc::clone(e.shared());
     let mut slot = shared.gfx.lock();
     let Some(g) = slot.as_mut() else {
