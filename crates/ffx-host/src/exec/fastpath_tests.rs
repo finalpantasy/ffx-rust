@@ -282,6 +282,97 @@ mod bench {
         best
     }
 
+    /// The cost of the pieces of an `Exec::call` of a port, one by one
+    /// (ns per pass, the best of nine).
+    #[test]
+    #[ignore = "a timing: run it alone, in a release build, with --nocapture"]
+    fn bench_call_pieces() {
+        use crate::exec::{RegisterX86, spot};
+        let mut e = boot(table(), &[]);
+        let n = 4_000_000u32;
+        let best = |f: &mut dyn FnMut()| {
+            let mut best = f64::MAX;
+            for _ in 0..9 {
+                let t = Instant::now();
+                for _ in 0..n {
+                    f();
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e9 / f64::from(n));
+            }
+            best
+        };
+        let base = best(&mut || {
+            black_box(1u32);
+        });
+        println!("bench piece loop {base:.2} ns");
+        let a = black_box(LEAF);
+        let v = best(&mut || {
+            black_box(e.shared.table.get(black_box(a)));
+        });
+        println!("bench piece table_get {v:.2} ns");
+        let v = best(&mut || {
+            *e.stats.ports.entry(black_box(a)).or_default() += 1;
+        });
+        println!("bench piece stats_entry {v:.2} ns");
+        let v = best(&mut || {
+            black_box(e.halted());
+        });
+        println!("bench piece halted {v:.2} ns");
+        let v = best(&mut || {
+            black_box(e.reg(RegisterX86::ESP).ok());
+        });
+        println!("bench piece reg_esp {v:.2} ns");
+        let sp = e.spot.clone();
+        let v = best(&mut || {
+            sp.enter(spot::Kind::Port, black_box(a), black_box(0x100));
+            sp.leave();
+        });
+        println!("bench piece spot_enter_leave {v:.2} ns");
+        let v = best(&mut || {
+            sp.count(spot::Count::Call, 1);
+            sp.count(spot::Count::PortRouted, 1);
+            sp.count(spot::Count::Route, 1);
+        });
+        println!("bench piece spot_3_counts {v:.2} ns");
+        let v = best(&mut || {
+            black_box(super::super::watched(black_box("leaf")));
+        });
+        println!("bench piece watched {v:.2} ns");
+        let v = best(&mut || {
+            let view = Some(e.shared.arena.view());
+            let me: &mut dyn route::Router = &mut e;
+            // SAFETY: as `run_port_inner`'s
+            let g = unsafe { route::enter_viewed(std::ptr::NonNull::from(me), view) };
+            drop(black_box(g));
+        });
+        println!("bench piece view_enter_drop {v:.2} ns");
+        let v = best(&mut || {
+            black_box(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || black_box(3u32),
+            )))
+            .ok();
+        });
+        println!("bench piece catch_unwind {v:.2} ns");
+        let args = Args {
+            ecx: 0,
+            edx: 0,
+            stack: vec![1, 2],
+            slots: 0,
+        };
+        let v = best(&mut || {
+            black_box(e.call(black_box(LEAF), Conv::Cdecl, &args).unwrap());
+        });
+        println!("bench piece exec_call_routed_direct {v:.2} ns");
+        let v = best(&mut || {
+            black_box(e.call(black_box(LEAF_EXEC), Conv::Cdecl, &args).unwrap());
+        });
+        println!("bench piece exec_call_exec_direct {v:.2} ns");
+        let v = best(&mut || {
+            black_box(route::cdecl::<u32>(black_box(LEAF), &[1, 2]));
+        });
+        println!("bench piece route_cdecl_no_router {v:.2} ns");
+    }
+
     #[test]
     #[ignore = "a timing: run it alone, in a release build, with --nocapture"]
     fn bench_call_and_memory_paths() {
