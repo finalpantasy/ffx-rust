@@ -24,6 +24,12 @@ and the F8 window their switches: `tools/release/bundled-mods.txt` lists
 it, and `tools/release-files.py check` fails a package without its
 `mod.toml` and `settings.default.toml`).
 
+The fixes mod alone does not turn the mod overlay (F8 window, corner text) on:
+`ffx-rust` asks `Loaded::runs_other_mods`, which ignores this mod, so a run
+whose only mod is the fixes shows the stock game as before. The F8 window
+lists the fixes whenever another mod brings the overlay up; the launcher's
+mod page always lists them.
+
 The `enabled` switch of the folder (the mod's line in the launcher and
 the F8 window, `disabled = ["ffx-rust.fixes"]` in `mods.toml`, or
 `enabled = false` in its `mod.toml`) turns all of the defaults and the

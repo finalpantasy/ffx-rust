@@ -268,7 +268,7 @@ fn run() -> ExitCode {
     ffx_host::gfx::split::register(&mut table);
     // the mods' overlay (F8 window, their corner text and keys) in runs
     // with mods that show a player the game: no harness, no replay
-    if ffx_host::overlay::wanted(!mods.mods.is_empty(), harness, replay.is_some()) {
+    if ffx_host::overlay::wanted(mods.runs_other_mods(), harness, replay.is_some()) {
         let found = ffx_host::mods::discover(&mod_roots);
         ffx_host::overlay::init(&found, &mods.mods, settings.as_deref());
     }
@@ -286,7 +286,7 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if !mods.mods.is_empty() {
+    if mods.runs_other_mods() {
         ffx_host::mods::dotnet::booted(&mut exec);
     }
     if let Err(e) = ffx_host::harness::start(exec.shared()) {

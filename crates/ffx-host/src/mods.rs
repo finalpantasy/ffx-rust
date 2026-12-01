@@ -390,6 +390,23 @@ pub struct Loaded {
     pub files: usize,
 }
 
+impl Loaded {
+    /// Whether a mod other than the built-in game fixes
+    /// ([`crate::fixes::MOD_ID`]) runs. The fixes mod ships in every
+    /// package and runs in every player's run, so "a mod runs" for the
+    /// overlay and the .NET side means this, not `!mods.is_empty()`.
+    #[must_use]
+    pub fn runs_other_mods(&self) -> bool {
+        runs_other_mods(&self.mods)
+    }
+}
+
+/// Whether `mods` holds a mod other than the game fixes.
+#[must_use]
+pub fn runs_other_mods(mods: &[Mod]) -> bool {
+    mods.iter().any(|m| m.id != crate::fixes::MOD_ID)
+}
+
 /// Finds and selects the mods ([`discover`], [`Config::read`],
 /// [`select`]), hooks the file opens when they provide files, and starts
 /// their .NET code ([`dotnet::start`]), whose hooks join `table`. Once,
@@ -530,11 +547,34 @@ fn cd_file_size(e: &mut Exec, args: &Args, next: Next) -> Ret {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, FileIndex, Selection, discover, normalize, select};
+    use super::{Config, FileIndex, Selection, discover, normalize, runs_other_mods, select};
 
     fn write(path: &std::path::Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn the_fixes_mod_alone_is_no_mod_for_the_overlay() {
+        let one = |id: &str| super::Mod {
+            id: id.to_owned(),
+            dir: std::path::PathBuf::new(),
+            manifest: super::Manifest::default(),
+            has_manifest: true,
+        };
+        assert!(!runs_other_mods(&[]));
+        assert!(!runs_other_mods(&[one(crate::fixes::MOD_ID)]));
+        assert!(runs_other_mods(&[one("yuta.fps-unlock")]));
+        assert!(runs_other_mods(&[
+            one(crate::fixes::MOD_ID),
+            one("yuta.fps-unlock")
+        ]));
+        // what the player's run asks of the overlay with only the fixes mod
+        assert!(!crate::overlay::wanted(
+            runs_other_mods(&[one(crate::fixes::MOD_ID)]),
+            false,
+            false
+        ));
     }
 
     #[test]
