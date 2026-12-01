@@ -491,6 +491,45 @@ enum Cmd {
     },
 }
 
+/// One test at a time may hold a GPU device ([`serial::take`]).
+///
+/// The Vulkan loader takes a process-wide lock inside `vkCreateInstance`,
+/// and the implicit overlay layers some machines load (RTSS, Overwolf, OBS)
+/// wait on events with that lock held while another
+/// thread inside `vkCreateSwapchainKHR` waits on the lock: tests that make
+/// instances and swap chains on separate threads (libtest's default)
+/// stopped for good, with `vulkan-1.dll` and `RTSSVkLayer64.dll` on every
+/// stack and none of this crate's locks held. The game makes one instance
+/// on one thread, so only the tests need the order.
+#[cfg(test)]
+mod serial {
+    use std::sync::{Condvar, Mutex, PoisonError};
+
+    static BUSY: Mutex<bool> = Mutex::new(false);
+    static FREE: Condvar = Condvar::new();
+
+    /// The turn: held by a [`Wgpu`](super::Wgpu) until it drops.
+    #[derive(Debug)]
+    pub(super) struct Turn;
+
+    /// Waits for the turn (a test that panicked gives it back).
+    pub(super) fn take() -> Turn {
+        let mut busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+        while *busy {
+            busy = FREE.wait(busy).unwrap_or_else(PoisonError::into_inner);
+        }
+        *busy = true;
+        Turn
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            *BUSY.lock().unwrap_or_else(PoisonError::into_inner) = false;
+            FREE.notify_one();
+        }
+    }
+}
+
 /// Where a traced draw reads vertices or indices ([`Ev`]).
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
@@ -739,6 +778,9 @@ pub struct Wgpu {
     /// What the flushes encode, when a test asks ([`Ev`]).
     #[cfg(test)]
     trace: Option<Vec<Ev>>,
+    /// The test's turn at the GPU; last, so the device goes first.
+    #[cfg(test)]
+    _turn: serial::Turn,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
@@ -791,6 +833,8 @@ impl Wgpu {
             errors: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             trace: None,
+            #[cfg(test)]
+            _turn: serial::take(),
         }
     }
 
