@@ -16,6 +16,8 @@
 //! [`caller_pops`], [`x87`]) pass exactly the words given: a helper that
 //! pads (the hook's `call_cdecl` passes twelve) pads before it calls.
 
+#[cfg(not(target_pointer_width = "32"))]
+use crate::Value;
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicU64;
@@ -258,7 +260,8 @@ impl MemView {
     /// unmapped page, which are the router's to serve (it counts and
     /// reports the unmapped ones).
     #[cfg(not(target_pointer_width = "32"))]
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the checks fold into the access
     fn at(self, addr: u32, len: usize) -> Option<*mut u8> {
         if self.pages.is_null() || len == 0 {
             return None;
@@ -324,59 +327,130 @@ pub unsafe fn enter_viewed(router: NonNull<dyn Router>, view: Option<MemView>) -
     }
 }
 
-/// Fills `out` from game memory at `addr` in place, when the thread's
-/// router gave a [`MemView`] and the bytes lie in one mapped page; false
-/// when the router has to serve the read.
-///
-/// The word sizes are single volatile loads, as [`crate::RawMem`]'s in
-/// the 32-bit game: a port's wait loop on a word another thread writes
-/// must load it on every pass, which the call into the router used to
-/// force.
-#[cfg(not(target_pointer_width = "32"))]
+/// This thread's entered router's view ([`MemView::NONE`] without a
+/// router or from one without a view): what [`crate::RawMem::new`] keeps,
+/// the one thread-local read of a port's accesses.
+#[must_use]
 #[inline]
-pub(crate) fn read_in_place(addr: u32, out: &mut [u8]) -> bool {
-    let Some(src) = VIEW.with(Cell::get).at(addr, out.len()) else {
-        return false;
-    };
-    let src = src.cast_const();
-    // SAFETY: `MemView::new`'s promise: the bytes are in one readable page
-    // of the entered router's memory; `[u8; N]` has alignment 1.
-    unsafe {
-        match out.len() {
-            1 => out[0] = src.read_volatile(),
-            2 => out.copy_from_slice(&src.cast::<[u8; 2]>().read_volatile()),
-            4 => out.copy_from_slice(&src.cast::<[u8; 4]>().read_volatile()),
-            8 => out.copy_from_slice(&src.cast::<[u8; 8]>().read_volatile()),
-            n => std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n),
-        }
-    }
-    true
+#[cfg(not(target_pointer_width = "32"))]
+pub(crate) fn current_view() -> MemView {
+    VIEW.with(Cell::get)
 }
 
-/// Stores `data` in game memory at `addr` in place, as [`read_in_place`]
-/// reads; false when the router has to serve the write.
 #[cfg(not(target_pointer_width = "32"))]
-#[inline]
-pub(crate) fn write_in_place(addr: u32, data: &[u8]) -> bool {
-    let Some(dst) = VIEW.with(Cell::get).at(addr, data.len()) else {
-        return false;
-    };
-    // SAFETY: as `read_in_place`: one writable page. Volatile stores, so
-    // each one reaches the memory the game's other threads read.
-    unsafe {
-        match data.len() {
-            1 => dst.write_volatile(data[0]),
-            2 => dst.cast::<[u8; 2]>().write_volatile([data[0], data[1]]),
-            4 => dst
-                .cast::<[u8; 4]>()
-                .write_volatile([data[0], data[1], data[2], data[3]]),
-            8 => dst.cast::<[u8; 8]>().write_volatile([
-                data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-            ]),
-            n => std::ptr::copy_nonoverlapping(data.as_ptr(), dst, n),
+#[allow(clippy::inline_always)] // a value's access is a few instructions at the port
+impl MemView {
+    /// Fills `out` from game memory at `addr` in place, when this is a
+    /// view and the bytes lie in one mapped page; false when the router
+    /// has to serve the read.
+    ///
+    /// The word sizes are single volatile loads, as [`crate::RawMem`]'s in
+    /// the 32-bit game: a port's wait loop on a word another thread writes
+    /// must load it on every pass, which the call into the router used to
+    /// force.
+    #[inline]
+    pub(crate) fn read_in_place(self, addr: u32, out: &mut [u8]) -> bool {
+        let Some(src) = self.at(addr, out.len()) else {
+            return false;
+        };
+        let src = src.cast_const();
+        // SAFETY: `MemView::new`'s promise: the bytes are in one readable page
+        // of the entered router's memory; `[u8; N]` has alignment 1.
+        unsafe {
+            match out.len() {
+                1 => out[0] = src.read_volatile(),
+                2 => out.copy_from_slice(&src.cast::<[u8; 2]>().read_volatile()),
+                4 => out.copy_from_slice(&src.cast::<[u8; 4]>().read_volatile()),
+                8 => out.copy_from_slice(&src.cast::<[u8; 8]>().read_volatile()),
+                n => std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n),
+            }
+        }
+        true
+    }
+
+    /// Stores `data` in game memory at `addr` in place, as
+    /// [`MemView::read_in_place`] reads; false when the router has to
+    /// serve the write.
+    #[inline]
+    pub(crate) fn write_in_place(self, addr: u32, data: &[u8]) -> bool {
+        let Some(dst) = self.at(addr, data.len()) else {
+            return false;
+        };
+        // SAFETY: as `read_in_place`: one writable page. Volatile stores, so
+        // each one reaches the memory the game's other threads read.
+        unsafe {
+            match data.len() {
+                1 => dst.write_volatile(data[0]),
+                2 => dst.cast::<[u8; 2]>().write_volatile([data[0], data[1]]),
+                4 => dst
+                    .cast::<[u8; 4]>()
+                    .write_volatile([data[0], data[1], data[2], data[3]]),
+                8 => dst.cast::<[u8; 8]>().write_volatile([
+                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+                ]),
+                n => std::ptr::copy_nonoverlapping(data.as_ptr(), dst, n),
+            }
+        }
+        true
+    }
+
+    /// The [`Value::PLAIN`] value at `addr` when its bytes lie in one
+    /// mapped page, loaded where it is: the bytes [`MemView::read_in_place`]
+    /// copies (a volatile load for one, two, four and eight bytes, a copy
+    /// for the rest), no buffer between.
+    #[inline(always)]
+    pub(crate) fn read_value<T: Value>(self, addr: u32) -> Option<T> {
+        let src = self.at(addr, T::SIZE)?.cast_const();
+        let mut v = std::mem::MaybeUninit::<T>::uninit();
+        let dst = v.as_mut_ptr().cast::<u8>();
+        // SAFETY: as `read_in_place`; `dst` is `T::SIZE` bytes. A `PLAIN`
+        // value takes every bit pattern, so the bytes are a `T` once copied.
+        unsafe {
+            match T::SIZE {
+                1 => dst.write(src.read_volatile()),
+                2 => dst
+                    .cast::<[u8; 2]>()
+                    .write(src.cast::<[u8; 2]>().read_volatile()),
+                4 => dst
+                    .cast::<[u8; 4]>()
+                    .write(src.cast::<[u8; 4]>().read_volatile()),
+                8 => dst
+                    .cast::<[u8; 8]>()
+                    .write(src.cast::<[u8; 8]>().read_volatile()),
+                n => std::ptr::copy_nonoverlapping(src, dst, n),
+            }
+            Some(v.assume_init())
         }
     }
-    true
+
+    /// Stores the [`Value::PLAIN`] `value` at `addr` where it is, as
+    /// [`MemView::write_in_place`] stores its bytes; false when the router
+    /// has to take it.
+    #[inline(always)]
+    pub(crate) fn write_value<T: Value>(self, addr: u32, value: T) -> bool {
+        let Some(dst) = self.at(addr, T::SIZE) else {
+            return false;
+        };
+        let src = std::ptr::from_ref(&value).cast::<u8>();
+        // SAFETY: as `write_in_place`; a `PLAIN` value has no padding, so
+        // all `T::SIZE` bytes of `value` are its own.
+        unsafe {
+            match T::SIZE {
+                1 => dst.write_volatile(src.read()),
+                2 => dst
+                    .cast::<[u8; 2]>()
+                    .write_volatile(src.cast::<[u8; 2]>().read()),
+                4 => dst
+                    .cast::<[u8; 4]>()
+                    .write_volatile(src.cast::<[u8; 4]>().read()),
+                8 => dst
+                    .cast::<[u8; 8]>()
+                    .write_volatile(src.cast::<[u8; 8]>().read()),
+                n => std::ptr::copy_nonoverlapping(src, dst, n),
+            }
+        }
+        true
+    }
 }
 
 /// Whether this thread has a router (runs in `ffx-host`).

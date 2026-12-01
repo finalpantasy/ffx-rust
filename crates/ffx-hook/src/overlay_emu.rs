@@ -185,10 +185,10 @@ struct HookGame;
 
 impl ffx_bridge::Mem for HookGame {
     fn read_bytes(&self, addr: u32, out: &mut [u8]) {
-        ffx_bridge::RawMem { image: 0 }.read_bytes(addr, out);
+        ffx_bridge::RawMem::new(0).read_bytes(addr, out);
     }
     fn write_bytes(&mut self, addr: u32, data: &[u8]) {
-        ffx_bridge::RawMem { image: 0 }.write_bytes(addr, data);
+        ffx_bridge::RawMem::new(0).write_bytes(addr, data);
     }
     fn image_base(&self) -> u32 {
         0

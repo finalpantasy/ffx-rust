@@ -85,7 +85,7 @@ pub(super) fn routed(name: &'static str, conv: Conv, words: usize, f: fn(&Args) 
 }
 
 fn mem() -> RawMem {
-    RawMem { image: IMAGE }
+    RawMem::new(IMAGE)
 }
 
 fn word(a: &Args, i: usize) -> u32 {

@@ -19,6 +19,9 @@ pub mod route;
 pub mod snapshot;
 pub mod x87;
 
+#[cfg(all(test, not(target_pointer_width = "32")))]
+mod view_tests;
+
 use std::marker::PhantomData;
 
 /// Image base the addresses in `symbols/ffx.sym` are relative to.
@@ -28,6 +31,13 @@ pub const IMAGE_BASE: u32 = 0x0040_0000;
 pub trait Value: Copy {
     /// Size in bytes.
     const SIZE: usize;
+    /// Whether the value's bytes in memory are exactly the bytes of its
+    /// host representation (the host is little-endian): the integers and
+    /// floats and arrays of them, which have no padding and take every bit
+    /// pattern. [`RawMem`] then loads and stores them in place without
+    /// going through [`Value::from_bytes`] and [`Value::to_bytes`].
+    #[doc(hidden)]
+    const PLAIN: bool = false;
     /// Decodes from exactly [`Value::SIZE`] bytes.
     fn from_bytes(b: &[u8]) -> Self;
     /// Encodes into exactly [`Value::SIZE`] bytes.
@@ -36,13 +46,15 @@ pub trait Value: Copy {
 
 macro_rules! value {
     ($($t:ty),*) => {$(
+        #[allow(clippy::inline_always)] // one-line conversions the access paths fold into a load
         impl Value for $t {
             const SIZE: usize = size_of::<$t>();
-            #[inline]
+            const PLAIN: bool = cfg!(target_endian = "little");
+            #[inline(always)]
             fn from_bytes(b: &[u8]) -> Self {
                 <$t>::from_le_bytes(b.try_into().expect("size checked by the caller"))
             }
-            #[inline]
+            #[inline(always)]
             fn to_bytes(self, out: &mut [u8]) {
                 out.copy_from_slice(&self.to_le_bytes());
             }
@@ -51,13 +63,15 @@ macro_rules! value {
 }
 value!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
 
+#[allow(clippy::inline_always)] // as the primitives
 impl<T: Value, const N: usize> Value for [T; N] {
     const SIZE: usize = T::SIZE * N;
-    #[inline]
+    const PLAIN: bool = T::PLAIN;
+    #[inline(always)]
     fn from_bytes(b: &[u8]) -> Self {
         std::array::from_fn(|i| T::from_bytes(&b[i * T::SIZE..(i + 1) * T::SIZE]))
     }
-    #[inline]
+    #[inline(always)]
     fn to_bytes(self, out: &mut [u8]) {
         for (i, v) in self.into_iter().enumerate() {
             v.to_bytes(&mut out[i * T::SIZE..(i + 1) * T::SIZE]);
@@ -77,58 +91,70 @@ pub trait Mem {
     /// A value at `addr`.
     #[inline]
     fn read<T: Value>(&self, addr: u32) -> T {
-        // (a word in its own small buffer: all 64 bytes were zeroed at
-        // every scalar read)
-        if T::SIZE <= 8 {
-            let mut b = [0u8; 8];
-            self.read_bytes(addr, &mut b[..T::SIZE]);
-            return T::from_bytes(&b[..T::SIZE]);
-        }
-        if T::SIZE <= 16 {
-            let mut b = [0u8; 16];
-            self.read_bytes(addr, &mut b[..T::SIZE]);
-            return T::from_bytes(&b[..T::SIZE]);
-        }
-        let mut b = [0u8; 64];
-        if T::SIZE <= b.len() {
-            self.read_bytes(addr, &mut b[..T::SIZE]);
-            T::from_bytes(&b[..T::SIZE])
-        } else {
-            let mut v = vec![0u8; T::SIZE];
-            self.read_bytes(addr, &mut v);
-            T::from_bytes(&v)
-        }
+        read_via_bytes(self, addr)
     }
 
     /// Stores a value at `addr`.
     #[inline]
     fn write<T: Value>(&mut self, addr: u32, value: T) {
-        if T::SIZE <= 8 {
-            let mut b = [0u8; 8];
-            value.to_bytes(&mut b[..T::SIZE]);
-            self.write_bytes(addr, &b[..T::SIZE]);
-            return;
-        }
-        if T::SIZE <= 16 {
-            let mut b = [0u8; 16];
-            value.to_bytes(&mut b[..T::SIZE]);
-            self.write_bytes(addr, &b[..T::SIZE]);
-            return;
-        }
-        let mut b = [0u8; 64];
-        if T::SIZE <= b.len() {
-            value.to_bytes(&mut b[..T::SIZE]);
-            self.write_bytes(addr, &b[..T::SIZE]);
-        } else {
-            let mut v = vec![0u8; T::SIZE];
-            value.to_bytes(&mut v);
-            self.write_bytes(addr, &v);
-        }
+        write_via_bytes(self, addr, value);
     }
 
     /// An address from `symbols/ffx.sym` where the image really is.
     fn rebase(&self, sym: u32) -> u32 {
         sym.wrapping_sub(IMAGE_BASE).wrapping_add(self.image_base())
+    }
+}
+
+/// [`Mem::read`]'s default: the value's bytes through [`Mem::read_bytes`].
+#[inline]
+fn read_via_bytes<T: Value, M: Mem + ?Sized>(m: &M, addr: u32) -> T {
+    // (a word in its own small buffer: all 64 bytes were zeroed at
+    // every scalar read)
+    if T::SIZE <= 8 {
+        let mut b = [0u8; 8];
+        m.read_bytes(addr, &mut b[..T::SIZE]);
+        return T::from_bytes(&b[..T::SIZE]);
+    }
+    if T::SIZE <= 16 {
+        let mut b = [0u8; 16];
+        m.read_bytes(addr, &mut b[..T::SIZE]);
+        return T::from_bytes(&b[..T::SIZE]);
+    }
+    let mut b = [0u8; 64];
+    if T::SIZE <= b.len() {
+        m.read_bytes(addr, &mut b[..T::SIZE]);
+        T::from_bytes(&b[..T::SIZE])
+    } else {
+        let mut v = vec![0u8; T::SIZE];
+        m.read_bytes(addr, &mut v);
+        T::from_bytes(&v)
+    }
+}
+
+/// [`Mem::write`]'s default: the value's bytes through [`Mem::write_bytes`].
+#[inline]
+fn write_via_bytes<T: Value, M: Mem + ?Sized>(m: &mut M, addr: u32, value: T) {
+    if T::SIZE <= 8 {
+        let mut b = [0u8; 8];
+        value.to_bytes(&mut b[..T::SIZE]);
+        m.write_bytes(addr, &b[..T::SIZE]);
+        return;
+    }
+    if T::SIZE <= 16 {
+        let mut b = [0u8; 16];
+        value.to_bytes(&mut b[..T::SIZE]);
+        m.write_bytes(addr, &b[..T::SIZE]);
+        return;
+    }
+    let mut b = [0u8; 64];
+    if T::SIZE <= b.len() {
+        value.to_bytes(&mut b[..T::SIZE]);
+        m.write_bytes(addr, &b[..T::SIZE]);
+    } else {
+        let mut v = vec![0u8; T::SIZE];
+        value.to_bytes(&mut v);
+        m.write_bytes(addr, &v);
     }
 }
 
@@ -314,6 +340,28 @@ impl Mem for VecMem {
 pub struct RawMem {
     /// Where `FFX.exe` was loaded.
     pub image: u32,
+    /// The thread's router's memory in place when this was made
+    /// ([`RawMem::new`]): what a port's accesses use, so that each one
+    /// reads no thread-local.
+    #[cfg(not(target_pointer_width = "32"))]
+    view: route::MemView,
+}
+
+impl RawMem {
+    /// The game's memory with the image at `image`. In `ffx-host` it takes
+    /// the entered router's [`route::MemView`] now, once, for every access
+    /// through it (a port makes one at its entry); made outside a router,
+    /// or from one without a view, every access goes to the router (to
+    /// nothing, without one), as before.
+    #[must_use]
+    #[inline]
+    pub fn new(image: u32) -> Self {
+        Self {
+            image,
+            #[cfg(not(target_pointer_width = "32"))]
+            view: route::current_view(),
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -369,25 +417,80 @@ impl RawMem {
     pub fn write_routed(addr: u32, data: &[u8]) {
         let _ = route::with(|r| r.write_bytes(addr, data));
     }
+
+    /// A value the router has to serve: the bytes it answers, decoded.
+    #[cold]
+    #[inline(never)]
+    fn read_value_routed<T: Value>(addr: u32) -> T {
+        let mut b = [0u8; 64];
+        if T::SIZE <= b.len() {
+            Self::read_routed(addr, &mut b[..T::SIZE]);
+            T::from_bytes(&b[..T::SIZE])
+        } else {
+            let mut v = vec![0u8; T::SIZE];
+            Self::read_routed(addr, &mut v);
+            T::from_bytes(&v)
+        }
+    }
+
+    /// A value the router has to take, encoded.
+    #[cold]
+    #[inline(never)]
+    fn write_value_routed<T: Value>(addr: u32, value: T) {
+        let mut b = [0u8; 64];
+        if T::SIZE <= b.len() {
+            value.to_bytes(&mut b[..T::SIZE]);
+            Self::write_routed(addr, &b[..T::SIZE]);
+        } else {
+            let mut v = vec![0u8; T::SIZE];
+            value.to_bytes(&mut v);
+            Self::write_routed(addr, &v);
+        }
+    }
 }
 
 #[cfg(not(target_pointer_width = "32"))]
+#[allow(clippy::inline_always)] // a value's access is a few instructions at the port
 impl Mem for RawMem {
     #[inline]
     fn read_bytes(&self, addr: u32, out: &mut [u8]) {
-        if !route::read_in_place(addr, out) {
+        if !self.view.read_in_place(addr, out) {
             Self::read_routed(addr, out);
         }
     }
     #[inline]
     fn write_bytes(&mut self, addr: u32, data: &[u8]) {
-        if !route::write_in_place(addr, data) {
+        if !self.view.write_in_place(addr, data) {
             Self::write_routed(addr, data);
         }
     }
     #[inline]
     fn image_base(&self) -> u32 {
         self.image
+    }
+
+    /// A value in one mapped page is loaded where it is: the same bytes
+    /// [`RawMem::read_bytes`] copies, with no buffer between. The rest
+    /// (a page's end, an unmapped page, no view, a value that is not
+    /// [`Value::PLAIN`]) goes to the router as the bytes' read.
+    #[inline(always)]
+    fn read<T: Value>(&self, addr: u32) -> T {
+        if !T::PLAIN {
+            return read_via_bytes(self, addr);
+        }
+        match self.view.read_value::<T>(addr) {
+            Some(v) => v,
+            None => Self::read_value_routed(addr),
+        }
+    }
+
+    #[inline(always)]
+    fn write<T: Value>(&mut self, addr: u32, value: T) {
+        if !T::PLAIN {
+            write_via_bytes(self, addr, value);
+        } else if !self.view.write_value(addr, value) {
+            Self::write_value_routed(addr, value);
+        }
     }
 }
 
