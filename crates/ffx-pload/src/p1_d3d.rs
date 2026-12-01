@@ -59,10 +59,12 @@ pub mod error {
 fn com(h: &mut impl Host, ecx: u32, obj: u32, slot: u32, args: &[u32]) -> u32 {
     let vt: u32 = h.read(obj);
     let f: u32 = h.read(vt.wrapping_add(4 * slot));
-    let mut words = Vec::with_capacity(args.len() + 1);
-    words.push(obj);
-    words.extend_from_slice(args);
-    h.call(f, Conv::Thiscall(ecx), &words) // call width: 6 (five arguments at most)
+    // `obj` and up to seven arguments (call width 6: five at most), on the
+    // stack: no allocation per call
+    let mut words = [0u32; 8];
+    words[0] = obj;
+    words[1..=args.len()].copy_from_slice(args);
+    h.call(f, Conv::Thiscall(ecx), &words[..=args.len()])
 }
 
 /// `obj`'s debug name set: `SetPrivateData(obj, guid, len, name)`

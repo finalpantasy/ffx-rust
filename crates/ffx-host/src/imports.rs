@@ -356,9 +356,8 @@ fn calloc(e: &mut Exec, args: &Args) -> Ret {
         return Ret::eax(0);
     };
     let p = e.alloc(n);
-    let mut mem = e.mem();
     if p != 0 {
-        mem.write_bytes(p, &vec![0; n as usize]);
+        e.mem().0.fill_bytes(p, 0, n);
     }
     Ret::eax(p)
 }
@@ -370,18 +369,16 @@ fn free(e: &mut Exec, args: &Args) -> Ret {
 
 /// `_recalloc(p, n, size)` / `realloc(p, size)` share this.
 pub(crate) fn resize(e: &mut Exec, p: u32, size: u32, zero: bool) -> u32 {
-    let mut mem = e.mem();
     let old = e.size_of(p);
     let q = e.alloc(size);
     if q == 0 {
         return 0;
     }
     let keep = old.min(size);
-    let mut buf = vec![0; keep as usize];
-    mem.read_bytes(p, &mut buf);
-    mem.write_bytes(q, &buf);
+    let mem = e.mem().0;
+    mem.copy_within(q, p, keep);
     if zero && size > keep {
-        mem.write_bytes(q + keep, &vec![0; (size - keep) as usize]);
+        mem.fill_bytes(q + keep, 0, size - keep);
     }
     e.release(p);
     q
@@ -393,17 +390,15 @@ fn recalloc(e: &mut Exec, args: &Args) -> Ret {
 }
 
 fn memset(e: &mut Exec, args: &Args) -> Ret {
-    let mut mem = e.mem();
     #[allow(clippy::cast_possible_truncation)] // the byte, as memset takes it
-    mem.write_bytes(a(args, 0), &vec![a(args, 1) as u8; a(args, 2) as usize]);
+    e.mem()
+        .0
+        .fill_bytes(a(args, 0), a(args, 1) as u8, a(args, 2));
     Ret::eax(a(args, 0))
 }
 
 fn memcpy(e: &mut Exec, args: &Args) -> Ret {
-    let mut mem = e.mem();
-    let mut buf = vec![0; a(args, 2) as usize];
-    mem.read_bytes(a(args, 1), &mut buf);
-    mem.write_bytes(a(args, 0), &buf);
+    e.mem().0.copy_within(a(args, 0), a(args, 1), a(args, 2));
     Ret::eax(a(args, 0))
 }
 
@@ -416,12 +411,9 @@ fn strlen_at(mem: &impl Mem, mut p: u32) -> u32 {
 }
 
 fn strdup(e: &mut Exec, args: &Args) -> Ret {
-    let mut mem = e.mem();
-    let n = strlen_at(&mem, a(args, 0)) + 1;
-    let mut buf = vec![0; n as usize];
-    mem.read_bytes(a(args, 0), &mut buf);
+    let n = strlen_at(&e.mem(), a(args, 0)) + 1;
     let q = e.alloc(n);
-    mem.write_bytes(q, &buf);
+    e.mem().0.copy_within(q, a(args, 0), n);
     Ret::eax(q)
 }
 
@@ -471,9 +463,8 @@ fn startup_info(e: &mut Exec, args: &Args) -> Ret {
 /// `HeapAlloc(heap, flags, size)`.
 fn heap_alloc(e: &mut Exec, args: &Args) -> Ret {
     let p = e.alloc(a(args, 2));
-    let mut mem = e.mem();
     if p != 0 && a(args, 1) & 8 != 0 {
-        mem.write_bytes(p, &vec![0; a(args, 2) as usize]);
+        e.mem().0.fill_bytes(p, 0, a(args, 2));
     }
     Ret::eax(p)
 }
