@@ -3026,6 +3026,7 @@ pub fn direct_input8_create(e: &mut Exec, args: &Args) -> Ret {
         e.stats
             .milestones
             .push("DirectInput8Create before the D3D11 device: refused".into());
+        crate::log::note_always("input: DirectInput8Create before the D3D11 device: refused");
         return Ret::eax(com::E_FAIL);
     };
     if out == 0 {
@@ -3034,6 +3035,10 @@ pub fn direct_input8_create(e: &mut Exec, args: &Args) -> Ret {
     let h = g.com.create(e, class::DINPUT);
     e.mem().write(out, h);
     g.note(&format!("DirectInput8Create -> {h:#x}"));
+    crate::log::note_always(&format!(
+        "input: DirectInput8Create -> {h:#x} (real devices: {})",
+        crate::input::real()
+    ));
     Ret::eax(S_OK)
 }
 

@@ -421,6 +421,7 @@ fn point(lparam: u32) -> (i32, i32) {
 
 /// A message the game's window got (taken off the queue): the overlay's
 /// input and the mods' keys. `window` is the message's window.
+#[allow(clippy::too_many_lines)] // one arm per message
 pub fn message(window: u32, message: u32, wparam: u32, lparam: u32) -> Taken {
     if !on() || !is_input(message) {
         return Taken::No;
@@ -444,6 +445,9 @@ pub fn message(window: u32, message: u32, wparam: u32, lparam: u32) -> Taken {
             let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
             let repeat = down && lparam & (1 << 30) != 0;
             let vk = wparam & 0xff;
+            if down {
+                crate::input::trace::window_key(vk);
+            }
             let alt = lparam & (1 << 29) != 0;
             s.held[vk as usize] = down;
             s.held[VK_MENU as usize] = alt || (vk == VK_MENU && down);

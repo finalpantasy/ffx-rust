@@ -188,7 +188,43 @@ pub fn set_data_format(dev: u32, f: &Format) -> Option<i32> {
     device(dev, |d| code(unsafe { d.SetDataFormat(&raw mut format) }))
 }
 
+/// The window `DirectInput` was last given (the input notes' context).
+static WINDOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Where the window and the foreground stand: whether the window exists
+/// and shows, which thread owns it against the caller, which window is in
+/// the foreground and whose it is (the input notes: a foreground
+/// keyboard reads nothing, `DIERR_NOTACQUIRED`, while another window has
+/// the focus).
+pub fn context(window: u32) -> String {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let window = if window == 0 {
+        WINDOW.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        window
+    };
+    let h = super::hwnd(window);
+    // SAFETY: plain queries.
+    unsafe {
+        let mut pid = 0u32;
+        let mut fg_pid = 0u32;
+        let owner = wm::GetWindowThreadProcessId(h, &raw mut pid);
+        let fg = wm::GetForegroundWindow();
+        wm::GetWindowThreadProcessId(fg, &raw mut fg_pid);
+        format!(
+            "window {window:#x}: exists {}, visible {}, owner thread {owner} (this thread {}), foreground is the window {}, a window of this process {}",
+            wm::IsWindow(h) != 0,
+            wm::IsWindowVisible(h) != 0,
+            GetCurrentThreadId(),
+            fg == h,
+            fg_pid == std::process::id(),
+        )
+    }
+}
+
 pub fn set_cooperative_level(dev: u32, window: u32, flags: u32) -> Option<i32> {
+    WINDOW.store(window, std::sync::atomic::Ordering::Relaxed);
     let window = HWND(super::hwnd(window));
     // SAFETY: the real window the game created (the platform's).
     device(dev, |d| {

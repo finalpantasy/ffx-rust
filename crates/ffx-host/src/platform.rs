@@ -245,6 +245,11 @@ pub trait Platform: Send + Sync {
     fn set_window_text(&self, window: u32, text: &[u8]) -> i32;
     /// `UpdateWindow`.
     fn update_window(&self, window: u32) -> i32;
+    /// `RegisterDeviceNotificationA` for the game's window: a real window
+    /// hears of game controllers arriving (`WM_DEVICECHANGE`), so a pad
+    /// that wakes after the game started is found by its rescan. Nothing
+    /// to do without one.
+    fn register_device_notification(&self, _window: u32) {}
     /// `DestroyWindow`.
     fn destroy_window(&self, window: u32) -> i32;
     /// `SetParent(child, parent)` (the embedded mode's host window): the
@@ -343,6 +348,11 @@ pub trait Platform: Send + Sync {
     ) -> Option<i32>;
     /// `Acquire`, `Unacquire`, `Poll`.
     fn input_call(&self, handle: u32, call: DeviceCall) -> Option<i32>;
+    /// Where the window and the foreground stand, for the input notes
+    /// (`window` 0: the game's last window; empty where it means nothing).
+    fn input_context(&self, _window: u32) -> String {
+        String::new()
+    }
     /// `GetDeviceState(size)`: the state, or the `HRESULT`.
     fn input_state(&self, handle: u32, size: usize) -> Option<Result<Vec<u8>, i32>>;
     /// `GetDeviceData(flags, max)`: buffered items (offset, data, time

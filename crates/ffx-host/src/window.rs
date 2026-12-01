@@ -406,6 +406,19 @@ fn get_window_long_a(_: &mut Exec, args: &Args) -> Ret {
     ret(platform::get().window_long(a(args, 0), index))
 }
 
+/// `RegisterDeviceNotificationA(hwnd, filter, flags)`: the game asks to hear
+/// of every device that arrives (`g_InputRescan`, docs/formats/platform.md).
+/// The platform asks Windows for the real window; the game gets a handle
+/// either way.
+pub(crate) fn register_device_notification(e: &mut Exec, args: &Args) -> Ret {
+    // not for a harness game in background mode or with `FFX_HOST_INPUT=0`:
+    // no real device reaches it, and no arrival may change a replay
+    if crate::input::real() {
+        platform::get().register_device_notification(a(args, 0));
+    }
+    Ret::eax(e.new_handle())
+}
+
 /// `SetWindowTextA(hwnd, text)`.
 fn set_window_text_a(e: &mut Exec, args: &Args) -> Ret {
     let text = c_string(e, a(args, 1));
