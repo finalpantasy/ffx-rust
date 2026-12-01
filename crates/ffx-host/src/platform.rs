@@ -295,6 +295,10 @@ pub trait Platform: Send + Sync {
     fn gfx_window(&self) -> Option<std::sync::Arc<dyn GfxWindow>> {
         None
     }
+    /// The specific game window named by an opted-in swap chain.
+    fn gfx_window_for(&self, _window: u32) -> Option<std::sync::Arc<dyn GfxWindow>> {
+        self.gfx_window()
+    }
 
     // ---- input (the game's input threads, inside the layer's calls) -----
     //

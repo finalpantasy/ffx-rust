@@ -32,13 +32,22 @@ use crate::table::{Args, Conv, Ret};
 const USER32: &str = "USER32.dll";
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
 const WM_CLOSE: u32 = 0x0010;
 const GWL_WNDPROC: i32 = -4;
+const SIZE_MINIMIZED: u32 = 1;
+const WS_CAPTION: u32 = 0x00c0_0000;
+
+struct GameWindow {
+    handle: u32,
+    procedure: u32,
+    fixed_client: Option<(u32, u32)>,
+}
 
 /// The game's window procedures, by class name (lower case).
 static CLASSES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// The game's procedure of each window the platform made (its handle).
-static WINDOWS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+static WINDOWS: Mutex<Vec<GameWindow>> = Mutex::new(Vec::new());
 
 fn a(args: &Args, i: usize) -> u32 {
     args.stack.get(i).copied().unwrap_or(0)
@@ -77,11 +86,130 @@ fn game_proc(h: u32) -> Option<u32> {
     WINDOWS
         .lock()
         .ok()
-        .and_then(|w| w.iter().find(|&&(x, _)| x == h).map(|&(_, p)| p))
+        .and_then(|w| w.iter().find(|x| x.handle == h).map(|x| x.procedure))
+}
+
+pub(crate) fn fixed_client_size(hwnd: u32) -> Option<(u32, u32)> {
+    WINDOWS.lock().ok().and_then(|w| {
+        w.iter()
+            .find(|x| x.handle == hwnd)
+            .and_then(|x| x.fixed_client)
+    })
+}
+
+#[cfg(feature = "gfx-wgpu")]
+pub(crate) fn update_fixed_client_size(hwnd: u32, size: (u32, u32)) {
+    if valid_client_size(size)
+        && let Ok(mut windows) = WINDOWS.lock()
+        && let Some(window) = windows.iter_mut().find(|x| x.handle == hwnd)
+        && window.fixed_client.is_some()
+    {
+        window.fixed_client = Some(size);
+    }
+}
+
+pub(crate) fn logical_client_point(hwnd: u32, screen: (i32, i32)) -> Option<(i32, i32)> {
+    let logical = fixed_client_size(hwnd)?;
+    let platform = platform::get();
+    let (ok, physical) = platform.client_rect(hwnd);
+    let mut origin = Point::default();
+    if ok == 0 || platform.client_to_screen(hwnd, &mut origin) == 0 {
+        return Some((-1, -1));
+    }
+    let size = (
+        physical
+            .right
+            .saturating_sub(physical.left)
+            .max(0)
+            .unsigned_abs(),
+        physical
+            .bottom
+            .saturating_sub(physical.top)
+            .max(0)
+            .unsigned_abs(),
+    );
+    let client = (
+        screen.0.saturating_sub(origin.x),
+        screen.1.saturating_sub(origin.y),
+    );
+    Some(map_client_point(logical, size, client))
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn map_client_point(logical: (u32, u32), surface: (u32, u32), client: (i32, i32)) -> (i32, i32) {
+    let Some(fit) = crate::gfx::present_viewport::Viewport::fit(logical, surface) else {
+        return (-1, -1);
+    };
+    let (x, y) = fit.fractions(client.0 as f32, client.1 as f32);
+    if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+        return (-1, -1);
+    }
+    (
+        (f64::from(x) * f64::from(logical.0)) as i32,
+        (f64::from(y) * f64::from(logical.1)) as i32,
+    )
+}
+
+fn valid_client_size((width, height): (u32, u32)) -> bool {
+    (1..=32767).contains(&width) && (1..=32767).contains(&height)
+}
+
+fn parse_client_size(setting: &str) -> Option<(u32, u32)> {
+    let (width, height) = setting.split_once('x')?;
+    let size = (width.parse().ok()?, height.parse().ok()?);
+    valid_client_size(size).then_some(size)
+}
+
+/// The guest requested an outer window. Keep its existing client request
+/// and add the same frame to the smaller client requested from Windows.
+fn fixed_create_request<'a>(
+    e: &Exec,
+    p: &dyn platform::Platform,
+    mut request: WindowRequest<'a>,
+) -> Option<(WindowRequest<'a>, (u32, u32))> {
+    let setting = std::env::var("FFX_HOST_WGPU_CLIENT").ok()?;
+    if !cfg!(all(windows, feature = "gfx-wgpu"))
+        || !request.class.eq_ignore_ascii_case(b"PhyreFrameworkClass\0")
+        || request.style & WS_CAPTION != WS_CAPTION
+        || e.shared().gfx.config().backend != crate::gfx::Choice::Wgpu
+        || std::env::var("FFX_HOST_WGPU_WINDOW").is_ok_and(|v| v == "0")
+    {
+        return None;
+    }
+    let Some((width, height)) = parse_client_size(&setting) else {
+        crate::log::note("FFX_HOST_WGPU_CLIENT expects a positive WIDTHxHEIGHT");
+        return None;
+    };
+    let mut frame = Rect::default();
+    if p.adjust_window_rect(&mut frame, request.style, 0) == 0 {
+        return None;
+    }
+    let frame_width = frame.right.checked_sub(frame.left)?;
+    let frame_height = frame.bottom.checked_sub(frame.top)?;
+    let guest = (
+        u32::try_from(request.width.checked_sub(frame_width)?).ok()?,
+        u32::try_from(request.height.checked_sub(frame_height)?).ok()?,
+    );
+    if !valid_client_size(guest) {
+        return None;
+    }
+    request.width = i32::try_from(width).ok()?.checked_add(frame_width)?;
+    request.height = i32::try_from(height).ok()?.checked_add(frame_height)?;
+    crate::log::note(&format!(
+        "window: fixed logical client {}x{}; requested native client {width}x{height}",
+        guest.0, guest.1
+    ));
+    Some((request, guest))
 }
 
 /// Calls the game's window procedure.
-fn call_game(e: &mut Exec, proc_: u32, m: [u32; 4]) -> u32 {
+fn call_game(e: &mut Exec, proc_: u32, mut m: [u32; 4]) -> u32 {
+    if m[1] == WM_SIZE
+        && m[2] != SIZE_MINIMIZED
+        && let Some((width, height)) = fixed_client_size(m[0])
+    {
+        m[3] = (height << 16) | width;
+    }
     let args = Args {
         stack: m.to_vec(),
         ..Args::default()
@@ -142,7 +270,19 @@ fn create_window_ex_a(e: &mut Exec, args: &Args) -> Ret {
         width: i(args, 6),
         height: i(args, 7),
     };
-    let hw = p.create_window(&request);
+    let proc_ = if p.windowed() {
+        let key = String::from_utf8_lossy(&class[..class.len().saturating_sub(1)]).to_lowercase();
+        CLASSES
+            .lock()
+            .ok()
+            .and_then(|c| c.iter().find(|(n, _)| *n == key).map(|&(_, p)| p))
+    } else {
+        None
+    };
+    let (native, fixed_client) = proc_
+        .and_then(|_| fixed_create_request(e, p, request))
+        .map_or((request, None), |(native, guest)| (native, Some(guest)));
+    let hw = p.create_window(&native);
     if !p.windowed() {
         // a stand-in that gets no messages
         e.stats
@@ -152,8 +292,8 @@ fn create_window_ex_a(e: &mut Exec, args: &Args) -> Ret {
     }
     e.stats.milestones.push(format!(
         "first window (CreateWindowExA: a real one, {} x {}{})",
-        request.width,
-        request.height,
+        native.width,
+        native.height,
         if crate::harness::background() {
             ", background"
         } else {
@@ -163,14 +303,13 @@ fn create_window_ex_a(e: &mut Exec, args: &Args) -> Ret {
     if hw == 0 {
         return Ret::eax(0);
     }
-    let key = String::from_utf8_lossy(&class[..class.len().saturating_sub(1)]).to_lowercase();
-    let proc_ = CLASSES
-        .lock()
-        .ok()
-        .and_then(|c| c.iter().find(|(n, _)| *n == key).map(|&(_, p)| p));
     if let Some(proc_) = proc_ {
         if let Ok(mut l) = WINDOWS.lock() {
-            l.push((hw, proc_));
+            l.push(GameWindow {
+                handle: hw,
+                procedure: proc_,
+                fixed_client,
+            });
         }
         // WM_CREATE with a CREATESTRUCTA in the arena: params, instance,
         // menu, parent, cy, cx, y, x, style, name, class, ex style
@@ -194,6 +333,9 @@ fn create_window_ex_a(e: &mut Exec, args: &Args) -> Ret {
         e.release(cs);
         if r == u32::MAX {
             p.destroy_window(hw);
+            if let Ok(mut l) = WINDOWS.lock() {
+                l.retain(|window| window.handle != hw);
+            }
             return Ret::eax(0);
         }
     }
@@ -221,11 +363,17 @@ fn set_window_pos(_: &mut Exec, args: &Args) -> Ret {
 /// `GetClientRect` / `GetWindowRect(hwnd, &rect)`.
 fn rect_query(e: &mut Exec, args: &Args, client: bool) -> Ret {
     let p = platform::get();
-    let (ok, r) = if client {
+    let (ok, mut r) = if client {
         p.client_rect(a(args, 0))
     } else {
         p.window_rect(a(args, 0))
     };
+    if client
+        && ok != 0
+        && let Some((width, height)) = fixed_client_size(a(args, 0))
+    {
+        r = Rect::from_words([0, 0, width, height]);
+    }
     if a(args, 1) != 0 {
         e.mem().write(a(args, 1), r.words());
     }
@@ -382,8 +530,8 @@ fn set_window_long_a(_: &mut Exec, args: &Args) -> Ret {
     if index == GWL_WNDPROC {
         let old = game_proc(h).unwrap_or(0);
         if let Ok(mut l) = WINDOWS.lock() {
-            for e in l.iter_mut().filter(|e| e.0 == h) {
-                e.1 = a(args, 2);
+            for window in l.iter_mut().filter(|window| window.handle == h) {
+                window.procedure = a(args, 2);
             }
         }
         return Ret::eax(old);
@@ -463,7 +611,7 @@ fn destroy_window(e: &mut Exec, args: &Args) -> Ret {
     }
     let r = platform::get().destroy_window(h);
     if let Ok(mut l) = WINDOWS.lock() {
-        l.retain(|e| e.0 != h);
+        l.retain(|window| window.handle != h);
     }
     ret(r)
 }
@@ -612,3 +760,40 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
         time_end_period,
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::{map_client_point, parse_client_size};
+
+    #[test]
+    fn fixed_client_validation_accepts_only_packable_positive_dimensions() {
+        assert_eq!(parse_client_size("1280x720"), Some((1280, 720)));
+        assert_eq!(parse_client_size("5120x2880"), Some((5120, 2880)));
+        for invalid in [
+            "0x720",
+            "1280x0",
+            "32768x720",
+            "-1280x720",
+            "1280 720",
+            "1280x720x1",
+        ] {
+            assert_eq!(parse_client_size(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn fixed_client_pointer_uses_the_visible_game_image() {
+        let logical = (3840, 2160);
+        assert_eq!(
+            map_client_point(logical, (1280, 720), (640, 360)),
+            (1920, 1080)
+        );
+        assert_eq!(
+            map_client_point(logical, (960, 720), (480, 360)),
+            (1920, 1080)
+        );
+        assert_eq!(map_client_point(logical, (960, 720), (480, 89)), (-1, -1));
+        assert_eq!(map_client_point(logical, (960, 720), (480, 630)), (-1, -1));
+        assert_eq!(map_client_point(logical, (0, 0), (0, 0)), (-1, -1));
+    }
+}

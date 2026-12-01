@@ -167,8 +167,8 @@ pub(super) struct State {
     instance: w::Instance,
     /// What the surface can do, asked once per configuration.
     pub caps: Option<w::SurfaceCapabilities>,
-    /// The mode and format last noted.
-    noted: Option<(w::PresentMode, w::TextureFormat)>,
+    /// The size, mode, and format last noted.
+    noted: Option<(u32, u32, w::PresentMode, w::TextureFormat)>,
     /// `FFX_HOST_WGPU_PRESENT`.
     pub asked: Option<w::PresentMode>,
     /// `Lost` answers in a row.
@@ -179,6 +179,8 @@ pub(super) struct State {
     device_lost: Arc<AtomicBool>,
     /// Every how many shown frames the probe reads one (0: never).
     pub probe_every: u32,
+    /// Fit the game's back buffer inside the surface instead of stretching.
+    pub aspect_fit: bool,
     shown: Cell<u32>,
     probed: Mutex<Option<Probed>>,
 }
@@ -207,6 +209,7 @@ impl State {
             idle: None,
             device_lost,
             probe_every: var("FFX_HOST_WGPU_SURFACE_PROBE").parse().unwrap_or(0),
+            aspect_fit: false,
             shown: Cell::new(0),
             probed: Mutex::new(None),
         }
@@ -231,9 +234,14 @@ impl State {
         }
     }
 
-    /// Notes a configuration whose mode or format is new.
+    /// Notes a configuration whose size, mode, or format is new.
     pub fn note(&mut self, config: &w::SurfaceConfiguration, sync: u32, info: &str) {
-        let key = (config.present_mode, config.format);
+        let key = (
+            config.width,
+            config.height,
+            config.present_mode,
+            config.format,
+        );
         if self.noted == Some(key) {
             return;
         }
@@ -569,14 +577,24 @@ mod window_tests {
         assert_eq!((p.size, p.mean, p.lit), ((640, 360), [0, 255, 0], 1000));
         assert_eq!(g.back_buffer_size(), Some((64, 36)));
 
+        // A 4:3 surface fits the 16:9 image into 320 x 180 with black bars.
+        g.dev.as_mut().unwrap().present.aspect_fit = true;
+        win::resize(window, 320, 240);
+        present(&mut g, GREEN, 1, 3);
+        assert_eq!(config(&g), Some((320, 240, w::PresentMode::Fifo, 2)));
+        let p = probed(&g);
+        assert_eq!((p.size, p.mean, p.lit), ((320, 240), [0, 191, 0], 750));
+        assert_eq!(g.back_buffer_size(), Some((64, 36)));
+        g.dev.as_mut().unwrap().present.aspect_fit = false;
+
         // no client area (minimised): nothing is shown or configured, and
         // the presents are held apart
         win::resize(window, 0, 0);
         let start = Instant::now();
         present(&mut g, BLUE, 1, 4);
         assert!(start.elapsed() + Duration::from_millis(2) >= IDLE * 3);
-        assert_eq!(config(&g), Some((640, 360, w::PresentMode::Fifo, 2)));
-        assert_eq!(probed(&g).mean, [0, 255, 0]);
+        assert_eq!(config(&g), Some((320, 240, w::PresentMode::Fifo, 2)));
+        assert_eq!(probed(&g).mean, [0, 191, 0]);
 
         // back, without vertical sync: no FIFO
         win::resize(window, 200, 100);

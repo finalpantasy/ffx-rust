@@ -568,6 +568,10 @@ impl Platform for WindowsPlatform {
         gfx_window::game()
     }
 
+    fn gfx_window_for(&self, window: u32) -> Option<std::sync::Arc<dyn super::GfxWindow>> {
+        gfx_window::by_handle(hwnd(window))
+    }
+
     fn input_devices(&self) -> bool {
         true
     }
