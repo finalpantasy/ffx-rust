@@ -452,17 +452,21 @@ fn m5p_tmpl_ab_script_slots() {
             [1, 0xffff_ffe8],
             [7, 0xffff_ffe7],
         ] {
-            let label = format!("{what} script get {args:x?}");
-            let r = tw.run(&label, GET, 0x0012_3450, &args, |g| {
-                t::bridge::script_get_unsupported(g)
-            });
-            assert_eq!(r, 0x0bad_0005, "{label}");
-            assert_eq!(tw.logged(), 1, "{label}: calls");
-            assert_eq!(
-                (tw.entry(0, 2), tw.entry(0, 3)),
-                (2, tw.rebase(t::SCRIPT_GET_MESSAGE)),
-                "{label}"
-            );
+            // slot 3 of PClassDescriptor's abstract descriptor, and the 37
+            // PPhysics descriptors' copies of the same stub (list `bullet`)
+            for get in std::iter::once(GET).chain(t::PHYSICS_SCRIPT_GET) {
+                let label = format!("{what} script get {get:#x} {args:x?}");
+                let r = tw.run(&label, get, 0x0012_3450, &args, |g| {
+                    t::bridge::script_get_unsupported(g)
+                });
+                assert_eq!(r, 0x0bad_0005, "{label}");
+                assert_eq!(tw.logged(), 1, "{label}: calls");
+                assert_eq!(
+                    (tw.entry(0, 2), tw.entry(0, 3)),
+                    (2, tw.rebase(t::SCRIPT_GET_MESSAGE)),
+                    "{label}"
+                );
+            }
             let label = format!("{what} script put {args:x?}");
             let r = tw.run(&label, PUT, 0x0012_3450, &args, |g| {
                 t::bridge::script_put_descriptor(g, args[0], args[1])
@@ -497,9 +501,10 @@ fn m5p_tmpl_ab_tables_cover_the_shims() {
     all.extend(t::BIND_JUMP.iter().map(|r| r.0));
     all.extend(t::BIND_INLINE.iter().map(|r| r.0));
     all.extend([0x0043_cdb0, 0x0043_d330, 0x0044_e070]);
+    all.extend(t::PHYSICS_SCRIPT_GET);
     let n = all.len();
     all.sort_unstable();
     all.dedup();
     assert_eq!(all.len(), n, "an address in two tables");
-    assert_eq!(n, 698);
+    assert_eq!(n, 735);
 }
