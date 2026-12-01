@@ -172,7 +172,5 @@ pub fn table() -> Table {
     crate::cloth::register(&mut t);
     crate::crt::register(&mut t);
     crate::crt_start::register(&mut t);
-    // VR's world/UI split: hooks on the UI's start, idle without it
-    crate::gfx::split::register(&mut t);
     t
 }

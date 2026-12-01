@@ -104,11 +104,83 @@ feature `xr`:
 
 ### The split
 
-The graphics layer (`crates/ffx-host/src/gfx.rs`) copies the world aside where the game starts
-drawing its UI and lets the UI draw onto a transparent target, so that at `Present` the back
-buffer holds the UI alone (premultiplied alpha) and a texture of the layer's the world; the
+The graphics layer (`crates/ffx-host/src/gfx/split.rs`) copies the world aside where the game
+starts drawing its UI and lets the UI draw onto a transparent target, so that at `Present` the
+back buffer holds the UI alone (premultiplied alpha) and a texture of the layer's the world; the
 desktop window gets both composed again. `FFX_XR=split` runs the split and the desktop picture
 without OpenXR.
+
+**Where the UI starts.** `PhyreScene_render` (`0x00668930`, `docs/formats/postfx.md` "Order")
+draws the world and its post-processing into the post-process colour (pp `+0x8c`), then the UI
+step into the same colour (pp `+0x9c` while a movie fades): with the minimap
+`PhyreScene_RenderMinimapStencil_00650340`, then `PhyreScene_DrawNormalUI` (`0x00650cb0`: the
+Tk menus, windows and text, the battle menus, the HUD, the minimap); the fades after the UI;
+`PostProcessManager_copyBuffer` (`0x00692c40`, target 0) to the back buffer; the Iggy menus on
+the back buffer. The 2D VFX (`PhyreScene_DrawUI2DVFX`, `0x00650ea0`, only while fading) stay
+with the world.
+
+`PhyreScene_render` runs on the main thread and only queues 72-byte render commands, which the
+render thread plays a frame later (`docs/draw.md`, "Where the map is drawn"); so the mark is
+made in the command stream:
+
+1. hooks on `DrawNormalUI`, the minimap stencil (the UI's target: the next draw's render
+   target) and `copyBuffer` to the back buffer (a frame without UI: the copy's source) arm a
+   tag on the main thread;
+2. the next 8 commands `PRenderRingBufferSegmented_allocate` (`0x00613e10`) hands out get it;
+3. on the render thread, `handleNonRenderInstanceCommand` (`0x00614c60`) and
+   `runMeshCommand`/`2` (`0x006144f0`, `0x00614610`) mark the frame in the layer when they play
+   a tagged command (8, because the first may be a target switch the thread plays inline or a
+   mesh it skips);
+4. at the next draw the layer copies that target into its world texture (`CopyResource`, or a
+   resolve with MSAA) and clears it to (0, 0, 0, 0).
+
+The hooks are installed only when the split may run (`FFX_XR=split`, or a mod's `Xr.Request` in
+its `Load`); runs without VR keep their calls unchanged.
+
+**The UI over transparency.** From the mark to `Present` the game's blend states are swapped for
+derived ones (made once per state) whose alpha factors give coverage; the colour factors stay, so
+rgb comes out premultiplied. The UI uses three (all with alpha `ONE`, `ZERO`):
+
+| Colour | What | Alpha becomes |
+|---|---|---|
+| `ONE`, `INV_SRC_ALPHA` | the Tk menus and windows (premultiplied textures) | `ONE`, `INV_SRC_ALPHA` |
+| `SRC_ALPHA`, `INV_SRC_ALPHA` | the Tk font | `ONE`, `INV_SRC_ALPHA` |
+| `ONE`, `ONE` | additive highlights | `ZERO`, `ONE` (light adds no coverage) |
+
+The rule for the others: the destination's coverage is kept as much as the colour keeps the
+destination (`INV_SRC_ALPHA`, `INV_BLEND_FACTOR`, `ZERO`; anything else keeps it all), and the
+source adds as much as it adds of its own colour (`SRC_ALPHA` and `ONE`: `ONE`; the blend
+factor: the blend factor); additive, subtracting and multiplying blends add none (a darkening
+can't be shown over a transparent layer). Blend-off draws stay as they are (the step-19 copy
+writes the colour's alpha as it is). Iggy's composite and the mods' overlay blend `ONE`,
+`INV_SRC_ALPHA` for colour and alpha already.
+
+**The target afterwards.** The game reads that target again later (the menu background is
+captured from it; a paused frame shows it again): once the copy to the back buffer has read it
+(a draw sampling it), and before any copy of it, the layer draws the world back under the UI
+there (blend `INV_DEST_ALPHA`, `ONE`).
+
+**At `Present`,** after the mods' overlay: `Backend::xr_present` with the world texture and the
+back buffer, then for the window the world's part under the game's view (`view.game` within
+`view.render`) under the UI in the back buffer, with the same blend. A frame with no mark
+(logos, movies, loading screens, the sphere grid) has no world: the whole back buffer is the
+frame. The harness's screenshots are taken before `Present`: in a split frame they get the same
+composition on the CPU.
+
+**Checks.** `FFX_XR_DUMP=<dir>[,<every>]` writes the world, the UI, its alpha (grey) and the
+window's composite of every `<every>`-th split frame and of each frame a harness `shot` takes;
+`FFX_XR_LOG=1` (with `FFX_HOST_NOTES=1`) notes per frame what the split did. On the title, a
+dialogue window, the field (deck, minimap), a battle's command menu and the main menu
+(2026-12-01) the composite matches the run without the split within 3 steps (8-bit rounding of
+the premultiplied UI, only where the UI is partly transparent); without `FFX_XR` the frames are
+byte-identical.
+
+**Fades.** The fades drawn after the UI (`PhyreScene_render` step 18: with 2D VFX pending, scene
+`+0x3860`, or `te/test20`) land on the UI quad: with a widened field of view the world outside
+the game's view stays lit. The usual fade is drawn before the UI, into the world (late stage,
+scene `+0xf9c5`). The fix: while a fade after the mark is drawn (`renderScreenFade`,
+`0x00697490`, its colour at pp `+0x1238c`, alpha `+0x12398`, blend mode `+0x1239c`), draw it
+over the world texture too, and leave it out of the UI.
 
 ## Testing without a headset
 

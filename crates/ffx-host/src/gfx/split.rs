@@ -1,4 +1,4 @@
-//! The world/UI split for VR (`crate::xr`, docs/host.md "The world/UI
+//! The world/UI split for VR (`crate::xr`, docs/spira-vr.md "The
 //! split"): each frame the layer keeps the world apart from the UI drawn
 //! over it, so that at `Present`
 //!
@@ -23,8 +23,10 @@
 //! fades, into pp `+0x9c`); the screen fades after the UI; then
 //! `PostProcessManager_copyBuffer` (`0x00692c40`, target 0) copies the
 //! colour to the back buffer, and the Iggy menus are drawn there. The
-//! host hooks the three ([`register`]): the first of them in a frame
-//! marks it ([`Trigger`]), and at the next draw the layer copies the
+//! host hooks the three ([`register`]); they run on the main thread, a
+//! frame ahead of the render thread's draws, so they tag the render
+//! commands queued next, and the render thread marks the frame
+//! ([`Trigger`]) when it plays one. At the next draw the layer copies the
 //! texture behind that draw's render target (`DrawNormalUI`, the minimap
 //! stencil) or behind the copy's source (`copyBuffer` with no UI before
 //! it) into [`WORLD`] and clears it to (0, 0, 0, 0). From there until
@@ -193,8 +195,10 @@ fn logging() -> bool {
     *ON.get_or_init(|| std::env::var_os("FFX_XR_LOG").is_some())
 }
 
-/// The hooks (always installed; they do nothing unless
-/// [`crate::xr::split_on`]). `PhyreScene_render` runs on the main thread
+/// The hooks, when the split may run ([`wanted`]: the start-up path
+/// installs them after the mods have loaded, `bin/ffx-rust.rs`; a run
+/// without VR keeps its calls as they are, even in timing). Each does
+/// nothing unless [`crate::xr::split_on`]. `PhyreScene_render` runs on the main thread
 /// and only queues render commands, which the render thread plays a frame
 /// later (docs/draw.md, "Where the map is drawn"): so the mark is made in
 /// the command stream. A main-thread hook arms the tag; the next
@@ -202,6 +206,9 @@ fn logging() -> bool {
 /// handlers mark the frame in the layer when they play a tagged command,
 /// before its draws (and so before the UI's first draw).
 pub fn register(t: &mut Table) {
+    if !wanted() {
+        return;
+    }
     for (addr, link) in [
         (DRAW_NORMAL_UI, Link::Rust(ui_starts)),
         (MINIMAP_STENCIL, Link::Rust(ui_starts)),
@@ -215,6 +222,13 @@ pub fn register(t: &mut Table) {
             crate::log::note(&format!("xr split: nothing at {addr:#010x} to hook"));
         }
     }
+}
+
+/// Whether the split may run in this process: `FFX_XR=split`, or a mod
+/// asked for VR (`crate::xr::request`, in its `Load`, before the boot).
+#[must_use]
+pub fn wanted() -> bool {
+    crate::xr::split_forced() || crate::xr::requested().is_some()
 }
 
 /// The armed tag: 0 none, else the trigger (1 target, 2 source) and the
