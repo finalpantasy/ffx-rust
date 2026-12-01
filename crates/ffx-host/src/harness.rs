@@ -765,6 +765,15 @@ pub fn after_present_flip() {
     wake();
 }
 
+/// The update a waiting screenshot will take at this `Present`, if one
+/// will (the gfx layer's VR split dumps its layers of the same frame:
+/// `crate::gfx::split`).
+#[must_use]
+pub fn shot_due() -> Option<u32> {
+    let label = PRESENT_LABEL.load(Ordering::Acquire);
+    (enabled() && has_shots(label)).then_some(label)
+}
+
 fn has_shots(label: u32) -> bool {
     SHOTS
         .lock()

@@ -8,7 +8,7 @@ release package (tools/package-release.sh; docs/player.md; M5 stage 5).
                                                catches a planted problem
   tools/release-files.py sums DIR              DIR/SHA256SUMS.txt (as sha256sum
                                                writes it, every other file, sorted)
-  tools/release-files.py pkgdir NAME           a package's source folder
+  tools/release-files.py pkgdir NAME [--features F]  a package's source folder
                                                (for a git dependency the
                                                checkout's root)
 
@@ -110,9 +110,17 @@ def programs(target=WINDOWS, steam=True):
     return {"ffx-rust", "ffx-rust-launcher"} | lib
 
 
+# The targets whose ffx-rust has VR (feature xr): the OpenXR loader is
+# linked in (Khronos, Apache-2.0, with jsoncpp, MIT) and its licence ships
+VR_TARGETS = {WINDOWS, "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
+VR_FILES = {"licences/openxr-loader-LICENSE.txt", "licences/openxr-loader-jsoncpp-MIT.txt"}
+
+
 def package(target=WINDOWS, steam=True):
     """Every file of `target`'s package."""
     files = COMMON | programs(target, steam) | (steam_files(target) if steam else set())
+    if target in VR_TARGETS:
+        files |= VR_FILES
     if target == WINDOWS:
         files |= {"play-ffx-rust.cmd"}
     return files
@@ -141,8 +149,11 @@ def parse_spec(spec):
     return crate, target, features
 
 
-def metadata():
-    r = subprocess.run(["cargo", "metadata", "--format-version", "1", "--offline"],
+def metadata(features=""):
+    """`cargo metadata`, with `features` (`ffx-host/xr`) resolving the
+    optional dependencies behind them (the VR build's openxr-sys)."""
+    extra = ["--features", features] if features else []
+    r = subprocess.run(["cargo", "metadata", "--format-version", "1", "--offline", *extra],
                        cwd=REPO, capture_output=True, text=True, encoding="utf-8", check=True)
     return json.loads(r.stdout)
 
@@ -290,7 +301,10 @@ def check(root, dev, names, target=WINDOWS, steam=True):
                     found.add(f"user path {m.group(0)!r}")
             for lit in literal:
                 if lit in s:
-                    found.add(f"this machine's path {lit!r}")
+                    # with what it sits in, to tell where it comes from
+                    i = s.index(lit)
+                    near = s[max(0, i - 40):i + len(lit) + 80]
+                    found.add(f"this machine's path {lit!r} in {near!r}")
             for w in words:
                 if re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", low):
                     found.add(f"the user name {w!r}")
@@ -375,9 +389,10 @@ def main():
     sub.add_parser("sums").add_argument("dir")
     d = sub.add_parser("pkgdir")
     d.add_argument("name")
+    d.add_argument("--features", default="", help="features that bring it in (ffx-host/xr)")
     a = ap.parse_args()
     if a.cmd == "pkgdir":
-        p = next((p for p in metadata()["packages"] if p["name"] == a.name), None)
+        p = next((p for p in metadata(a.features)["packages"] if p["name"] == a.name), None)
         if p is None:
             sys.exit(f"pkgdir: no package {a.name}")
         files = licence_files(p)

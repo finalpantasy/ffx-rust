@@ -101,12 +101,14 @@ jobs:
         run: echo "C:\\Program Files\\LLVM\\bin" >>"$GITHUB_PATH"
 
       # the native platform's system libraries: ALSA (cpal's sound) and
-      # udev (gilrs' pads); winit loads X11 and Wayland at run time
+      # udev (gilrs' pads); winit loads X11 and Wayland at run time. The
+      # OpenXR loader built into the VR build (feature xr) configures with
+      # the X11 headers.
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev libx11-dev pkg-config
 
       - name: Dependencies
         run: cargo fetch --locked

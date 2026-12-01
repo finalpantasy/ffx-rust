@@ -3,13 +3,14 @@
 # composite, docs/host.md "Iggy") with the Windows SDK's fxc and prints the
 # two Rust arrays that crates/ffx-host/src/gfx/composite.rs holds
 # (VS_DXBC, PS_DXBC). `tools/host-composite-shaders.sh overlay` does the
-# same for overlay.hlsl and overlay.rs (the mods' overlay, docs/mods.md).
+# same for overlay.hlsl and overlay.rs (the mods' overlay, docs/mods.md),
+# `split` for split.hlsl and split.rs (the world/UI split for VR, crate::xr).
 # Needs a Windows SDK (any 10.0.* under
 # "Program Files (x86)/Windows Kits/10/bin") reachable through /mnt/c.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 name="${1:-composite}"
-[[ "$name" == composite || "$name" == overlay ]] || { echo "usage: $0 [composite|overlay]" >&2; exit 2; }
+[[ "$name" == composite || "$name" == overlay || "$name" == split ]] || { echo "usage: $0 [composite|overlay|split]" >&2; exit 2; }
 fxc="$(ls -1d "/mnt/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64/fxc.exe 2>/dev/null | sort -V | tail -1)"
 [[ -x "$fxc" ]] || { echo "no fxc.exe in the Windows SDK" >&2; exit 2; }
 work="$(mktemp -d)"

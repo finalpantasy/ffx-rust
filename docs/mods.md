@@ -194,6 +194,19 @@ public sealed class FpsUnlock : Mod {
   `Mailbox`). On the virtual clock (the harness, `--gfx-null` runs) the
   interval is at least 1 ms: game time moves only in the limiter's sleep
   there.
+- **VR** (`Xr`, docs/spira-vr.md; builds with the feature `xr`):
+  `Xr.Request(uiDistance)` in `Load` asks for an OpenXR session (the
+  device is made through the runtime; false once the device exists).
+  `Xr.Status` (`Off`, `Requested`, `Running`, `Idle`, `Unavailable`,
+  `Ended`), `Xr.Head` (the head's rotation relative to the player's
+  forward, predicted for the next frame's display; OpenXR's axes: x
+  right, y up, the view along -z), `Xr.Eyes` (both eyes' extent as
+  tangents, a `Fov`), `Xr.SetView(game, render, head, flat)` (the views
+  a frame was drawn with: the game's own extent, the widened one, the
+  head it was turned by; `flat` puts the whole frame on the UI's quad),
+  `Xr.Recenter()`. ffx-rust splits each frame into the world and the UI
+  and shows them as two quads; the runtime keeps them in place. While a
+  session runs, `Frame.RefreshRate` is the headset's.
 
 ## How it works
 

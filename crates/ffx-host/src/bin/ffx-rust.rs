@@ -257,6 +257,9 @@ fn run() -> ExitCode {
         ffx_host::files::child(&sq, "FINAL FANTASY X&X-2 HD Remaster")
     });
     let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
+    // VR's world/UI split (crate::gfx::split): its hooks when a mod asked
+    // for VR in its Load or FFX_XR=split
+    ffx_host::gfx::split::register(&mut table);
     // the mods' overlay (F8 window, their corner text and keys) in runs
     // with mods that show a player the game: no harness, no replay
     if ffx_host::overlay::wanted(!mods.mods.is_empty(), harness, replay.is_some()) {

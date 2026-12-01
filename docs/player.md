@@ -163,6 +163,29 @@ Mac version):
   Messages show in the terminal, and in a window when the system has
   `zenity` or `kdialog` (Linux) or always (Mac).
 
+## In a VR headset (Steam Frame and others)
+
+The Linux and Windows packages can play the game in a VR headset through
+OpenXR, with the mod Spira VR (docs/spira-vr.md): you look around with
+your head and play with a controller, and the menus are on a screen in
+front of you. It is made for Valve's Steam Frame (the Linux ARM64
+package) and works with any OpenXR runtime that has Vulkan (SteamVR,
+Monado).
+
+- **Turning it on.** Spira VR comes with ffx-rust, off. Turn it on in the
+  launcher (SETTING, Mod settings) and start the game with the headset on
+  and its runtime running (on the Steam Frame, SteamVR). Without a
+  headset the game starts on the monitor as usual.
+- **Windows:** with Spira VR on, ffx-rust draws with its portable
+  graphics part (Vulkan) instead of Direct3D 11, as OpenXR needs; it
+  stays so even when no headset is found.
+- **Controls.** The headset's controllers work as a game controller
+  (Spira VR's documentation has the buttons); a gamepad works too. F7
+  (or the headset's own recentre) makes where you look the front;
+  Shift+F7 turns head look off (the whole game on the screen in front).
+- **Not yet:** stereo depth (the world is one picture, far away), and it
+  hasn't been tried in a headset yet.
+
 ## Saves and settings
 
 ffx-rust uses the same saves and settings as the normal game, in your
