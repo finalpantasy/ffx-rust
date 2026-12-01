@@ -672,7 +672,8 @@ parts separated by `;`, all times wall time in ms over the window:
   the render thread.
 - `wait <role> <import> <object> <port> <count> <ms>`: the 24 longest
   blocks of the main and the render thread by import, handle or section
-  and the port that called.
+  and the port that called. `gfx_lock` is a Direct3D call's wait for the
+  layer's own lock (held by the other thread's call), kept out of `d3d11`.
 - `latency update_to_flip_ms <mean> <p50> <p95> <max>`: from an update's
   completion to the next flip return.
 

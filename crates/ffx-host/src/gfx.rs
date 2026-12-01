@@ -76,6 +76,15 @@ impl Slot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The layer when no other thread holds it (`None`: one does).
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, Option<Gfx>>> {
+        match self.gfx.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// Sets how the layer will run (before the device is made).
     pub fn configure(&self, config: Config) {
         if let Ok(mut c) = self.config.lock() {
@@ -2695,12 +2704,27 @@ pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
         Route::EnumObjects => return crate::input::enum_objects(e, args),
         _ => {}
     }
-    let _perf = crate::perf::span(crate::perf::Kind::D3d11);
     crate::perf::count(crate::perf::Count::Methods, 1);
     let _span = prof::span(prof::C::MethodNs, Some(prof::C::MethodAllocs));
     prof::add(prof::C::Methods, 1);
     let shared = Arc::clone(e.shared());
-    let mut slot = shared.gfx.lock();
+    // the frame time window keeps the wait for the layer's lock apart
+    // from the layer's own time (the main and the render thread both
+    // call in here): a wait named `gfx_lock`
+    let mut slot = if crate::perf::on() {
+        match shared.gfx.try_lock() {
+            Some(slot) => slot,
+            None => {
+                let t = std::time::Instant::now();
+                let slot = shared.gfx.lock();
+                crate::perf::blocked("gfx_lock", 0, 0, false, t, t.elapsed());
+                slot
+            }
+        }
+    } else {
+        shared.gfx.lock()
+    };
+    let _perf = crate::perf::span(crate::perf::Kind::D3d11);
     let Some(g) = slot.as_mut() else {
         return Ret::eax(E_NOTIMPL);
     };
