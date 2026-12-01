@@ -741,12 +741,34 @@ pub mod bridge {
     /// `f32` per store) from the two arrays `arrays` points at into the
     /// array `out` points at. A count of 0 runs 2^32 times, as the
     /// original's loop does.
+    ///
+    /// Arrays that do not wrap the address space, with `out` apart from
+    /// each of them or exactly on it, go through in runs (one read per
+    /// array and one write per run): each product is exact in `f64` and
+    /// the sum is the one 53-bit add, so plain `f64` operations give the
+    /// x87's bits unless a NaN comes out; those elements go through the
+    /// x87 model. Everything else runs the element-by-element loop.
     pub fn blend2(m: &mut impl Mem, w: u32, n: u32, arrays: u32, out: u32) {
-        use ffx_bridge::x87;
-        let w0 = x87::load(m.read(w));
-        let w1 = x87::load(m.read(w + 4));
+        let w0: u32 = m.read(w);
+        let w1: u32 = m.read(w + 4);
         let [a, b]: [u32; 2] = m.read(arrays);
         let dst: u32 = m.read(out);
+        if !blend2_runs(m, (w0, w1), n, (a, b), dst) {
+            blend2_each(m, (w0, w1), n, (a, b), dst);
+        }
+    }
+
+    /// The original's loop: element by element, `b`, `a`, then the store.
+    pub(super) fn blend2_each(
+        m: &mut impl Mem,
+        (w0, w1): (u32, u32),
+        n: u32,
+        (a, b): (u32, u32),
+        dst: u32,
+    ) {
+        use ffx_bridge::x87;
+        let w0 = x87::load(w0);
+        let w1 = x87::load(w1);
         let mut i = 0u32;
         let mut left = n;
         loop {
@@ -759,6 +781,70 @@ pub mod bridge {
                 break;
             }
         }
+    }
+
+    /// Elements per run.
+    const BLEND2_RUN: usize = 256;
+
+    /// The runs path of [`blend2`]; false (nothing touched) when the
+    /// arrays do not qualify.
+    pub(super) fn blend2_runs(
+        m: &mut impl Mem,
+        (w0, w1): (u32, u32),
+        n: u32,
+        (a, b): (u32, u32),
+        dst: u32,
+    ) -> bool {
+        use ffx_bridge::x87;
+        let len = u64::from(n) * 4;
+        let span = |p: u32| u64::from(p)..u64::from(p) + len;
+        let apart = |p: u32| {
+            let (r, d) = (span(p), span(dst));
+            r.end <= d.start || d.end <= r.start
+        };
+        if n == 0
+            || span(a).end > 1 << 32
+            || span(b).end > 1 << 32
+            || span(dst).end > 1 << 32
+            || !(dst == a || apart(a))
+            || !(dst == b || apart(b))
+        {
+            return false;
+        }
+        let (f0, f1) = (x87::load(w0), x87::load(w1));
+        let mut ba = [0u8; BLEND2_RUN * 4];
+        let mut bb = [0u8; BLEND2_RUN * 4];
+        let mut done = 0u32;
+        while done < n {
+            let k = (n - done).min(BLEND2_RUN as u32) as usize;
+            let off = done * 4;
+            let (ra, rb) = (&mut ba[..k * 4], &mut bb[..k * 4]);
+            m.read_bytes(b + off, rb);
+            m.read_bytes(a + off, ra);
+            for (ea, eb) in ra
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rb.as_chunks::<4>().0)
+            {
+                let xa = u32::from_le_bytes(*ea);
+                let xb = u32::from_le_bytes(*eb);
+                let r = f64::from(f32::from_bits(xb)) * f1 + f64::from(f32::from_bits(xa)) * f0;
+                let bits = if r.is_nan() {
+                    let x = x87::mul(x87::load(xb), f1);
+                    let y = x87::mul(x87::load(xa), f0);
+                    x87::store(x87::add(x, y))
+                } else {
+                    #[allow(clippy::cast_possible_truncation)] // the store rounds
+                    let f = r as f32;
+                    f.to_bits()
+                };
+                ea.copy_from_slice(&bits.to_le_bytes());
+            }
+            m.write_bytes(dst + off, ra);
+            done += k as u32;
+        }
+        true
     }
 
     /// `0x006019b0` (thiscall): for every group of the list at `+0x48`
@@ -1009,5 +1095,147 @@ pub mod bridge {
             }
             link = h.read(member + 4);
         }
+    }
+}
+
+#[cfg(test)]
+mod blend2_tests {
+    use super::bridge::{blend2, blend2_each, blend2_runs};
+    use ffx_bridge::{Mem, VecMem};
+
+    const BASE: u32 = 0x1000;
+
+    /// xorshift, so the test needs no dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as u32
+        }
+        /// Mostly ordinary floats, often an edge value.
+        fn float(&mut self) -> u32 {
+            const EDGE: [u32; 14] = [
+                0,
+                0x8000_0000,
+                0x3f80_0000,
+                0xbf80_0000,
+                0x7f80_0000,
+                0xff80_0000,
+                0x7fc0_0000,
+                0x7f80_0001,
+                0xffc0_1234,
+                0x0000_0001,
+                0x8000_0001,
+                0x7f7f_ffff,
+                0x0080_0000,
+                0x3400_0000,
+            ];
+            match self.next() % 8 {
+                0 => EDGE[self.next() as usize % EDGE.len()],
+                1 => self.next(),
+                _ => f32::to_bits((self.next() % 2001) as f32 / 1000.0 - 1.0),
+            }
+        }
+    }
+
+    fn fill(mem: &mut VecMem, rng: &mut Rng, upto: usize) {
+        for c in mem.bytes[..upto].chunks_exact_mut(4) {
+            c.copy_from_slice(&rng.float().to_le_bytes());
+        }
+    }
+
+    /// The runs path (when it takes the case) and the old loop on copies
+    /// of the same memory: all of it must match.
+    fn check(mem: &VecMem, w: (u32, u32), n: u32, a: u32, b: u32, dst: u32) {
+        let mut old = mem.clone();
+        let mut new = mem.clone();
+        blend2_each(&mut old, w, n, (a, b), dst);
+        if blend2_runs(&mut new, w, n, (a, b), dst) {
+            assert!(
+                old.bytes == new.bytes,
+                "w {w:x?} n {n} a {a:x} b {b:x} dst {dst:x}"
+            );
+        }
+    }
+
+    #[test]
+    fn runs_match_the_loop_apart_and_in_place() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let len = 4 * 3000;
+        let mut mem = VecMem::new(BASE, len);
+        for round in 0..400 {
+            fill(&mut mem, &mut rng, len);
+            let w = (rng.float(), rng.float());
+            let n = [1u32, 2, 3, 255, 256, 257, 700][round % 7];
+            let (a, b, c) = (BASE, BASE + 4 * 700, BASE + 8 * 700);
+            check(&mem, w, n, a, b, c);
+            check(&mem, w, n, a, b, a);
+            check(&mem, w, n, a, b, b);
+            check(&mem, w, n, a, a, c);
+            check(&mem, w, n, a, a, a);
+            check(&mem, w, n, a, b + 20, b + 20);
+        }
+    }
+
+    /// Random bit patterns in every lane, weights included.
+    #[test]
+    fn runs_match_the_loop_on_random_bits() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut mem = VecMem::new(BASE, 3 * 4 * 256);
+        for _ in 0..20_000 {
+            for c in mem.bytes[..2 * 4 * 256].chunks_exact_mut(4) {
+                let v = if rng.next() % 4 == 0 {
+                    rng.float()
+                } else {
+                    rng.next()
+                };
+                c.copy_from_slice(&v.to_le_bytes());
+            }
+            let wd = |r: &mut Rng| {
+                if r.next() % 2 == 0 {
+                    r.next()
+                } else {
+                    r.float()
+                }
+            };
+            let w = (wd(&mut rng), wd(&mut rng));
+            check(&mem, w, 256, BASE, BASE + 1024, BASE + 2048);
+            check(&mem, w, 256, BASE, BASE + 1024, BASE);
+        }
+    }
+
+    /// Any overlap, partial or exact: `blend2` itself against the loop.
+    #[test]
+    fn overlapping_ranges_follow_the_loop() {
+        let mut rng = Rng(0xdead_beef_cafe_f00d);
+        let len = 4 * 400;
+        let params = BASE + len as u32;
+        let mut mem = VecMem::new(BASE, len + 32);
+        for _ in 0..3000 {
+            fill(&mut mem, &mut rng, len);
+            let n = 1 + rng.next() % 60;
+            let pick = |r: &mut Rng| BASE + 4 * (r.next() % 100);
+            let (a, b, dst) = (pick(&mut rng), pick(&mut rng), pick(&mut rng));
+            let w = (rng.float(), rng.float());
+            mem.write(params, w.0);
+            mem.write(params + 4, w.1);
+            mem.write(params + 8, a);
+            mem.write(params + 12, b);
+            mem.write(params + 16, dst);
+            let mut old = mem.clone();
+            let mut new = mem.clone();
+            blend2_each(&mut old, w, n, (a, b), dst);
+            blend2(&mut new, params, n, params + 8, params + 16);
+            assert!(old.bytes == new.bytes, "n {n} a {a:x} b {b:x} dst {dst:x}");
+        }
+    }
+
+    #[test]
+    fn declines_zero_and_wrapping_counts() {
+        let mut mem = VecMem::new(BASE, 64);
+        assert!(!blend2_runs(&mut mem, (0, 0), 0, (BASE, BASE), BASE));
+        assert!(!blend2_runs(&mut mem, (0, 0), 4, (0xffff_fff8, BASE), BASE));
     }
 }
