@@ -56,7 +56,8 @@ ffx-rust/
   harness and in replays no mod runs unless `FFX_MODS` names it.
 
 The game fixes (`mods/ffx-rust.fixes`, a mod without code that gives the
-launcher and the F8 window a switch per fix) are in `docs/fixes.md`.
+launcher and the F8 window a switch per fix; the package ships it like the
+other bundled mods) are in `docs/fixes.md`.
 
 ## `mod.toml`
 
@@ -286,7 +287,9 @@ public sealed class FpsUnlock : Mod {
 - `modding/`: the SDK, built by `tools/build-mods.py` (`dotnet build -c
   Release`, deterministic, no PDBs, build paths mapped to `/ffx-rust`).
 - `mods/<id>/`: the bundled mods (`tools/release/bundled-mods.txt`, folders
-  under `mods/`), built the same way, without a copy of the SDK.
+  under `mods/`), built the same way, without a copy of the SDK. A folder
+  without a `.csproj` (`ffx-rust.fixes`) is copied as it is: `mod.toml` and
+  `settings.default.toml`.
 
 The .NET runtime is not in the package: the installer provides it.
 
