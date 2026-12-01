@@ -282,6 +282,104 @@ mod bench {
         best
     }
 
+    /// The cost of the pieces of an `Exec::call` of a port, one by one
+    /// (ns per pass, the best of nine).
+    #[test]
+    #[ignore = "a timing: run it alone, in a release build, with --nocapture"]
+    #[allow(clippy::many_single_char_names)] // a timing's `n`, `a`, `v`, `e`
+    fn bench_call_pieces() {
+        use crate::exec::{RegisterX86, spot};
+        let mut e = boot(table(), &[]);
+        let n = 4_000_000u32;
+        let best = |f: &mut dyn FnMut()| {
+            let mut best = f64::MAX;
+            for _ in 0..9 {
+                let t = Instant::now();
+                for _ in 0..n {
+                    f();
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e9 / f64::from(n));
+            }
+            best
+        };
+        let base = best(&mut || {
+            black_box(1u32);
+        });
+        println!("bench piece loop {base:.2} ns");
+        let a = black_box(LEAF);
+        let v = best(&mut || {
+            black_box(e.shared.table.get(black_box(a)));
+        });
+        println!("bench piece table_get {v:.2} ns");
+        let mut hashed = crate::table::AddrMap::<u64>::default();
+        let v = best(&mut || {
+            *hashed.entry(black_box(a)).or_default() += 1;
+        });
+        println!("bench piece stats_entry_hashed {v:.2} ns");
+        let (_, id) = e.shared.table.get_numbered(a).unwrap();
+        let v = best(&mut || {
+            e.stats.ports.hit(black_box(id), black_box(a));
+        });
+        println!("bench piece stats_hit_dense {v:.2} ns");
+        let v = best(&mut || {
+            black_box(e.halted());
+        });
+        println!("bench piece halted {v:.2} ns");
+        let v = best(&mut || {
+            black_box(e.reg(RegisterX86::ESP).ok());
+        });
+        println!("bench piece reg_esp {v:.2} ns");
+        let sp = e.spot.clone();
+        let v = best(&mut || {
+            sp.enter(spot::Kind::Port, black_box(a), black_box(0x100));
+            sp.leave();
+        });
+        println!("bench piece spot_enter_leave {v:.2} ns");
+        let v = best(&mut || {
+            sp.count(spot::Count::Call, 1);
+            sp.count(spot::Count::PortRouted, 1);
+            sp.count(spot::Count::Route, 1);
+        });
+        println!("bench piece spot_3_counts {v:.2} ns");
+        let v = best(&mut || {
+            black_box(super::super::watched(black_box("leaf")));
+        });
+        println!("bench piece watched {v:.2} ns");
+        let v = best(&mut || {
+            let view = Some(e.shared.arena.view());
+            let me: &mut dyn route::Router = &mut e;
+            // SAFETY: as `run_port_inner`'s
+            let g = unsafe { route::enter_viewed(std::ptr::NonNull::from(me), view) };
+            drop(black_box(g));
+        });
+        println!("bench piece view_enter_drop {v:.2} ns");
+        let v = best(&mut || {
+            black_box(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || black_box(3u32),
+            )))
+            .ok();
+        });
+        println!("bench piece catch_unwind {v:.2} ns");
+        let args = Args {
+            ecx: 0,
+            edx: 0,
+            stack: vec![1, 2],
+            slots: 0,
+        };
+        let v = best(&mut || {
+            black_box(e.call(black_box(LEAF), Conv::Cdecl, &args).unwrap());
+        });
+        println!("bench piece exec_call_routed_direct {v:.2} ns");
+        let v = best(&mut || {
+            black_box(e.call(black_box(LEAF_EXEC), Conv::Cdecl, &args).unwrap());
+        });
+        println!("bench piece exec_call_exec_direct {v:.2} ns");
+        let v = best(&mut || {
+            black_box(route::cdecl::<u32>(black_box(LEAF), &[1, 2]));
+        });
+        println!("bench piece route_cdecl_no_router {v:.2} ns");
+    }
+
     #[test]
     #[ignore = "a timing: run it alone, in a release build, with --nocapture"]
     fn bench_call_and_memory_paths() {
@@ -365,7 +463,7 @@ mod diff {
     use std::cell::{Cell, RefCell};
 
     use super::*;
-    use crate::exec::{Next, Stop};
+    use crate::exec::{Next, Stop, spot};
     use crate::table::Link;
     use crate::{Error, Result};
 
@@ -388,6 +486,13 @@ mod diff {
     const LEAF_AT: u32 = TEXT + 0x500;
     const MEM_CASE: u32 = TEXT + 0x510;
     const SLOTS_NEST: u32 = TEXT + 0x520;
+    /// `jmp [IAT]` (an import thunk) and `jmp PLAIN`.
+    const THUNK_IMP: u32 = TEXT + 0x540;
+    const THUNK_JMP: u32 = TEXT + 0x550;
+    /// Routed ports that call on: `relay(target, words...)`, and one that
+    /// first takes all the game stack's room (then calls `a.stack[1]`).
+    const RELAY: u32 = TEXT + 0x560;
+    const RELAY_FULL: u32 = TEXT + 0x570;
     /// Where the ports write (the data section).
     const OUT: u32 = DATA + 0x400;
     const TEXT_BUF: u32 = DATA + 0x800;
@@ -599,6 +704,30 @@ mod diff {
     fn halts(e: &mut Exec, _: &Args) -> Ret {
         e.end(Stop::Returned);
         Ret::eax(5)
+    }
+
+    fn relay(a: &Args) -> Ret {
+        let _d = Deeper::new();
+        seen(RELAY, a);
+        let r = route::cdecl::<u32>(word(a, 0), a.stack.get(1..).unwrap_or(&[]));
+        log(Seen::Hook(RELAY, r));
+        Ret::eax(r)
+    }
+
+    fn relay_full(a: &Args) -> Ret {
+        let _d = Deeper::new();
+        seen(RELAY_FULL, a);
+        // frames down to the last of the stack's room, which a slots
+        // shim's words then do not fit in
+        let mut frame = 0;
+        for size in [0x1000, 0x10] {
+            while let Some(f) = route::with(|r| r.frame_alloc(size)).filter(|&f| f != 0) {
+                frame = f;
+            }
+        }
+        let r = route::cdecl::<u32>(word(a, 1), &[1, 2, 3]);
+        log(Seen::Hook(RELAY_FULL, r ^ frame));
+        Ret::eax(r)
     }
 
     fn panics(a: &Args) -> Ret {
@@ -817,6 +946,8 @@ mod diff {
         t.register(SLOTS_NEST, routed("slots_nest", Conv::Cdecl, 4, slots_nest));
         t.register(FRAMES, routed("frames", Conv::Cdecl, 2, frames));
         t.register(PANICS, routed("panics", Conv::Cdecl, 0, panics));
+        t.register(RELAY, routed("relay", Conv::Cdecl, 4, relay));
+        t.register(RELAY_FULL, routed("relay_full", Conv::Cdecl, 2, relay_full));
         t.register(MEM_CASE, routed("mem_case", Conv::Cdecl, 4, mem_case));
         let exec = |name, f| Entry {
             name,
@@ -843,6 +974,8 @@ mod diff {
                     ("KERNEL32.dll", "SetLastError"),
                     ("KERNEL32.dll", "GetLastError"),
                     ("USER32.dll", "wsprintfA"),
+                    // (the name again, as a DLL's import of it is)
+                    ("KERNEL32.dll", "GetLastError"),
                 ],
             );
             e.reference = reference;
@@ -858,6 +991,12 @@ mod diff {
             // `mov eax, ecx; ret`: a one-instruction leaf
             e.arena().fill(LEAF_AT, &[0x8b, 0xc1, 0xc3]);
             e.arena().fill(FORMAT, b"%d %x %08X.\0");
+            let mut thunk = vec![0xff, 0x25];
+            thunk.extend_from_slice(&IAT.to_le_bytes());
+            e.arena().fill(THUNK_IMP, &thunk);
+            let mut jmp = vec![0xe9];
+            jmp.extend_from_slice(&PLAIN.wrapping_sub(THUNK_JMP + 5).to_le_bytes());
+            e.arena().fill(THUNK_JMP, &jmp);
             e
         };
         [make(false), make(true)]
@@ -873,6 +1012,9 @@ mod diff {
         stopped: Option<String>,
         ports: Vec<(u32, u64)>,
         imports: Vec<(String, u64)>,
+        /// The spot's counters but the stack words: the same calls, reads
+        /// and writes
+        counts: [u64; spot::Count::ALL.len()],
         leaf_calls: u64,
         last_error: u32,
         image: Vec<u8>,
@@ -896,6 +1038,17 @@ mod diff {
                 .iter()
                 .map(|(k, &n)| (k.clone(), n))
                 .collect(),
+            counts: {
+                // (but the words the reference writes to the game stack
+                // for every port, which the fast path does for the slots
+                // shims alone; the frames a test then carves until the
+                // stack is out, which depend on where `esp` stands)
+                let mut c = e.spot.counts();
+                c[spot::Count::OnStack as usize] = 0;
+                c[spot::Count::StackWords as usize] = 0;
+                c[spot::Count::Frame as usize] = 0;
+                c
+            },
             leaf_calls: e.stats.leaf_calls,
             last_error: e.crt.last_error,
             image: e.arena().slice(IMAGE, IMAGE_SIZE).unwrap().to_vec(),
@@ -1017,6 +1170,39 @@ mod diff {
         let text = &s.image[(TEXT_BUF - IMAGE) as usize..][..17];
         assert_eq!(text, b"42 beef 00001234.");
         assert_eq!(r.unwrap().eax, 17);
+    }
+
+    /// Calls through an import thunk and through a jump thunk, the first
+    /// time (resolved) and the later ones (read back from the executor's
+    /// cache), against the reference, which resolves every time.
+    #[test]
+    fn thunked_calls_match_the_reference() {
+        let mut pair = pair();
+        for round in 0..4u32 {
+            for n in [3u32, 0x8000_0001] {
+                let _ = same(&mut pair, "thunk to SetLastError", |e| {
+                    e.call(THUNK_IMP, Conv::Stdcall, &args(0, 0, vec![n ^ round]))
+                });
+                let (r, ..) = same(&mut pair, "GetLastError", |e| {
+                    let get = import_stub(e, 1);
+                    e.call(get, Conv::Stdcall, &args(0, 0, Vec::new()))
+                });
+                assert_eq!(r.unwrap().eax, n ^ round);
+                let (r, seen, _) = same(&mut pair, "thunk to plain", |e| {
+                    e.call(THUNK_JMP, Conv::Cdecl, &args(0, 0, vec![n, round]))
+                });
+                assert!(r.is_ok());
+                assert_ne!(seen.len(), 0);
+            }
+        }
+        // the stub itself and the thunk's target, called directly
+        let _ = same(&mut pair, "plain", |e| {
+            e.call(PLAIN, Conv::Cdecl, &args(0, 0, vec![1, 2]))
+        });
+        // the fast pair cached the thunked ones
+        assert!(pair[0].resolved.contains_key(&THUNK_IMP));
+        assert!(pair[0].resolved.contains_key(&THUNK_JMP));
+        assert!(pair[1].resolved.is_empty());
     }
 
     #[test]
@@ -1247,6 +1433,107 @@ mod diff {
                 .unwrap()
                 .contains("port panics panicked: a port's bug")
         );
+    }
+
+    /// A port that calls on through the router (the call `Exec::call`'s
+    /// quick path takes) finds the callee end the thread, panic, fail for
+    /// want of stack, or return, as the reference does.
+    #[test]
+    fn calls_through_the_router_end_as_the_reference_does() {
+        let mut pair = pair();
+        // normal, a hooked one, a trap, an import and an Exec port under it
+        for target in [PLAIN, SLOTS, CHAINED, EXEC_PORT, TRAP_AT, WRAPPED] {
+            let (r, seen, _) = same(&mut pair, "relay", |e| {
+                e.call(RELAY, Conv::Cdecl, &args(0, 0, vec![target, 4, 5, 6]))
+            });
+            assert!(r.is_ok());
+            assert!(seen.len() >= 3, "{target:#x}: {seen:?}");
+        }
+        // a panic under it: the nested port's stop, then the unwinds
+        let (r, _, s) = same(&mut pair, "relay panics", |e| {
+            e.call(RELAY, Conv::Cdecl, &args(0, 0, vec![PANICS, 1]))
+        });
+        assert_eq!(r, Err(Error::Stopped.to_string()));
+        assert!(
+            s.stopped
+                .unwrap()
+                .contains("port panics panicked: a port's bug")
+        );
+        let mut pair = self::pair();
+        // the callee ends the thread
+        let before = pair[0].esp().unwrap();
+        let (r, _, s) = same(&mut pair, "relay halts", |e| {
+            e.call(RELAY, Conv::Cdecl, &args(0, 0, vec![HALTS, 1, 2]))
+        });
+        assert_eq!(r, Err(Error::Stopped.to_string()));
+        assert_eq!((s.esp, s.frames, s.entries), (before, 0, 0));
+        assert_eq!(s.stopped.as_deref(), Some("returned"));
+        // and the callee is a slots shim with no room for its words
+        let mut pair = self::pair();
+        let (r, _, s) = same(&mut pair, "relay full", |e| {
+            e.call(RELAY_FULL, Conv::Cdecl, &args(0, 0, vec![0, SLOTS]))
+        });
+        // (as before: the failure of the shim's slots returns the call
+        // with the thread still running; the same on both paths)
+        assert_eq!(r, Ok(Ret::VOID));
+        assert_eq!(s.stopped, None);
+    }
+
+    /// `Router::call` called directly, nothing having entered the
+    /// thread's router (as the integration tests do), runs the port with
+    /// this executor entered, as the reference does: the port's write
+    /// reaches the game's memory.
+    #[test]
+    fn a_direct_router_call_enters_the_router() {
+        use ffx_bridge::route::{Float, Router};
+        let mut pair = pair();
+        let (r, seen, s) = same(&mut pair, "direct", |e| {
+            assert!(!route::active());
+            let raw = Router::call(
+                e,
+                FAST,
+                Conv::Fastcall,
+                &args(7, 9, vec![1, 2]),
+                Float::None,
+            );
+            Ok(Ret::eax(raw.eax))
+        });
+        assert!(r.is_ok());
+        assert_eq!(seen.len(), 1);
+        let out = (OUT + 0x40 - IMAGE) as usize;
+        assert_ne!(s.image[out..out + 4], [0; 4]);
+        // and a port that calls on through it, as the same
+        let (r, seen, _) = same(&mut pair, "direct relay", |e| {
+            let raw = Router::call(
+                e,
+                RELAY,
+                Conv::Cdecl,
+                &args(0, 0, vec![PLAIN, 4, 5, 6]),
+                Float::None,
+            );
+            Ok(Ret::eax(raw.eax))
+        });
+        assert!(r.is_ok());
+        assert!(seen.len() >= 3, "{seen:?}");
+    }
+
+    /// An import of one name at two indexes (`FFX.exe`'s and a DLL's)
+    /// is one count, as the map by name had it.
+    #[test]
+    fn an_import_of_the_same_name_counts_once() {
+        let mut pair = pair();
+        for _ in 0..3 {
+            for i in [1u32, 3] {
+                let _ = same(&mut pair, "GetLastError", |e| {
+                    let get = import_stub(e, i);
+                    e.call(get, Conv::Stdcall, &args(0, 0, Vec::new()))
+                });
+            }
+        }
+        for e in &pair {
+            assert_eq!(e.stats.imports["KERNEL32.dll!GetLastError"], 6);
+            assert_eq!(e.stats.imports.len(), 1);
+        }
     }
 
     #[test]
