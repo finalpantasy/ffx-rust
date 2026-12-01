@@ -193,6 +193,11 @@ pub trait Router {
     /// game memory ([`Scratch`]: each host trait has its own, as each had
     /// its own thread-local buffer in the hooked game).
     fn scratch(&mut self, slot: Scratch) -> u32;
+
+    /// A screen position mapped into the fixed game client, when enabled.
+    fn logical_client_point(&mut self, _hwnd: u32, _screen: (i32, i32)) -> Option<(i32, i32)> {
+        None
+    }
     /// `bytes` zeroed bytes on the thread's game stack (a port's frame),
     /// 16-byte aligned; released by [`Router::frame_free`] in reverse order.
     fn frame_alloc(&mut self, bytes: u32) -> u32;
@@ -416,6 +421,12 @@ pub enum Scratch {
 #[must_use]
 pub fn scratch(slot: Scratch) -> Option<u32> {
     with(|r| r.scratch(slot))
+}
+
+/// The current host's fixed-client pointer mapping, when available.
+#[must_use]
+pub fn logical_client_point(hwnd: u32, screen: (i32, i32)) -> Option<(i32, i32)> {
+    with(|r| r.logical_client_point(hwnd, screen)).flatten()
 }
 
 /// What [`native`] hands its assembly (offsets fixed: the asm reads them).

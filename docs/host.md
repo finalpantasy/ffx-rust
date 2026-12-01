@@ -1047,6 +1047,13 @@ the game fits its 16:9 picture inside it. The Direct3D 12 swap chain sets
 `DXGI_MWA_NO_ALT_ENTER`. During shutdown, the graphics layer detaches
 the surface before Windows destroys its HWND.
 
+`FFX_HOST_WGPU_CLIENT=1280x720` sets the initial client size of the
+standalone game's decorated Windows window. With this option, the
+internal size comes from `Resolution` in `GameSetting.ini` at launch.
+When the window size changes, the renderer fits the image to the client
+area. The game and mod overlay map pointer coordinates through that
+same rectangle.
+
 *Pixels on a scaled display.* `ffx-rust.exe` declares no DPI awareness, so
 on a display scaled to 150 % a 1920 x 1080 window is 1920 x 1080 to the
 program and Windows stretches it over 2880 x 1620 of the display's pixels,

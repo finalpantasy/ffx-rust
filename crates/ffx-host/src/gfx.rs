@@ -42,6 +42,7 @@ use crate::table::{Args, Ret};
 mod composite;
 pub mod gate;
 pub mod overlay;
+pub(crate) mod present_viewport;
 pub mod split;
 pub mod trace;
 #[cfg(feature = "gfx-wgpu")]
@@ -390,6 +391,10 @@ pub trait Backend: Send {
     /// overlay lays itself out on it).
     fn back_buffer_size(&self) -> Option<(u32, u32)> {
         None
+    }
+    /// Whether presenting centers an aspect-preserving viewport on the client area.
+    fn preserves_present_aspect(&self) -> bool {
+        false
     }
     /// The back buffer as it is now, BGRA rows (the harness's `shot`);
     /// `None` without a real one.
@@ -815,7 +820,15 @@ impl Gfx {
                 wgpu_backend(crate::platform::get().gfx_window())
             }
             Choice::Default => crate::platform::get().graphics(),
-            Choice::Wgpu => wgpu_backend(crate::platform::get().gfx_window()),
+            Choice::Wgpu => {
+                let platform = crate::platform::get();
+                let window = if crate::window::fixed_client_size(desc.window()).is_some() {
+                    platform.gfx_window_for(desc.window())
+                } else {
+                    platform.gfx_window()
+                };
+                wgpu_backend(window)
+            }
         };
         // `FFX_HOST_GFX_TRACE`: every back-end call on file too ([`trace`])
         let backend = match std::env::var_os("FFX_HOST_GFX_TRACE").filter(|v| !v.is_empty()) {
@@ -1700,7 +1713,10 @@ impl Gfx {
             .backend
             .back_buffer_size()
             .unwrap_or((self.desc.0[0], self.desc.0[1]));
-        crate::overlay::draw(size, |paint| self.paint_overlay(target, size, paint));
+        let aspect_fit = self.backend.preserves_present_aspect();
+        crate::overlay::draw_with_aspect_fit(size, aspect_fit, |paint| {
+            self.paint_overlay(target, size, paint);
+        });
     }
 
     /// A gate capture's `Present` ([`gate::Store::present`]): this frame

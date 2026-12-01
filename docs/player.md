@@ -107,6 +107,12 @@ set FFX_HOST_WGPU_BACKEND=dx12
 start "" "%~dp0ffx-rust.exe"
 ```
 
+For a smaller window at 4K, select 3840 × 2160 and Windowed in the
+game's settings. Add `set FFX_HOST_WGPU_CLIENT=1280x720` before the
+`start` line to open a 1280 × 720 client at that internal resolution.
+Restart the game after choosing a different internal resolution in
+this mode.
+
 The game's VSync setting works as before: on, the picture waits for your
 screen; off, it doesn't and may tear. To go back to Direct3D 11, start
 ffx-rust the usual way. If the window stays black or the game stops, send
