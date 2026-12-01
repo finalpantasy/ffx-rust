@@ -60,11 +60,11 @@ pub struct Dll {
 // are the library's, which stays loaded for the process.
 unsafe impl Send for Dll {}
 
-/// Where the library is looked for: `FFX_STEAM_API`, else [`LIBRARY`]
+/// Where the library is looked for: a nonempty `FFX_STEAM_API`, else [`LIBRARY`]
 /// beside the running executable.
 #[must_use]
 pub fn dll_path() -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var_os("FFX_STEAM_API") {
+    if let Some(p) = std::env::var_os("FFX_STEAM_API").filter(|p| !p.is_empty()) {
         return Some(p.into());
     }
     std::env::current_exe()
