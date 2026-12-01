@@ -224,7 +224,7 @@ pub trait Platform: Send + Sync {
     /// last call on this thread (`WM_SIZE`, `WM_ACTIVATE`, `WM_CLOSE`):
     /// window, message, `wParam`, `lParam`. The game-facing side gives
     /// them to the game's procedure before and after each
-    /// [`Platform::peek_message`]; `WM_CLOSE` ends the run.
+    /// [`Platform::peek_message`]. `WM_CLOSE` ends the run on non-Windows desktops.
     fn take_sent(&self) -> Option<[u32; 4]>;
     /// `PeekMessage(window, min, max, remove)`: the next posted message,
     /// if any.

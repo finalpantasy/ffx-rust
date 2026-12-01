@@ -12,9 +12,9 @@
 //! during the call; `DispatchMessageA/W` and `SendMessageA/W` of a message
 //! for the game's window call it in the executor (emulated or ported),
 //! and the messages the platform *sent* to the window are given to it at
-//! the next `PeekMessage`; a `WM_CLOSE` the platform sent (the player
-//! closed the window) is not given to the game (its handler starts the
-//! launcher): it ends the run. `DestroyWindow` gives the game's procedure
+//! the next `PeekMessage`, including `WM_CLOSE` on Windows so the game's
+//! shutdown can return to the launcher. Other desktops end the run on
+//! close. `DestroyWindow` gives the game's procedure
 //! its `WM_DESTROY`, as Windows does during the call. `DefWindowProcA`
 //! answers the `WM_CREATE` the host made up itself. On the headless
 //! platform the game holds a stand-in window and its procedure never
@@ -90,10 +90,10 @@ fn call_game(e: &mut Exec, proc_: u32, m: [u32; 4]) -> u32 {
 }
 
 /// Gives the game's procedure the messages the platform sent since the
-/// last time; `WM_CLOSE` ends the run instead.
+/// last time. Other desktops still end the run on `WM_CLOSE`.
 fn deliver_sent(e: &mut Exec) {
     while let Some(m) = platform::get().take_sent() {
-        if m[1] == WM_CLOSE {
+        if !cfg!(windows) && m[1] == WM_CLOSE {
             e.end(Stop::Milestone("the window was closed (WM_CLOSE)".into()));
             return;
         }
