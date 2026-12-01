@@ -1079,7 +1079,8 @@ size. `Resolution` in `GameSetting.ini` still sets the game's internal
 size. For example, `Resolution=3840*2160` renders at 4K inside a
 1280×720 window. The window fits the image to its current client area
 and maps pointer input through the fitted viewport. This option applies
-to the standalone game's captioned window.
+to the standalone game's captioned window. The in-game Video menu can
+change the internal render resolution while keeping the client size.
 
 `FFX_HOST_WGPU_BACKEND` (`vulkan`, `dx12`, `metal`, `gl`) and
 `FFX_HOST_WGPU_ADAPTER` (a part of the adapter's name, e.g. `llvmpipe`)

@@ -957,6 +957,7 @@ pub struct Gfx {
     output: u32,
     dxgi_device: u32,
     desc: SwapChainDesc,
+    fixed_start_size: Option<(u32, u32)>,
     flags: u32,
     resources: HashMap<u32, Resource>,
     views: HashMap<u32, View>,
@@ -1186,6 +1187,20 @@ fn f(w: u32) -> f32 {
 }
 
 impl Gfx {
+    /// The render modes for the decorated fixed client. The starting size
+    /// stays available even after switching away from a custom resolution.
+    fn fixed_display_sizes(&self) -> Option<Vec<(u32, u32)>> {
+        let initial = self.fixed_start_size?;
+        if !crate::window::decorated_fixed_client(self.desc.window()) {
+            return None;
+        }
+        let mut sizes = vec![(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+        if !sizes.contains(&initial) {
+            sizes.push(initial);
+        }
+        Some(sizes)
+    }
+
     /// The layer over a new device and swap chain: makes the objects, asks
     /// the back end for its device.
     ///
@@ -1257,6 +1272,7 @@ impl Gfx {
             output: 0,
             dxgi_device: 0,
             desc,
+            fixed_start_size: crate::window::fixed_client_size(desc.window()),
             flags,
             resources: HashMap::new(),
             views: HashMap::new(),
@@ -2581,7 +2597,23 @@ impl Gfx {
                 }
                 S_OK
             }
-            ("IDXGISwapChain", "ResizeTarget") => S_OK,
+            ("IDXGISwapChain", "ResizeTarget") => {
+                let Some(sizes) = self.fixed_display_sizes() else {
+                    return Some(S_OK);
+                };
+                if a[1] == 0 {
+                    return Some(E_INVALIDARG);
+                }
+                let [width, height]: [u32; 2] = mem.read(a[1]);
+                let size = (width, height);
+                if !sizes.contains(&size) {
+                    E_INVALIDARG
+                } else if crate::window::request_fixed_client_size(self.desc.window(), size) {
+                    S_OK
+                } else {
+                    com::E_FAIL
+                }
+            }
             ("IDXGISwapChain", "GetContainingOutput") => {
                 let o = self.output(e);
                 self.hand_out(e, o, a[1])
@@ -2643,15 +2675,24 @@ impl Gfx {
                 S_OK
             }
             ("IDXGIOutput", "GetDisplayModeList") => {
-                // (format, flags, &count, modes): one mode, 1920 x 1080 at 60
+                // (format, flags, &count, modes). The fixed window can render
+                // at sizes that the monitor doesn't advertise.
                 if a[3] != 0 {
+                    let fixed = self.fixed_display_sizes();
+                    let sizes = fixed.as_deref().unwrap_or(&[(1920, 1080)]);
+                    let count = u32::try_from(sizes.len()).unwrap_or(1);
                     if a[4] != 0 {
-                        let n: u32 = mem.read(a[3]);
-                        if n >= 1 {
-                            mem.write(a[4], [1920u32, 1080, 60, 1, a[1], 0, 0]);
+                        let capacity: u32 = mem.read(a[3]);
+                        if capacity >= count {
+                            for (i, &(width, height)) in (0..count).zip(sizes) {
+                                mem.write(a[4] + 28 * i, [width, height, 60, 1, a[1], 0, 0]);
+                            }
+                        } else if fixed.is_some() {
+                            mem.write(a[3], count);
+                            return Some(0x887a_0003); // DXGI_ERROR_MORE_DATA
                         }
                     }
-                    mem.write(a[3], 1u32);
+                    mem.write(a[3], count);
                 }
                 S_OK
             }

@@ -35,13 +35,17 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
 const WM_CLOSE: u32 = 0x0010;
 const GWL_WNDPROC: i32 = -4;
+const GWL_STYLE: i32 = -16;
+const SIZE_RESTORED: u32 = 0;
 const SIZE_MINIMIZED: u32 = 1;
 const WS_CAPTION: u32 = 0x00c0_0000;
+const WS_MINIMIZE: u32 = 0x2000_0000;
 
 struct GameWindow {
     handle: u32,
     procedure: u32,
     fixed_client: Option<(u32, u32)>,
+    pending_client: Option<(u32, u32)>,
 }
 
 /// The game's window procedures, by class name (lower case).
@@ -97,6 +101,48 @@ pub(crate) fn fixed_client_size(hwnd: u32) -> Option<(u32, u32)> {
     })
 }
 
+fn requested_client_size(hwnd: u32) -> Option<(u32, u32)> {
+    WINDOWS.lock().ok().and_then(|w| {
+        w.iter()
+            .find(|x| x.handle == hwnd)
+            .and_then(|x| x.pending_client.or(x.fixed_client))
+    })
+}
+
+pub(crate) fn decorated_fixed_client(hwnd: u32) -> bool {
+    fixed_client_size(hwnd).is_some()
+        && (platform::get().window_long(hwnd, GWL_STYLE).cast_unsigned() & WS_CAPTION) == WS_CAPTION
+}
+
+/// Notify the game through its window procedure, with no native window resize.
+pub(crate) fn request_fixed_client_size(hwnd: u32, (width, height): (u32, u32)) -> bool {
+    let size = (width, height);
+    if !valid_client_size(size) {
+        return false;
+    }
+    let Ok(mut windows) = WINDOWS.lock() else {
+        return false;
+    };
+    let Some(window) = windows.iter_mut().find(|window| window.handle == hwnd) else {
+        return false;
+    };
+    if window.fixed_client.is_none() {
+        return false;
+    }
+    if window.pending_client.or(window.fixed_client) == Some(size) {
+        return true;
+    }
+    if platform::get().post_message(hwnd, WM_SIZE, SIZE_RESTORED, (height << 16) | width) == 0 {
+        return false;
+    }
+    window.pending_client = Some(size);
+    drop(windows);
+    crate::log::note(&format!(
+        "window: requested internal resolution {width}x{height}"
+    ));
+    true
+}
+
 #[cfg(feature = "gfx-wgpu")]
 pub(crate) fn update_fixed_client_size(hwnd: u32, size: (u32, u32)) {
     if valid_client_size(size)
@@ -105,6 +151,9 @@ pub(crate) fn update_fixed_client_size(hwnd: u32, size: (u32, u32)) {
         && window.fixed_client.is_some()
     {
         window.fixed_client = Some(size);
+        if window.pending_client == Some(size) {
+            window.pending_client = None;
+        }
     }
 }
 
@@ -206,8 +255,13 @@ fn fixed_create_request<'a>(
 fn call_game(e: &mut Exec, proc_: u32, mut m: [u32; 4]) -> u32 {
     if m[1] == WM_SIZE
         && m[2] != SIZE_MINIMIZED
-        && let Some((width, height)) = fixed_client_size(m[0])
+        && let Some((width, height)) = requested_client_size(m[0])
     {
+        // A queued render-size request can arrive after the native window
+        // has minimized. Its native restore will deliver the pending size.
+        if platform::get().window_long(m[0], GWL_STYLE).cast_unsigned() & WS_MINIMIZE != 0 {
+            return 0;
+        }
         m[3] = (height << 16) | width;
     }
     let args = Args {
@@ -315,6 +369,7 @@ fn create_window_ex_a(e: &mut Exec, args: &Args) -> Ret {
                 handle: hw,
                 procedure: proc_,
                 fixed_client,
+                pending_client: None,
             });
         }
         // WM_CREATE with a CREATESTRUCTA in the arena: params, instance,
@@ -376,7 +431,7 @@ fn rect_query(e: &mut Exec, args: &Args, client: bool) -> Ret {
     };
     if client
         && ok != 0
-        && let Some((width, height)) = fixed_client_size(a(args, 0))
+        && let Some((width, height)) = requested_client_size(a(args, 0))
     {
         r = Rect::from_words([0, 0, width, height]);
     }
