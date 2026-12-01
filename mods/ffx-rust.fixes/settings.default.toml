@@ -26,3 +26,7 @@ dpi-aware = true
 # @label Keep the display awake
 # @restart
 keep-display-awake = true
+# A save that cannot be written (the file is locked or the disk is full) no longer crashes the game.
+# @label Survive a failed save
+# @restart
+save-write-failure = true
