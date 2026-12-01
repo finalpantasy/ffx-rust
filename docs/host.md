@@ -1046,6 +1046,24 @@ counts as the same, and the back end names each state's object
 (`Backend::object`, the `IUnknown` identity; none on the null device).
 docs/drawdiff.md, "Scene gates", has the first gate run (m5 gates).
 
+### The direct call path
+
+Most of a frame's D3D11 calls are `ID3D11DeviceContext` methods, `AddRef` or
+`Release`. Through the generic route each one built `Args`, went through
+`Router::call` and `Exec::call_in` (port lookup, thunk resolve, trap lookup)
+and then `gfx::method`. A COM stub's address already names its method, so
+`route::call` first asks the router's `call_direct`: `Exec` answers for an
+address inside the COM stub region (`Slot::set_stubs`, set by `Com::new`)
+whose slot is a context method, `AddRef` or `Release`, and runs `gfx::direct`
+on the stack words as the stub's own trap would: same lock, same log line,
+same counters, same halt checks. Device and DXGI methods (creation calls, few
+per frame) stay on the generic route. `FFX_HOST_GFX_DIRECT=0` turns the
+direct path off, and a test executor with `reference = true` never takes it;
+`the_direct_path_serves_a_com_call_as_the_trap_path_does` runs both and
+compares results, counts, log and bound state. A micro-benchmark
+(`bench_com_call_paths`, ignored) measures about 33 ns a call direct against
+about 65 ns generic, which is 0.3 to 0.5 ms a flip at 10.5k to 15.5k calls.
+
 ## The wgpu back end
 
 `src/gfx/wgpu.rs` (2026-11-28, M6 native) is a `Backend` on wgpu 30 (the

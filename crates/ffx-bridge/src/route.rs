@@ -187,6 +187,15 @@ pub trait Router {
     /// Calls `addr` with `args` by `conv`; `float` says whether it
     /// returns in `ST0`.
     fn call(&mut self, addr: u32, conv: Conv, args: &Args, float: Float) -> Raw;
+    /// Serves a call to `addr` with the stack words `stack` itself when the
+    /// router has a direct way to it, without the generic path's [`Args`]
+    /// and lookups (the D3D11 layer's COM methods: tens of thousands a
+    /// second). `None` when `addr` is another call: nothing was done, and
+    /// [`Router::call`] takes it. The call's `ecx` and `edx` are not
+    /// passed: a direct call is one that reads neither.
+    fn call_direct(&mut self, _addr: u32, _stack: &[u32], _float: Float) -> Option<Raw> {
+        None
+    }
     /// Calls `addr` (a CRT intrinsic's import thunk) with `st` loaded on
     /// the x87 stack in order (the last in `ST0`); returns its `ST0`.
     fn call_x87(&mut self, addr: u32, st: &[f64], float: Float) -> f64;
@@ -509,6 +518,13 @@ pub fn call(addr: u32, conv: Conv, ecx: u32, edx: u32, stack: &[u32], float: Flo
     let Some(p) = ENTRY.with(|e| e.router.get()) else {
         return native(addr, ecx, edx, stack, &[], float);
     };
+    // a call the router serves directly (a COM method of the D3D11 layer,
+    // stdcall: the registers are not read) gets the words as they are
+    // SAFETY: as [`with`]: valid and unaliased while set; the borrow ends
+    // with this call.
+    if let Some(raw) = unsafe { &mut *p.as_ptr() }.call_direct(addr, stack, float) {
+        return raw;
+    }
     // (the words in a buffer kept from an earlier call: the `to_vec` here
     // was an allocation and a release at every call a port makes)
     let mut words = WORDS

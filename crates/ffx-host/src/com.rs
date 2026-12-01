@@ -81,6 +81,9 @@ impl Com {
         let mut stub = at + u32::try_from(slots * 4).unwrap_or(0);
         stub = stub.next_multiple_of(16);
         let mut table = at;
+        // (the stubs are consecutive, in the vtables' order: the layer's
+        // direct path finds a slot by its stub's offset, `gfx::direct`)
+        e.shared().gfx.set_stubs(stub, slots);
         let mut vtables = Vec::with_capacity(CLASSES.len());
         for (class, &(_, _, methods)) in CLASSES.iter().enumerate() {
             vtables.push(table);
