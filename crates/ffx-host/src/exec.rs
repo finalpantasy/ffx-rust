@@ -155,7 +155,7 @@ impl Profile {
 pub struct Stats {
     /// Port entries by address (from Unicorn or from Rust; counted at
     /// every call, so a fast map: sort for a listing).
-    pub ports: crate::table::AddrMap<u64>,
+    pub ports: crate::table::PortHits,
     /// Import calls by name.
     pub imports: BTreeMap<String, u64>,
     /// Unstubbed imports, in the order first called.
@@ -190,7 +190,7 @@ impl Stats {
     /// Adds `other` in.
     pub fn merge(&mut self, o: &Self) {
         for (k, v) in &o.ports {
-            *self.ports.entry(*k).or_default() += v;
+            self.ports.add(*k, *v);
         }
         for (k, v) in &o.imports {
             *self.imports.entry(k.clone()).or_default() += v;
@@ -305,6 +305,8 @@ pub struct Shared {
     /// The player's C runtime DLLs, in load order.
     pub dlls: Vec<Dll>,
     pub(crate) table: Table,
+    /// The table's dense port numbers, for each thread's call counts.
+    port_ids: Arc<crate::table::PortIds>,
     imports: Imports,
     /// Import stub address → index into `imports`' bound list.
     stubs: crate::table::AddrMap<usize>,
@@ -470,6 +472,7 @@ impl Shared {
             arena,
             image,
             dlls,
+            port_ids: table.port_ids(),
             table,
             imports: Imports::new(),
             stubs: crate::table::AddrMap::default(),
@@ -1590,6 +1593,7 @@ impl Exec {
         #[cfg(not(feature = "dev-unicorn"))]
         let uc = Cpu::new(State::default());
 
+        let port_ids = Arc::clone(&shared.port_ids);
         let mut exec = Self {
             uc,
             shared,
@@ -1605,7 +1609,10 @@ impl Exec {
             #[cfg(feature = "dev-unicorn")]
             mapped: BTreeSet::new(),
             stopped: None,
-            stats: Stats::default(),
+            stats: Stats {
+                ports: crate::table::PortHits::new(port_ids),
+                ..Stats::default()
+            },
             trace: Vec::new(),
             recent: Vec::new(),
             crt: ThreadCrt::default(),
@@ -2023,17 +2030,20 @@ impl Exec {
         }
         self.spot.count(spot::Count::Call, 1);
         // a port's address first: one lookup for the common case (m5-perf1)
-        let (addr, port) = match self.shared.table.get(addr) {
-            Some(&e) => (addr, Some(e)),
+        let (addr, port) = match self.shared.table.get_numbered(addr) {
+            Some((&e, id)) => (addr, Some((e, id))),
             None => {
                 let to = self.shared.resolve_call(addr);
-                (to, self.shared.table.get(to).copied())
+                (
+                    to,
+                    self.shared.table.get_numbered(to).map(|(&e, id)| (e, id)),
+                )
             }
         };
         let esp_read = self.reg(RegisterX86::ESP);
         let esp = esp_read.as_ref().copied().unwrap_or(0);
-        let r = if let Some(entry) = port {
-            *self.stats.ports.entry(addr).or_default() += 1;
+        let r = if let Some((entry, id)) = port {
+            self.stats.ports.hit(id, addr);
             self.spot.count(port_count(entry.port), 1);
             self.spot.enter(spot::Kind::Port, addr, esp);
             // (this `esp` is the one the port's run would read again)
@@ -2145,7 +2155,7 @@ impl Exec {
     /// thread.
     pub fn call_original(&mut self, addr: u32, conv: Conv, args: &Args) -> Result<Ret> {
         if let Some(entry) = self.shared.table.wrapped_port(addr).copied() {
-            *self.stats.ports.entry(addr).or_default() += 1;
+            self.stats.ports.add(addr, 1);
             self.spot.count(spot::Count::Call, 1);
             self.spot.count(port_count(entry.port), 1);
             let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
@@ -2591,7 +2601,7 @@ impl Exec {
     #[cfg(feature = "dev-unicorn")]
     fn enter_port(&mut self, at: u32) -> Result<u32> {
         let entry = *self.shared.table.get(at).ok_or(Error::Interrupt(3, at))?;
-        *self.stats.ports.entry(at).or_default() += 1;
+        self.stats.ports.add(at, 1);
         let args = self.entry_args(entry.words)?;
         let saved = self.save_regs()?;
         self.spot.enter(spot::Kind::Port, at, args.slots - 4);

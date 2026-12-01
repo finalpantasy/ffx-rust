@@ -310,10 +310,16 @@ mod bench {
             black_box(e.shared.table.get(black_box(a)));
         });
         println!("bench piece table_get {v:.2} ns");
+        let mut hashed = crate::table::AddrMap::<u64>::default();
         let v = best(&mut || {
-            *e.stats.ports.entry(black_box(a)).or_default() += 1;
+            *hashed.entry(black_box(a)).or_default() += 1;
         });
-        println!("bench piece stats_entry {v:.2} ns");
+        println!("bench piece stats_entry_hashed {v:.2} ns");
+        let (_, id) = e.shared.table.get_numbered(a).unwrap();
+        let v = best(&mut || {
+            e.stats.ports.hit(black_box(id), black_box(a));
+        });
+        println!("bench piece stats_hit_dense {v:.2} ns");
         let v = best(&mut || {
             black_box(e.halted());
         });
