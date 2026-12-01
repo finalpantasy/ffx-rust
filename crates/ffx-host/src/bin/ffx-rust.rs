@@ -251,14 +251,16 @@ fn run() -> ExitCode {
         mod_roots.push(game.join("mods"));
     }
     let launcher_defaults = std::env::var_os("FFX_LAUNCH_DEFAULT_MODS").is_some_and(|v| v == "1");
-    let selection = ffx_host::mods::Selection::from_env(
-        (player || launcher_defaults) && !harness && replay.is_none(),
-    );
+    let player_run = (player || launcher_defaults) && !harness && replay.is_none();
+    let selection = ffx_host::mods::Selection::from_env(player_run);
     // mods.toml and the mods' settings beside GameSetting.ini
     let settings = opts.documents.as_deref().map(|d| {
         let sq = ffx_host::files::child(d, "SQUARE ENIX");
         ffx_host::files::child(&sq, "FINAL FANTASY X&X-2 HD Remaster")
     });
+    // the game fixes (docs/fixes.md): on in a player's run whatever mods
+    // run; off in the harness and replays unless FFX_FIXES says
+    ffx_host::fixes::load(settings.as_deref(), player_run);
     let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
     // the mods' overlay (F8 window, their corner text and keys) in runs
     // with mods that show a player the game: no harness, no replay
