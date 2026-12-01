@@ -79,17 +79,17 @@ pub(super) fn pick_adapter(wanted: &str, adapters: &[(String, bool)]) -> Result<
     if let Some(i) = adapters.iter().position(|a| named(&a) && a.1) {
         return Ok(i);
     }
-    let names: Vec<&str> = adapters
+    let matches: Vec<&str> = adapters
         .iter()
         .filter(named)
         .map(|a| a.0.as_str())
         .collect();
-    if names.is_empty() {
+    if matches.is_empty() {
         Err(format!("no adapter named like {wanted}"))
     } else {
         Err(format!(
             "the adapter named like {wanted} ({}) cannot present to the window",
-            names.join(", ")
+            matches.join(", ")
         ))
     }
 }
@@ -261,7 +261,7 @@ impl State {
         let n = self.shown.get().wrapping_add(1);
         self.shown.set(n);
         if self.probe_every == 0
-            || n % self.probe_every != 0
+            || !n.is_multiple_of(self.probe_every)
             || !texture.usage().contains(w::TextureUsages::COPY_SRC)
         {
             return;
@@ -574,7 +574,7 @@ mod window_tests {
         win::resize(window, 0, 0);
         let start = Instant::now();
         present(&mut g, BLUE, 1, 4);
-        assert!(start.elapsed() >= IDLE * 3 - Duration::from_millis(2));
+        assert!(start.elapsed() + Duration::from_millis(2) >= IDLE * 3);
         assert_eq!(config(&g), Some((640, 360, w::PresentMode::Fifo, 2)));
         assert_eq!(probed(&g).mean, [0, 255, 0]);
 
