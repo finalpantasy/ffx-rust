@@ -3347,7 +3347,9 @@ mod tests {
     }
 
     /// A back end that keeps the bytes of every `Op::Update`.
-    struct Spy(std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, u32)>>>);
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, u32)>>>;
+
+    struct Spy(Seen);
 
     impl Backend for Spy {
         fn name(&self) -> &'static str {
@@ -3411,7 +3413,7 @@ mod tests {
         let copy = g.resources[&id].copy;
         assert_ne!(copy, 0);
         let src = at + 0x100;
-        let pattern: Vec<u8> = (0..0x800u32).map(|i| (i * 7 + 3) as u8).collect();
+        let pattern: Vec<u8> = (0..0x800u32).map(|i| u8::try_from((i * 7 + 3) & 0xFF).unwrap()).collect();
         e.mem().write_bytes(src, &pattern);
         let copy_of = || {
             let mut v = vec![0u8; 1024];
