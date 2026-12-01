@@ -143,6 +143,12 @@ elif [[ $dry == 0 ]]; then
         "--remap-path-prefix=$(native_path "${RUSTUP_HOME:-$HOME/.rustup}")=rustup"
         "--remap-path-prefix=$(native_path "$repo")=ffx-rust")
     export CARGO_TARGET_DIR="$repo/target/package"
+    if [[ ",$features," == *,xr,* && $windows == 1 ]]; then
+        # MSVC keeps the loader's source paths (__FILE__) under cargo's
+        # home: trimmed to the path inside it
+        trim="/d1trimfile:$(native_path "${CARGO_HOME:-$HOME/.cargo}")\\"
+        export CFLAGS_x86_64_pc_windows_msvc="$trim" CXXFLAGS_x86_64_pc_windows_msvc="$trim"
+    fi
     if [[ ",$features," == *,xr,* && $windows == 0 ]]; then
         # the OpenXR loader built in (CMake) would keep its install folder
         # (this machine's build path) as the folder it looks in for runtime
