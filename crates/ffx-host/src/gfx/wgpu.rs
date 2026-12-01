@@ -48,6 +48,7 @@
 )]
 
 mod formats;
+mod present;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -517,6 +518,8 @@ struct Dev {
     queue: w::Queue,
     surface: Option<w::Surface<'static>>,
     config: Option<w::SurfaceConfiguration>,
+    /// The surface's state beside it ([`present`]).
+    present: present::State,
     blit: Option<(
         w::TextureFormat,
         w::RenderPipeline,
@@ -650,13 +653,7 @@ impl Wgpu {
 
     /// Makes the device (and the surface on the platform's window).
     fn open(&mut self, desc: &SwapChainDesc) -> Result<(), String> {
-        let backends = match std::env::var("FFX_HOST_WGPU_BACKEND").as_deref() {
-            Ok("vulkan") => w::Backends::VULKAN,
-            Ok("dx12") => w::Backends::DX12,
-            Ok("metal") => w::Backends::METAL,
-            Ok("gl") => w::Backends::GL,
-            _ => w::Backends::PRIMARY,
-        };
+        let backends = present::backends();
         let mut idesc = w::InstanceDescriptor {
             backends,
             ..w::InstanceDescriptor::new_without_display_handle()
@@ -666,27 +663,13 @@ impl Wgpu {
         }
         let instance = w::Instance::new(idesc);
         let surface = match &self.window {
-            Some(win) => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let (inst, handle) = (instance.clone(), win.clone());
-                win.on_window_thread(Box::new(move || {
-                    let s = inst.create_surface(w::SurfaceTarget::DisplayAndWindow(Box::new(
-                        Handle(handle),
-                    )));
-                    let _ = tx.send(s.map_err(|e| e.to_string()));
-                }));
-                match rx.recv() {
-                    Ok(Ok(s)) => Some(s),
-                    Ok(Err(e)) => {
-                        self.fail(format!("no surface on the window: {e}; offscreen"));
-                        None
-                    }
-                    Err(_) => {
-                        self.fail("no surface on the window (not made); offscreen");
-                        None
-                    }
+            Some(win) => match present::create_surface(&instance, win) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    self.fail(format!("no surface on the window: {e}; offscreen"));
+                    None
                 }
-            }
+            },
             None => None,
         };
         let wanted_name = std::env::var("FFX_HOST_WGPU_ADAPTER").unwrap_or_default();
@@ -699,11 +682,16 @@ impl Wgpu {
             }))
             .map_err(|e| format!("no GPU adapter: {e}"))?
         } else {
-            let wanted = wanted_name.to_lowercase();
-            pollster::block_on(instance.enumerate_adapters(backends))
-                .into_iter()
-                .find(|a| a.get_info().name.to_lowercase().contains(&wanted))
-                .ok_or_else(|| format!("no adapter named like {wanted_name}"))?
+            // by name, and able to show on the window when there is one
+            let mut all = pollster::block_on(instance.enumerate_adapters(backends));
+            let listed: Vec<(String, bool)> = all
+                .iter()
+                .map(|a| {
+                    let shows = surface.as_ref().is_none_or(|s| a.is_surface_supported(s));
+                    (a.get_info().name, shows)
+                })
+                .collect();
+            all.swap_remove(present::pick_adapter(&wanted_name, &listed)?)
         };
         let ai = adapter.get_info();
         let want = w::Features::TEXTURE_COMPRESSION_BC
@@ -754,6 +742,7 @@ impl Wgpu {
             desc.format()
         ));
         self.dev = Some(Dev {
+            present: present::State::new(instance, &device),
             adapter,
             device,
             queue,
@@ -3181,19 +3170,17 @@ impl Wgpu {
             return false;
         };
         let (ww, wh) = win.size();
-        if ww == 0 || wh == 0 {
+        if ww == 0 || wh == 0 || dev.present.device_lost() {
             return false;
         }
-        let caps = surface.get_capabilities(&dev.adapter);
-        let mode = if sync > 0 {
-            w::PresentMode::Fifo
-        } else if caps.present_modes.contains(&w::PresentMode::Immediate) {
-            w::PresentMode::Immediate
-        } else if caps.present_modes.contains(&w::PresentMode::Mailbox) {
-            w::PresentMode::Mailbox
-        } else {
-            w::PresentMode::Fifo
+        // asked once per configuration, not per frame
+        if dev.config.is_none() || dev.present.caps.is_none() {
+            dev.present.caps = Some(surface.get_capabilities(&dev.adapter));
+        }
+        let Some(caps) = dev.present.caps.as_ref() else {
+            return false;
         };
+        let mode = present::mode(sync, dev.present.asked, &caps.present_modes);
         let want = dev
             .config
             .as_ref()
@@ -3215,13 +3202,13 @@ impl Wgpu {
             return false;
         };
         let config = w::SurfaceConfiguration {
-            usage: w::TextureUsages::RENDER_ATTACHMENT,
+            usage: dev.present.usage(),
             format,
             color_space: w::SurfaceColorSpace::Auto,
             width: ww,
             height: wh,
             present_mode: mode,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: present::latency(mode),
             alpha_mode: caps
                 .alpha_modes
                 .first()
@@ -3230,6 +3217,7 @@ impl Wgpu {
             view_formats: vec![],
         };
         surface.configure(&dev.device, &config);
+        dev.present.note(&config, sync, &dev.info);
         dev.config = Some(config);
         if dev.blit.as_ref().is_none_or(|b| b.0 != format) {
             dev.blit = Some(make_blit(&dev.device, format));
@@ -3240,6 +3228,7 @@ impl Wgpu {
     /// Shows the back buffer on the window.
     fn show(&mut self) {
         if !self.configure() {
+            self.surface_idle();
             return;
         }
         let Some(back) = self.back.clone() else {
@@ -3253,13 +3242,10 @@ impl Wgpu {
         };
         let frame = match surface.get_current_texture() {
             w::CurrentSurfaceTexture::Success(t) | w::CurrentSurfaceTexture::Suboptimal(t) => t,
-            w::CurrentSurfaceTexture::Outdated | w::CurrentSurfaceTexture::Lost => {
-                if let Some(d) = self.dev.as_mut() {
-                    d.config = None;
-                }
-                return;
-            }
-            _ => return,
+            w::CurrentSurfaceTexture::Outdated => return self.surface_stale(false),
+            w::CurrentSurfaceTexture::Lost => return self.surface_stale(true),
+            // a timeout, an occluded surface, a validation error (noted)
+            _ => return self.surface_idle(),
         };
         let src = back.create_view(&w::TextureViewDescriptor {
             format: Some(back.format().remove_srgb_suffix()),
@@ -3309,6 +3295,7 @@ impl Wgpu {
             rp.draw(0..3, 0..1);
         }
         dev.queue.submit([enc.finish()]);
+        dev.present.shown(&dev.device, &dev.queue, &frame.texture);
         dev.queue.present(frame);
     }
 }
@@ -3502,6 +3489,19 @@ fn put(out: &mut [u8], at: usize, b: &[u8]) {
 impl Backend for Wgpu {
     fn name(&self) -> &'static str {
         "wgpu"
+    }
+
+    #[cfg(windows)]
+    fn detach_surface(&mut self) {
+        self.window = None;
+        if let Some(dev) = &mut self.dev {
+            dev.config = None;
+            dev.present.caps = None;
+            if let Some(surface) = dev.surface.take() {
+                drop(surface);
+                crate::log::note("gfx wgpu: detached the game's window surface");
+            }
+        }
     }
 
     fn create_device(&mut self, desc: &SwapChainDesc, _flags: u32) -> u32 {

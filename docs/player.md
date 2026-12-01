@@ -94,6 +94,25 @@ Double-clicking `ffx-launch.exe` itself starts the original `FFX.exe`,
 not ffx-rust. Use `ffx-rust.exe`, `play-ffx-rust.cmd`, or `--rust` as
 above.
 
+### Direct3D 12 or Vulkan (for testers)
+
+Direct3D 11 is the default Windows renderer. To try Direct3D 12 or
+Vulkan in the game window, make a text file `play-dx12.cmd` next to
+`ffx-rust.exe` and double-click it. Use `vulkan` in place of `dx12` to
+select Vulkan.
+
+```text
+set FFX_HOST_GFX=wgpu
+set FFX_HOST_WGPU_BACKEND=dx12
+start "" "%~dp0ffx-rust.exe"
+```
+
+The game's VSync setting works as before: on, the picture waits for your
+screen; off, it doesn't and may tear. To go back to Direct3D 11, start
+ffx-rust the usual way. If the window stays black or the game stops, send
+`ffx-rust.log` (below, "Reporting a problem") and say which of the two
+you chose.
+
 If ffx-rust finds the game in none of those places, a message says so.
 Then set the environment variable `FFX_GAME_DIR` to the game folder, or
 use one of the other ways.

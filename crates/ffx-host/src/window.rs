@@ -457,6 +457,10 @@ fn destroy_window(e: &mut Exec, args: &Args) -> Ret {
     if let Some(p) = game_proc(h).filter(|_| platform::get().windowed()) {
         call_game(e, p, [h, WM_DESTROY, 0, 0]);
     }
+    #[cfg(windows)]
+    if h != 0 {
+        e.shared().gfx.detach_window(h);
+    }
     let r = platform::get().destroy_window(h);
     if let Ok(mut l) = WINDOWS.lock() {
         l.retain(|e| e.0 != h);

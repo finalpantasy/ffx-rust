@@ -75,6 +75,19 @@ impl Slot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Detaches the renderer's surface before Windows destroys its HWND.
+    #[cfg(windows)]
+    pub(crate) fn detach_window(&self, window: u32) {
+        if self.config().backend != Choice::Wgpu {
+            return;
+        }
+        if let Some(gfx) = self.lock().as_mut()
+            && gfx.desc.window() == window
+        {
+            gfx.backend.detach_surface();
+        }
+    }
+
     /// Sets how the layer will run (before the device is made).
     pub fn configure(&self, config: Config) {
         if let Ok(mut c) = self.config.lock() {
@@ -343,6 +356,9 @@ pub trait Backend: Send {
     fn window_association(&mut self, _window: u32, _flags: u32) -> u32 {
         S_OK
     }
+    /// Releases the wgpu surface before its Win32 window is destroyed.
+    #[cfg(windows)]
+    fn detach_surface(&mut self) {}
     /// Makes object `id`: an `HRESULT`.
     fn create(&mut self, id: u32, what: &Create<'_>) -> u32;
     /// The game's last reference to `id` went.
