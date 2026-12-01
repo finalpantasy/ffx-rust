@@ -26,3 +26,7 @@ dpi-aware = true
 # @label Keep the display awake
 # @restart
 keep-display-awake = true
+# A crash or power loss while the game saves no longer destroys the old save.
+# @label Safe save writes
+# @restart
+save-atomic-write = true

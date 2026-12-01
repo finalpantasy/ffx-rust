@@ -32,6 +32,30 @@ pub fn child(dir: &Path, name: &str) -> PathBuf {
     found.map_or(exact, |e| e.path())
 }
 
+/// The save-file names the `save-atomic-write` fix covers (lowercase
+/// `name`): the saves `ffx_*` and `GameSetting.ini`.
+fn is_save_name(name: &str) -> bool {
+    name.starts_with("ffx_") || name == "gamesetting.ini"
+}
+
+/// Whether a write open is one the fix redirects: `CREATE_ALWAYS` (the
+/// `"wb"` and `"w"` of `_wfopen`) of a save in the documents folder.
+fn atomic_target(path: &Path, docs: bool, write: bool, disposition: u32) -> bool {
+    docs && write
+        && disposition == 2
+        && path.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy().to_ascii_lowercase();
+            !n.ends_with(".tmp") && is_save_name(&n)
+        })
+}
+
+/// `<path>.tmp`, beside the file.
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".tmp");
+    PathBuf::from(s)
+}
+
 /// Open files by handle.
 #[derive(Debug, Default)]
 pub struct Files {
@@ -40,6 +64,11 @@ pub struct Files {
     /// opens).
     pub documents: Option<PathBuf>,
     open: HashMap<u32, std::fs::File>,
+    /// Handles written through a temporary file (`save-atomic-write`):
+    /// the `.tmp` path and the final path it replaces at close.
+    atomic: HashMap<u32, (PathBuf, PathBuf)>,
+    /// Folders already swept of stray `.tmp` files.
+    swept: Vec<PathBuf>,
     next: u32,
     /// Every path opened (or tried), for the report.
     pub log: Vec<(String, bool)>,
@@ -53,6 +82,8 @@ impl Files {
             root: root.to_path_buf(),
             documents: None,
             open: HashMap::new(),
+            atomic: HashMap::new(),
+            swept: Vec::new(),
             next: 0x1000,
             log: Vec::new(),
         }
@@ -99,8 +130,35 @@ impl Files {
     /// Opens `name` (`disposition`: `CREATE_NEW` 1, `CREATE_ALWAYS` 2,
     /// `OPEN_EXISTING` 3, `OPEN_ALWAYS` 4, `TRUNCATE_EXISTING` 5). The game
     /// folder opens for reading only; the documents folder for anything.
+    /// With the `save-atomic-write` fix (not in a harness run) a save's
+    /// write open goes to a temporary file, see [`Files::open_with`].
     pub fn open(&mut self, name: &str, write: bool, disposition: u32) -> Option<u32> {
-        let found = self.resolve(name).and_then(|(p, docs)| {
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::SaveAtomicWrite);
+        let harness = std::env::var_os("FFX_HARNESS").is_some();
+        self.open_with(name, write, disposition, fix && !harness)
+    }
+
+    /// [`Files::open`] with the `save-atomic-write` fix as `atomic`.
+    ///
+    /// The original opens `ffx_NNN` and `GameSetting.ini` with `"wb"`,
+    /// which truncates the final file at once (`SaveDataManager_debugSave_Internal`
+    /// `0x006f0510`, `SaveDataMachine_WriteFile` `0x006f0860`,
+    /// `Settings_Save` `0x00401d80`), so a crash before `fclose` leaves an
+    /// empty or partial file. With `atomic` such an open writes `<name>.tmp`
+    /// beside it and [`Files::close`] moves it over the final file.
+    pub fn open_with(
+        &mut self,
+        name: &str,
+        write: bool,
+        disposition: u32,
+        atomic: bool,
+    ) -> Option<u32> {
+        let resolved = self.resolve(name);
+        let swap = resolved
+            .as_ref()
+            .filter(|(p, docs)| atomic && atomic_target(p, *docs, write, disposition))
+            .map(|(p, _)| p.clone());
+        let found = resolved.and_then(|(p, docs)| {
             if !docs {
                 return (!write && matches!(disposition, 3 | 4))
                     .then(|| std::fs::File::open(&p).ok())
@@ -115,7 +173,13 @@ impl Files {
                 5 => o.write(true).truncate(true),
                 _ => &mut o,
             };
-            o.open(&p).ok()
+            match &swap {
+                Some(fin) => {
+                    self.sweep(fin);
+                    o.open(tmp_path(fin)).ok()
+                }
+                None => o.open(&p).ok(),
+            }
         });
         self.log.push((name.to_string(), found.is_some()));
         if found.is_none() && write {
@@ -129,7 +193,29 @@ impl Files {
         let f = found?;
         self.next += 4;
         self.open.insert(self.next, f);
+        if let Some(fin) = swap {
+            self.atomic.insert(self.next, (tmp_path(&fin), fin));
+        }
         Some(self.next)
+    }
+
+    /// Deletes the stray `.tmp` files of an interrupted write in the folder
+    /// of `fin`, once per folder.
+    fn sweep(&mut self, fin: &Path) {
+        let Some(dir) = fin.parent() else { return };
+        if self.swept.iter().any(|d| d == dir) {
+            return;
+        }
+        self.swept.push(dir.to_path_buf());
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if n.ends_with(".tmp") && is_save_name(&n[..n.len() - 4]) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 
     /// Opens a file of the host's (a mod's file standing in for a game
@@ -215,8 +301,23 @@ impl Files {
     }
 
     /// Closes a handle (unknown handles are fine: events, threads).
+    ///
+    /// A file written through a temporary file (`save-atomic-write`) is
+    /// flushed to disk and moved over the final file; if that fails the
+    /// temporary file is removed and the old file stays.
     pub fn close(&mut self, h: u32) {
-        self.open.remove(&h);
+        let file = self.open.remove(&h);
+        let Some((tmp, fin)) = self.atomic.remove(&h) else {
+            return;
+        };
+        let synced = file.is_some_and(|f| f.sync_all().is_ok());
+        if !synced || std::fs::rename(&tmp, &fin).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            crate::log::note(&format!(
+                "files: {} not replaced; the old file is kept",
+                fin.display()
+            ));
+        }
     }
 
     /// `GetFileAttributes`: `FILE_ATTRIBUTE_DIRECTORY` (0x10),
@@ -272,5 +373,113 @@ mod tests {
         assert!(same_file(&new, &root.join("Data/New.txt")), "{new:?}");
         assert_eq!(new.file_name().unwrap(), "New.txt");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn saves_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ffx-files-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("docs")).unwrap();
+        std::fs::create_dir_all(d.join("game")).unwrap();
+        d
+    }
+
+    fn files_in(d: &Path) -> Files {
+        let mut f = Files::new(&d.join("game"));
+        f.documents = Some(d.join("docs"));
+        f
+    }
+
+    const SAVE: &str = "C:\\FFXDocuments\\ffx_001";
+
+    #[test]
+    fn atomic_write_keeps_the_old_file_until_close() {
+        let d = saves_dir("atomic-keep");
+        let save = d.join("docs/ffx_001");
+        std::fs::write(&save, b"old save").unwrap();
+        // an interrupted write of an earlier run
+        std::fs::write(d.join("docs/ffx_002.tmp"), b"half").unwrap();
+        let mut f = files_in(&d);
+        let h = f.open_with(SAVE, true, 2, true).unwrap();
+        assert_eq!(f.write(h, b"new").unwrap(), 3);
+        // the process dies here: the handle is dropped without close
+        assert_eq!(std::fs::read(&save).unwrap(), b"old save");
+        assert!(!d.join("docs/ffx_002.tmp").exists(), "stray .tmp swept");
+        drop(f);
+        assert_eq!(std::fs::read(&save).unwrap(), b"old save");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn atomic_write_replaces_on_close() {
+        let d = saves_dir("atomic-close");
+        let save = d.join("docs/ffx_001");
+        std::fs::write(&save, b"old save").unwrap();
+        let mut f = files_in(&d);
+        let h = f.open_with(SAVE, true, 2, true).unwrap();
+        f.write(h, b"new save, longer").unwrap();
+        f.close(h);
+        assert_eq!(std::fs::read(&save).unwrap(), b"new save, longer");
+        assert!(!d.join("docs/ffx_001.tmp").exists());
+        // GameSetting.ini, any case; no old file
+        let h = f
+            .open_with("C:\\FFXDocuments\\GameSetting.ini", true, 2, true)
+            .unwrap();
+        f.write(h, b"ini").unwrap();
+        f.close(h);
+        assert_eq!(
+            std::fs::read(d.join("docs/GameSetting.ini")).unwrap(),
+            b"ini"
+        );
+        assert_eq!(std::fs::read_dir(d.join("docs")).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_replace_keeps_the_old_file() {
+        let d = saves_dir("atomic-fail");
+        let save = d.join("docs/ffx_001");
+        std::fs::write(&save, b"old save").unwrap();
+        let mut f = files_in(&d);
+        let h = f.open_with(SAVE, true, 2, true).unwrap();
+        f.write(h, b"new").unwrap();
+        // the final path becomes a non-empty directory: the rename fails
+        std::fs::remove_file(&save).unwrap();
+        std::fs::create_dir(&save).unwrap();
+        std::fs::write(save.join("x"), b"x").unwrap();
+        f.close(h);
+        assert!(save.is_dir());
+        assert!(!d.join("docs/ffx_001.tmp").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn original_write_truncates_at_open() {
+        let d = saves_dir("atomic-off");
+        let save = d.join("docs/ffx_001");
+        std::fs::write(&save, b"old save").unwrap();
+        let mut f = files_in(&d);
+        let h = f.open_with(SAVE, true, 2, false).unwrap();
+        // with the fix off the final file is empty at once, as in the original
+        assert_eq!(std::fs::read(&save).unwrap(), b"");
+        f.write(h, b"new").unwrap();
+        f.close(h);
+        assert_eq!(std::fs::read(&save).unwrap(), b"new");
+        assert!(!d.join("docs/ffx_001.tmp").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn atomic_target_rules() {
+        let p = |n: &str| PathBuf::from("docs").join(n);
+        assert!(atomic_target(&p("ffx_000"), true, true, 2));
+        assert!(atomic_target(&p("FFX_100"), true, true, 2));
+        assert!(atomic_target(&p("GameSetting.ini"), true, true, 2));
+        // reads, other dispositions, other files, other folders, .tmp
+        assert!(!atomic_target(&p("ffx_000"), true, false, 2));
+        assert!(!atomic_target(&p("ffx_000"), true, true, 4));
+        assert!(!atomic_target(&p("ffx_000"), true, true, 3));
+        assert!(!atomic_target(&p("other.dat"), true, true, 2));
+        assert!(!atomic_target(&p("ffx_000.tmp"), true, true, 2));
+        assert!(!atomic_target(&p("ffx_000"), false, true, 2));
     }
 }
