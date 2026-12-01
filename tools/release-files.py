@@ -244,7 +244,7 @@ def notices(out, specs, allow_gpl):
     w = max(len(f"{n} {v}") for n, v, _, _ in rows)
     lines += [f"{len(rows)} packages", ""]
     lines += [f"{n + ' ' + v:<{w}}  {l}  {s}".rstrip() for n, v, l, s in rows]
-    lines += ["", "", "Licence texts, as the packages ship them", "=" * 40, ""]
+    lines += ["", "", LICENCE_TEXTS, "=" * 40, ""]
     for h, (body, who) in sorted(texts.items(), key=lambda t: sorted(t[1][1])[0]):
         lines += ["-" * 72, "Used by: " + ", ".join(sorted(who)), "-" * 72, "", body, "", ""]
     pathlib.Path(out).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
@@ -259,6 +259,9 @@ def notices(out, specs, allow_gpl):
 
 STRINGS = re.compile(rb"[\x20-\x7e\t]{4,}")
 WIDE = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
+THIRD_PARTY_NOTICE = "licences/THIRD-PARTY.txt"
+DEPENDENCY_NOTICES = {"licences/ruffle-LICENSE.md", THIRD_PARTY_NOTICE}
+LICENCE_TEXTS = "Licence texts, as the packages ship them"
 
 
 def strings(data):
@@ -267,7 +270,21 @@ def strings(data):
     yield from (m.group(0).decode("utf-16-le") for m in WIDE.finditer(data))
 
 
-def check(root, dev, names, target=WINDOWS, steam=True):
+def notice_hash(value):
+    """Pin a notice to the packager's dependency source or generated output."""
+    rel, _, digest = value.partition("=")
+    if rel not in DEPENDENCY_NOTICES or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise argparse.ArgumentTypeError("expected a dependency notice path and SHA-256")
+    return rel, digest
+
+
+def account_name_problems(text, words):
+    low = text.lower()
+    return {f"the user name {w!r}" for w in words
+            if re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", low)}
+
+
+def check(root, dev, names, target=WINDOWS, steam=True, notice_hashes=()):
     root = pathlib.Path(root)
     progs = programs(target, steam)
     main = "ffx-rust.exe" if target == WINDOWS else "ffx-rust"
@@ -284,6 +301,7 @@ def check(root, dev, names, target=WINDOWS, steam=True):
     words -= privacy.GENERIC
     home = os.environ.get("HOME", "")
     literal = [s for s in {home, str(REPO)} if len(s) > 1]
+    notice_hashes = dict(notice_hashes)
     for f in sorted(root.rglob("*")):
         rel = f.relative_to(root).as_posix()
         if f.is_dir():
@@ -294,14 +312,25 @@ def check(root, dev, names, target=WINDOWS, steam=True):
         if GAME.search(f.name):
             problems.append(f"{rel}: a game file by its name")
         data = f.read_bytes()
+        found = set()
+        scan_usernames = words
         if is_program(data) and rel not in progs and not bundled(rel) \
                 and not rel.startswith("modding/"):
             problems.append(f"{rel}: a program other than {sorted(progs)}")
-        found = set()
+        if rel in DEPENDENCY_NOTICES and rel in notice_hashes:
+            if hashlib.sha256(data).hexdigest() == notice_hashes[rel]:
+                # A dependency author's first name can match a local account.
+                # Still check private paths and the user's known name words.
+                scan_usernames = ()
+                if rel == THIRD_PARTY_NOTICE:
+                    header = data.partition(f"\n{LICENCE_TEXTS}\n".encode())[0]
+                    for text in strings(header):
+                        found.update(account_name_problems(text, words))
+            else:
+                problems.append(f"{rel}: dependency notice differs from the packager's input")
         if not dev and rel == main and any(m in data for m in UNICORN_MARKS):
             found.add("Unicorn (GPL-2.0) linked in: a release must build without dev-unicorn")
         for s in strings(data):
-            low = s.lower()
             for m in privacy.USER_PATH.finditer(s):
                 who = m.group(1).lower()
                 if who not in privacy.GENERIC and who not in privacy.ALLOW \
@@ -313,9 +342,7 @@ def check(root, dev, names, target=WINDOWS, steam=True):
                     i = s.index(lit)
                     near = s[max(0, i - 40):i + len(lit) + 80]
                     found.add(f"this machine's path {lit!r} in {near!r}")
-            for w in words:
-                if re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", low):
-                    found.add(f"the user name {w!r}")
+            found.update(account_name_problems(s, scan_usernames))
             if privacy.has_name(s):
                 found.add("the user's real name")
         problems += [f"{rel}: {p}" for p in sorted(found)]
@@ -330,13 +357,15 @@ def check(root, dev, names, target=WINDOWS, steam=True):
     return 1 if problems else 0
 
 
-def selftest(root, dev, names, target=WINDOWS, steam=True):
+def selftest(root, dev, names, target=WINDOWS, steam=True, notice_hashes=()):
     """The staged tree passes; a planted user path, game file and stray
     program each fail it."""
-    if check(root, dev, names, target, steam):
+    if check(root, dev, names, target, steam, notice_hashes):
         return 1
     main = "ffx-rust.exe" if target == WINDOWS else "ffx-rust"
     flags = ["--target", target, *(["--dev"] if dev else []), *([] if steam else ["--without-steam"])]
+    for rel, digest in notice_hashes:
+        flags.extend(("--notice-hash", f"{rel}={digest}"))
     user = os.environ.get("USER") or "someone"
     if user.lower() in privacy.GENERIC:
         user = "someone"  # a CI runner's account: its paths are no one's
@@ -394,6 +423,8 @@ def main():
         c.add_argument("--target", default=WINDOWS, choices=sorted(TARGETS))
         c.add_argument("--without-steam", action="store_true")
         c.add_argument("--name", action="append", default=[])
+        c.add_argument("--notice-hash", action="append", default=[], type=notice_hash,
+                       help="dependency notice path and SHA-256 from the packager")
     sub.add_parser("sums").add_argument("dir")
     d = sub.add_parser("pkgdir")
     d.add_argument("name")
@@ -412,8 +443,8 @@ def main():
     if a.cmd == "notices":
         sys.exit(notices(a.out, a.specs, a.allow_gpl))
     if a.cmd == "check":
-        sys.exit(check(a.dir, a.dev, a.name, a.target, not a.without_steam))
-    sys.exit(selftest(a.dir, a.dev, a.name, a.target, not a.without_steam))
+        sys.exit(check(a.dir, a.dev, a.name, a.target, not a.without_steam, a.notice_hash))
+    sys.exit(selftest(a.dir, a.dev, a.name, a.target, not a.without_steam, a.notice_hash))
 
 
 if __name__ == "__main__":

@@ -3,10 +3,15 @@
 
     python3 -I tools/test_release_files.py
 """
+import argparse
+import contextlib
+import hashlib
 import importlib.util
+import io
 import json
 import pathlib
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -48,6 +53,54 @@ class Metadata(unittest.TestCase):
             rf.notices("out.txt", specs, False)
         self.assertEqual(len(calls), 1)
         self.assertIn(rf.WINDOWS, calls[0])
+
+
+class DependencyNoticePrivacy(unittest.TestCase):
+    credit = b"Copyright 2013 Robin Example\n"
+
+    def check_notice(self, rel, contents, pinned=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            notice = root / rel
+            notice.parent.mkdir(parents=True, exist_ok=True)
+            notice.write_bytes(contents)
+            hashes = [] if pinned is None else [(rel, hashlib.sha256(pinned).hexdigest())]
+            output = io.StringIO()
+            with mock.patch.object(rf, "package", return_value={rel}), \
+                    mock.patch.object(rf, "bundled_mod_files", return_value=[], create=True), \
+                    contextlib.redirect_stdout(output):
+                rc = rf.check(root, False, ["Robin"], notice_hashes=hashes)
+            return rc, output.getvalue()
+
+    def test_matching_dependency_license_keeps_attribution(self):
+        rel = "licences/ruffle-LICENSE.md"
+        self.assertEqual(self.check_notice(rel, self.credit)[0], 1)
+        self.assertEqual(self.check_notice(rel, self.credit, self.credit)[0], 0)
+
+    def test_modified_notice_fails_even_without_new_private_text(self):
+        rc, log = self.check_notice("licences/ruffle-LICENSE.md", self.credit + b"An extra line\n", self.credit)
+        self.assertEqual(rc, 1)
+        self.assertIn("notice differs", log)
+
+    def test_pinned_license_still_checks_private_paths(self):
+        path = b"\\".join((b"C:", b"Users", b"Robin", b"Documents", b"draft"))
+        data = self.credit + path + b"\n"
+        rc, log = self.check_notice("licences/ruffle-LICENSE.md", data, data)
+        self.assertEqual(rc, 1)
+        self.assertIn("user path", log)
+
+    def test_generated_notice_header_still_checks_account_name(self):
+        heading = f"\n{rf.LICENCE_TEXTS}\n".encode()
+        valid = b"Package inventory\n" + heading + self.credit
+        invalid = b"Package inventory by Robin\n" + heading + self.credit
+        self.assertEqual(self.check_notice(rf.THIRD_PARTY_NOTICE, valid, valid)[0], 0)
+        rc, log = self.check_notice(rf.THIRD_PARTY_NOTICE, invalid, invalid)
+        self.assertEqual(rc, 1)
+        self.assertIn("the user name", log)
+
+    def test_notice_hash_cannot_exempt_other_files(self):
+        with self.assertRaises(argparse.ArgumentTypeError):
+            rf.notice_hash(f"README.txt={hashlib.sha256(self.credit).hexdigest()}")
 
 
 if __name__ == "__main__":
