@@ -1049,9 +1049,10 @@ the surface before Windows destroys its HWND.
 
 `FFX_HOST_WGPU_CLIENT=1280x720` sets the initial client size of the
 standalone game's decorated Windows window. With this option, the
-internal size comes from `Resolution` in `GameSetting.ini`. Resizing
-the window fits the rendered image to the client area and maps game
-and overlay pointer coordinates through the same fitted rectangle.
+internal size comes from `Resolution` in `GameSetting.ini` at launch.
+When the window size changes, the renderer fits the image to the client
+area. The game and mod overlay map pointer coordinates through that
+same rectangle.
 
 *Pixels on a scaled display.* `ffx-rust.exe` declares no DPI awareness, so
 on a display scaled to 150 % a 1920 x 1080 window is 1920 x 1080 to the
