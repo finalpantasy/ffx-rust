@@ -1560,7 +1560,7 @@ mod doc_tests {
         ))
         .unwrap();
         assert!(
-            doc.contains(&crate::schema::text()),
+            doc.replace("\r\n", "\n").contains(&crate::schema::text()),
             "docs/state-api.md's schema block is not `cargo run -p ffx-state --example schema`'s output"
         );
     }
