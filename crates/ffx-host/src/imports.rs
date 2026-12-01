@@ -430,8 +430,61 @@ fn srand(e: &mut Exec, args: &Args) -> Ret {
 
 /// `exit`, `_exit`, `_amsg_exit`, `abort`, `ExitProcess`: the run ends.
 fn exit(e: &mut Exec, args: &Args) -> Ret {
+    clear_execution_state();
     e.end(Stop::Milestone(format!("exit({:#x})", a(args, 0))));
     Ret::VOID
+}
+
+/// `ES_CONTINUOUS`.
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+/// Whether the real `SetThreadExecutionState` got the game's flags.
+static EXECUTION_FORWARDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `SetThreadExecutionState` (`PApplication_Startup_00629a40` passes
+/// `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED`,
+/// `docs/formats/platform.md`). The stand-in answers 1 and ignores the
+/// flags; with the `keep-display-awake` fix (`docs/fixes.md`) the flags go
+/// to Windows, so the system and the display stay awake while the game runs.
+fn set_thread_execution_state(_: &mut Exec, args: &Args) -> Ret {
+    let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::KeepDisplayAwake);
+    let harness = std::env::var_os("FFX_HARNESS").is_some();
+    Ret::eax(execution_state_with(
+        a(args, 0),
+        fix,
+        harness,
+        real_execution_state,
+    ))
+}
+
+/// The stand-in's answer (1), with the flags handed to `forward` only when
+/// `fix` is on and the run is no harness run.
+fn execution_state_with(flags: u32, fix: bool, harness: bool, forward: impl FnOnce(u32)) -> u32 {
+    if fix && !harness {
+        forward(flags);
+        EXECUTION_FORWARDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    1
+}
+
+/// The real call, on Windows only. The state lasts for the calling thread
+/// (the game's).
+fn real_execution_state(flags: u32) {
+    #[cfg(windows)]
+    // SAFETY: a plain call with the game's flags.
+    unsafe {
+        windows_sys::Win32::System::Power::SetThreadExecutionState(flags);
+    }
+    #[cfg(not(windows))]
+    let _ = flags;
+}
+
+/// At the game's end, lets the system sleep again if the flags went to
+/// Windows (`ES_CONTINUOUS` alone resets the state).
+fn clear_execution_state() {
+    if EXECUTION_FORWARDED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        real_execution_state(ES_CONTINUOUS);
+    }
 }
 
 // ---- KERNEL32 stand-ins (deterministic) ----------------------------------
@@ -1151,7 +1204,13 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
     (K32, "VirtualFree", Conv::Stdcall, 3, one),
     (K32, "SetThreadPriority", Conv::Stdcall, 2, one),
     (K32, "GetSystemInfo", Conv::Stdcall, 1, system_info),
-    (K32, "SetThreadExecutionState", Conv::Stdcall, 1, one),
+    (
+        K32,
+        "SetThreadExecutionState",
+        Conv::Stdcall,
+        1,
+        set_thread_execution_state,
+    ),
     (K32, "ExitProcess", Conv::Stdcall, 1, exit),
     (K32, "GetStartupInfoW", Conv::Stdcall, 1, startup_info),
     (K32, "GetThreadLocale", Conv::Stdcall, 0, thread_locale),
@@ -1315,6 +1374,33 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fix off (today): the stand-in answers 1 and forwards nothing.
+    #[test]
+    fn execution_state_is_not_forwarded_without_the_fix() {
+        let mut got = None;
+        assert_eq!(
+            execution_state_with(0x8000_0003, false, false, |f| got = Some(f)),
+            1
+        );
+        assert_eq!(got, None);
+    }
+
+    /// Fix on: the game's flags reach Windows unchanged (the system and
+    /// display stay awake); under the harness nothing is forwarded.
+    #[test]
+    fn execution_state_is_forwarded_with_the_fix_except_in_the_harness() {
+        let mut got = None;
+        assert_eq!(
+            execution_state_with(0x8000_0003, true, false, |f| got = Some(f)),
+            1
+        );
+        assert_eq!(got, Some(0x8000_0003));
+        let mut got = None;
+        execution_state_with(0x8000_0003, true, true, |f| got = Some(f));
+        assert_eq!(got, None);
+        EXECUTION_FORWARDED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 
     #[test]
     fn a_commit_inside_a_reservation_maps_nothing() {
