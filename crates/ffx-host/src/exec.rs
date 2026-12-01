@@ -2045,7 +2045,23 @@ impl Exec {
     }
 
     /// Whether this thread is to unwind (its own stop, or the run's).
+    #[inline]
     fn halted(&mut self) -> bool {
+        // (four loads when nothing is wrong, which is nearly always)
+        if self.stopped.is_none()
+            && self.seh.unwinding.is_none()
+            && !self.shared.sync.any_killed()
+            && !self.shared.sync.stopping()
+        {
+            return false;
+        }
+        self.halted_slow()
+    }
+
+    /// [`Exec::halted`] when something may be wrong.
+    #[cold]
+    #[inline(never)]
+    fn halted_slow(&mut self) -> bool {
         if self.stopped.is_some() || self.seh.unwinding.is_some() {
             return true;
         }
@@ -2188,16 +2204,78 @@ impl Exec {
         // callers (ports, `_initterm`) can't all carry a `Result`, so every
         // level unwinds with `Stopped`.
         match r {
-            Err(e) if !matches!(e, Error::Stopped) => {
-                let eip = match &e {
-                    Error::Unported { addr, .. } => *addr,
-                    _ => self.reg(RegisterX86::EIP).unwrap_or(0),
-                };
-                self.end(Stop::Failed(e.to_string(), eip));
-                Err(Error::Stopped)
-            }
+            Err(e) => Err(self.fail_call(&e)),
             r => r,
         }
+    }
+
+    /// Ends the thread for the failure `e` of a call (a stop that is
+    /// already in place stays); what the call returns: [`Error::Stopped`].
+    #[cold]
+    #[inline(never)]
+    fn fail_call(&mut self, e: &Error) -> Error {
+        if !matches!(e, Error::Stopped) {
+            let eip = match e {
+                Error::Unported { addr, .. } => *addr,
+                _ => self.reg(RegisterX86::EIP).unwrap_or(0),
+            };
+            self.end(Stop::Failed(e.to_string(), eip));
+        }
+        Error::Stopped
+    }
+
+    /// The common call in one piece: `addr` is a `ported!` port, called
+    /// through the router (`Router::call`: the thread's router and view
+    /// are this executor's already) with its words in `args` (no slots).
+    /// What [`Exec::call_in`] does for that case, without the cases the
+    /// rest of it serves. `None` when it is another case (nothing was
+    /// done: `call_in` takes it). A call that fails or finds the thread
+    /// halted unwinds the caller ([`halted`]), as `Router::call` does for
+    /// `call_in`'s `Err`.
+    #[inline]
+    fn call_routed(&mut self, addr: u32, args: &Args) -> Option<Ret> {
+        #[cfg(test)]
+        if self.reference {
+            return None;
+        }
+        if args.slots != 0 || !watch_list().is_empty() {
+            return None;
+        }
+        let (entry, id) = self.shared.table.get_numbered(addr)?;
+        let (port, name) = (entry.port, entry.name);
+        let Port::Routed(f) = port else {
+            return None;
+        };
+        if self.halted() {
+            return None;
+        }
+        self.spot.count(spot::Count::Call, 1);
+        self.spot.count(spot::Count::PortRouted, 1);
+        self.stats.ports.hit(id, addr);
+        let esp = self.reg(RegisterX86::ESP).ok();
+        self.spot.enter(spot::Kind::Port, addr, esp.unwrap_or(0));
+        let frames = self.frames.len();
+        let ret = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args))) {
+            Ok(ret) => ret,
+            Err(p) => self.routed_unwound(name, &*p, esp),
+        };
+        if self.frames.len() > frames {
+            self.frames.truncate(frames);
+            if let Some(esp) = esp {
+                let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
+            }
+        }
+        let failed = self.slots_error.take();
+        self.spot.leave();
+        if failed.is_some() {
+            // (as `call_in`'s `ret?` leaves it: the call fails, the thread
+            // is not stopped, and the caller unwinds)
+            halted()
+        }
+        if self.halted() {
+            halted()
+        }
+        Some(ret)
     }
 
     /// Where a call to `addr` (no port's address) goes: the address after
@@ -2793,29 +2871,9 @@ impl Exec {
                 });
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args)));
                 drop(router);
-                if r.is_err()
-                    && let Some(esp) = esp
-                {
-                    // an unwound shim that had its words on the game
-                    // stack (`with_slots`) left `esp` below them
-                    let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
-                }
                 match r {
                     Ok(ret) => ret,
-                    Err(p) if p.is::<Halted>() => Ret::VOID,
-                    Err(p) => {
-                        let why = p
-                            .downcast_ref::<&str>()
-                            .map(ToString::to_string)
-                            .or_else(|| p.downcast_ref::<String>().cloned())
-                            .unwrap_or_default();
-                        let at = self.reg(RegisterX86::EIP).unwrap_or(0);
-                        self.end(Stop::Failed(
-                            format!("port {} panicked: {why}", entry.name),
-                            at,
-                        ));
-                        Ret::VOID
-                    }
+                    Err(p) => self.routed_unwound(entry.name, &*p, esp),
                 }
             }
         };
@@ -2826,6 +2884,34 @@ impl Exec {
             }
         }
         ret
+    }
+
+    /// What a routed port that unwound leaves: `esp` back where the call
+    /// found it (a shim that had its words on the game stack,
+    /// `with_slots`, left it below them), and the stop when it panicked
+    /// (the unwind of a halted thread, [`Halted`], is no panic).
+    #[cold]
+    #[inline(never)]
+    fn routed_unwound(
+        &mut self,
+        name: &str,
+        p: &(dyn std::any::Any + Send),
+        esp: Option<u32>,
+    ) -> Ret {
+        if let Some(esp) = esp {
+            let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
+        }
+        if p.is::<Halted>() {
+            return Ret::VOID;
+        }
+        let why = p
+            .downcast_ref::<&str>()
+            .map(ToString::to_string)
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let at = self.reg(RegisterX86::EIP).unwrap_or(0);
+        self.end(Stop::Failed(format!("port {name} panicked: {why}"), at));
+        Ret::VOID
     }
 
     /// [`Exec::run_port`] of a `ported!` port for a call from Rust
@@ -3883,13 +3969,18 @@ const WATCH_NOTES: u32 = 20_000;
 /// the time ([`Exec::watch_note`]), to see which threads run what in
 /// which order (the cloth jobs against the cloth copies, docs/host.md).
 fn watched(name: &str) -> bool {
+    let w = watch_list();
+    !w.is_empty() && w.iter().any(|n| n == name)
+}
+
+/// The ports `FFX_HOST_WATCH` names (none: nearly always).
+fn watch_list() -> &'static [String] {
     static WATCH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let w = WATCH.get_or_init(|| {
+    WATCH.get_or_init(|| {
         std::env::var("FFX_HOST_WATCH")
             .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
             .unwrap_or_default()
-    });
-    !w.is_empty() && w.iter().any(|n| n == name)
+    })
 }
 
 /// Whether the thread with `handle` was created suspended and still
@@ -3953,8 +4044,12 @@ impl ffx_bridge::route::Router for Exec {
             && !(self.shared.image.is_code(addr)
                 && (crate::leaf::decode(&self.mem(), addr).is_some()
                     || crate::leaf::store_wrapper(&self.mem(), addr).is_some()));
-        let Ok(ret) = Exec::call_in(self, addr, conv, args, true) else {
-            halted()
+        let ret = match self.call_routed(addr, args) {
+            Some(ret) => ret,
+            None => match Exec::call_in(self, addr, conv, args, true) {
+                Ok(ret) => ret,
+                Err(_) => halted(),
+            },
         };
         let st0 = match (float, ret.st0) {
             (Float::None, _) => 0.0,

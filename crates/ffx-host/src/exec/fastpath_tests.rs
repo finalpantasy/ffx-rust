@@ -462,7 +462,7 @@ mod diff {
     use std::cell::{Cell, RefCell};
 
     use super::*;
-    use crate::exec::{Next, Stop};
+    use crate::exec::{Next, Stop, spot};
     use crate::table::Link;
     use crate::{Error, Result};
 
@@ -488,6 +488,10 @@ mod diff {
     /// `jmp [IAT]` (an import thunk) and `jmp PLAIN`.
     const THUNK_IMP: u32 = TEXT + 0x540;
     const THUNK_JMP: u32 = TEXT + 0x550;
+    /// Routed ports that call on: `relay(target, words...)`, and one that
+    /// first takes all the game stack's room (then calls `a.stack[1]`).
+    const RELAY: u32 = TEXT + 0x560;
+    const RELAY_FULL: u32 = TEXT + 0x570;
     /// Where the ports write (the data section).
     const OUT: u32 = DATA + 0x400;
     const TEXT_BUF: u32 = DATA + 0x800;
@@ -699,6 +703,30 @@ mod diff {
     fn halts(e: &mut Exec, _: &Args) -> Ret {
         e.end(Stop::Returned);
         Ret::eax(5)
+    }
+
+    fn relay(a: &Args) -> Ret {
+        let _d = Deeper::new();
+        seen(RELAY, a);
+        let r = route::cdecl::<u32>(word(a, 0), a.stack.get(1..).unwrap_or(&[]));
+        log(Seen::Hook(RELAY, r));
+        Ret::eax(r)
+    }
+
+    fn relay_full(a: &Args) -> Ret {
+        let _d = Deeper::new();
+        seen(RELAY_FULL, a);
+        // frames down to the last of the stack's room, which a slots
+        // shim's words then do not fit in
+        let mut frame = 0;
+        for size in [0x1000, 0x10] {
+            while let Some(f) = route::with(|r| r.frame_alloc(size)).filter(|&f| f != 0) {
+                frame = f;
+            }
+        }
+        let r = route::cdecl::<u32>(word(a, 1), &[1, 2, 3]);
+        log(Seen::Hook(RELAY_FULL, r ^ frame));
+        Ret::eax(r)
     }
 
     fn panics(a: &Args) -> Ret {
@@ -917,6 +945,8 @@ mod diff {
         t.register(SLOTS_NEST, routed("slots_nest", Conv::Cdecl, 4, slots_nest));
         t.register(FRAMES, routed("frames", Conv::Cdecl, 2, frames));
         t.register(PANICS, routed("panics", Conv::Cdecl, 0, panics));
+        t.register(RELAY, routed("relay", Conv::Cdecl, 4, relay));
+        t.register(RELAY_FULL, routed("relay_full", Conv::Cdecl, 2, relay_full));
         t.register(MEM_CASE, routed("mem_case", Conv::Cdecl, 4, mem_case));
         let exec = |name, f| Entry {
             name,
@@ -979,6 +1009,9 @@ mod diff {
         stopped: Option<String>,
         ports: Vec<(u32, u64)>,
         imports: Vec<(String, u64)>,
+        /// The spot's counters but the stack words: the same calls, reads
+        /// and writes
+        counts: [u64; spot::Count::ALL.len()],
         leaf_calls: u64,
         last_error: u32,
         image: Vec<u8>,
@@ -1002,6 +1035,17 @@ mod diff {
                 .iter()
                 .map(|(k, &n)| (k.clone(), n))
                 .collect(),
+            counts: {
+                // (but the words the reference writes to the game stack
+                // for every port, which the fast path does for the slots
+                // shims alone; the frames a test then carves until the
+                // stack is out, which depend on where `esp` stands)
+                let mut c = e.spot.counts();
+                c[spot::Count::OnStack as usize] = 0;
+                c[spot::Count::StackWords as usize] = 0;
+                c[spot::Count::Frame as usize] = 0;
+                c
+            },
             leaf_calls: e.stats.leaf_calls,
             last_error: e.crt.last_error,
             image: e.arena().slice(IMAGE, IMAGE_SIZE).unwrap().to_vec(),
@@ -1386,6 +1430,50 @@ mod diff {
                 .unwrap()
                 .contains("port panics panicked: a port's bug")
         );
+    }
+
+    /// A port that calls on through the router (the call `Exec::call`'s
+    /// quick path takes) finds the callee end the thread, panic, fail for
+    /// want of stack, or return, as the reference does.
+    #[test]
+    fn calls_through_the_router_end_as_the_reference_does() {
+        let mut pair = pair();
+        // normal, a hooked one, a trap, an import and an Exec port under it
+        for target in [PLAIN, SLOTS, CHAINED, EXEC_PORT, TRAP_AT, WRAPPED] {
+            let (r, seen, _) = same(&mut pair, "relay", |e| {
+                e.call(RELAY, Conv::Cdecl, &args(0, 0, vec![target, 4, 5, 6]))
+            });
+            assert!(r.is_ok());
+            assert!(seen.len() >= 3, "{target:#x}: {seen:?}");
+        }
+        // a panic under it: the nested port's stop, then the unwinds
+        let (r, _, s) = same(&mut pair, "relay panics", |e| {
+            e.call(RELAY, Conv::Cdecl, &args(0, 0, vec![PANICS, 1]))
+        });
+        assert_eq!(r, Err(Error::Stopped.to_string()));
+        assert!(
+            s.stopped
+                .unwrap()
+                .contains("port panics panicked: a port's bug")
+        );
+        let mut pair = self::pair();
+        // the callee ends the thread
+        let before = pair[0].esp().unwrap();
+        let (r, _, s) = same(&mut pair, "relay halts", |e| {
+            e.call(RELAY, Conv::Cdecl, &args(0, 0, vec![HALTS, 1, 2]))
+        });
+        assert_eq!(r, Err(Error::Stopped.to_string()));
+        assert_eq!((s.esp, s.frames, s.entries), (before, 0, 0));
+        assert_eq!(s.stopped.as_deref(), Some("returned"));
+        // and the callee is a slots shim with no room for its words
+        let mut pair = self::pair();
+        let (r, _, s) = same(&mut pair, "relay full", |e| {
+            e.call(RELAY_FULL, Conv::Cdecl, &args(0, 0, vec![0, SLOTS]))
+        });
+        // (as before: the failure of the shim's slots returns the call
+        // with the thread still running; the same on both paths)
+        assert_eq!(r, Ok(Ret::VOID));
+        assert_eq!(s.stopped, None);
     }
 
     #[test]
