@@ -58,7 +58,7 @@ pub const CLASS_DESCRIPTOR_DESCRIPTOR: u32 = 0x00c9_0760;
 
 include!("m5p_tmpl_abstract_ab_table.rs.in");
 
-/// Slot 3 (`getValueFromScriptContext`) of the PPhysics class descriptors: the
+/// Slot 3 (`getValueFromScriptContext`) of the `PPhysics` class descriptors: the
 /// same `notSupported` stub as `PClassDescriptorAbstract<PClassDescriptor>`'s
 /// (`PhyrePrintf(2, 0x00b0e998)`, `ret 8`), 18 bytes in each of 37 copies
 /// `0x20` apart (M5 list `bullet`).
