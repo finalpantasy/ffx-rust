@@ -2725,6 +2725,44 @@ python3 -I tools/release-files.py check DIR [--target T] [--dev] [--without-stea
   `plan::NEEDED`), `ffx-rust.exe` or Documents folder stops it. Each
   shows in a message box (`--no-dialog`: stderr only).
 
+## Warnings the original prints too
+
+A line in a run's log is not a port bug until the original machine code
+is shown to stay quiet on the same data. The check is a state taken from
+the run, rebuilt in the oracle (`docs/porting.md`) and run through the
+original and the port.
+
+`Failed to find data block/vertex stream to satisfy RDT Color for stream 2`
+(`PRendererBase::populateContextParameterCaptureBufferWithStreams`,
+`0x005b94b0`, format at `0x00b36800`): the save in slot 35 (map 96, story
+333) logged it about 1,500 times in 10 s, no other save in the 2026-11-30
+sweep did. A dump of the failing call (2026-12-01) showed one mesh, the
+node `124Shape` (`FBXASC04924Shape` in the file), with a Vertex and a
+Normal data block and nothing else, drawn with a material whose stream
+table is Vertex, Normal, Color, ST. No named inputs, no second source. The
+function walks the streams in order, finds no item for key `Color` and
+returns 0x13; its caller drops the draw. So the mesh is never drawn, and
+the screenshots of the same spot before and after agree to the animation
+noise (mean absolute difference 1.0 of 255 between runs, 1.2 to 1.5
+between two shots of one run).
+
+The original takes the same path: the oracle test
+`populate_with_streams_matches_the_original` (`missing_color_block`) builds
+that layout and runs the original's machine code and the port over it; both
+return 0x13 and print the warning once per call with `Color` and 2. The
+original prints it on every call, which is on every draw of the mesh. On the
+PC the line goes to `PhyrePrintf`, so a player never sees it. The block list is what
+the loader built from the map's file; no other mesh of the map warned in the
+run, so a loader fault that dropped streams would have to hit this mesh alone
+(the file itself was not read for this, so that stays unproven).
+
+The port prints the warning once per mesh (the geometry's input entry) and
+stream (`ffx_prender::p6_targets` `first_warning`, 256 pairs, then the list
+starts over). The return value is the original's. The oracle test calls
+`forget_stream_warnings()` before each comparison, since the original warns
+every time, and checks that the second call on one mesh is quiet and another
+mesh is warned about.
+
 ## Status (2026-10-29, the device round)
 
 `ffx-rust` on the player's `FFX.exe` with its `MSVCR110.dll` and
