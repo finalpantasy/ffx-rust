@@ -164,6 +164,9 @@ internal sealed unsafe class FrameHooks {
     private bool _placingObjects;
     // A test switch: YUTA_FPS_UNLOCK_TRACE=<file> writes a line per drawn frame (docs/fps-unlock.md, "Testing").
     private StreamWriter? _trace = OpenTrace();
+    // A test switch: YUTA_FPS_UNLOCK_RESTORE=setters forces the game's setters in the restore (the old path), =check does the copy and
+    // the setters from the same placed matrices and compares them; YUTA_FPS_UNLOCK_RESTORE_TRACE=<file> writes every restored object's world words.
+    private readonly RestoreProof? _proof = RestoreProof.FromEnvironment();
 
     public FrameHooks(ModContext log, Func<FrameSettings> settings) {
         _log = log;
@@ -1310,6 +1313,16 @@ internal sealed unsafe class FrameHooks {
     ///     where the mod drew it. A new map forgets everything instead.
     /// </summary>
     private void RestoreObjects() {
+        if (_proof is not { Timing: true } proof) {
+            RestoreObjectsCore();
+            return;
+        }
+        long t = Stopwatch.GetTimestamp();
+        RestoreObjectsCore();
+        proof.AddTime(false, Stopwatch.GetTimestamp() - t, _log);
+    }
+
+    private void RestoreObjectsCore() {
         int map = Ffx.Map;
         if (map != _objectMap) {
             _objectMap = map;
@@ -1319,6 +1332,7 @@ internal sealed unsafe class FrameHooks {
             return;
         }
         if (_objectsPlaced.Count == 0) return;
+        _proof?.NextRestore();
         _placingObjects = true;
         try {
             foreach (int id in _objectsPlaced) {
@@ -1328,6 +1342,10 @@ internal sealed unsafe class FrameHooks {
                     continue;
                 }
                 // The matrices as they were before the place, when the object is still the one that was placed; else the game's setters.
+                if (_proof is not null) {
+                    RestoreProved(id, identity, truth);
+                    continue;
+                }
                 if (!(!_snapShared && _objectSnaps.TryGetValue(id, out ObjectSnap snap) && RestoreSnap(identity, snap, truth))) WriteObject(id, truth);
             }
         }
@@ -1343,6 +1361,16 @@ internal sealed unsafe class FrameHooks {
     ///     meshes' matrices): every object that moved in its last two ticks is placed between them at the frame's alpha.
     /// </summary>
     private void PlaceObjects(FrameSettings s) {
+        if (_proof is not { Timing: true } proof) {
+            PlaceObjectsCore(s);
+            return;
+        }
+        long t = Stopwatch.GetTimestamp();
+        PlaceObjectsCore(s);
+        proof.AddTime(true, Stopwatch.GetTimestamp() - t, _log);
+    }
+
+    private void PlaceObjectsCore(FrameSettings s) {
         if (!s.InterpolateObjects) {
             // Switched off: the history starts again when it comes back on (the game's poses stay, for the restore).
             if (_objects.Objects > 0) _objects.ClearSamples();
@@ -1358,7 +1386,7 @@ internal sealed unsafe class FrameHooks {
                 ulong identity = Ffx.ObjectIdentity(id);
                 if (identity == 0 || !_objects.TryAt(id, identity, _frame.Alpha, out ObjectPose pose)) continue;
                 // Before the first place of a frame: what the game's last pose left in the meshes (the restore puts it back by copy).
-                if (!_objectsPlaced.Contains(id) && _objects.Truth(id, out ulong truthIdentity, out ObjectPose truth)
+                if (_proof?.Mode != RestoreProof.Setters && !_objectsPlaced.Contains(id) && _objects.Truth(id, out ulong truthIdentity, out ObjectPose truth)
                     && truthIdentity == identity && truth.HasAngles && truth.HasPosition) TakeSnap(id, identity, truth);
                 WriteObject(id, pose);
                 _objectsPlaced.Add(id);
@@ -1427,6 +1455,67 @@ internal sealed unsafe class FrameHooks {
             _snapWords.AsSpan((snap.Start + i) * 12, 12).CopyTo(new Span<uint>(Ffx.At<uint>(_snapWorlds[snap.Start + i]), 12));
         }
         return true;
+    }
+
+    /// <summary>The test restore (<see cref="RestoreProof"/>): the copy, the setters or both from the same start, then the world words as they are after.</summary>
+    private void RestoreProved(int id, ulong identity, in ObjectPose truth) {
+        RestoreProof proof = _proof!;
+        bool canCopy = !_snapShared && _objectSnaps.TryGetValue(id, out _);
+        _objectSnaps.TryGetValue(id, out ObjectSnap snap);
+        string path;
+        if (proof.Mode == RestoreProof.Setters || !canCopy) {
+            WriteObject(id, truth);
+            path = proof.Mode == RestoreProof.Setters ? "setters" : "fallback";
+        }
+        else if (proof.Mode == RestoreProof.Check) {
+            uint[]? placed = ReadWorlds(identity);
+            if (RestoreSnap(identity, snap, truth)) {
+                uint[]? afterCopy = ReadWorlds(identity);
+                WriteWorlds(identity, placed);
+                WriteObject(id, truth);
+                uint[]? afterSetters = ReadWorlds(identity);
+                proof.Compare(_frame.Kind.ToString(), id, placed, afterCopy, afterSetters, snap.Count);
+                // The game goes on from the copy's matrices, as it does without the check.
+                WriteWorlds(identity, afterCopy);
+                path = "check";
+            }
+            else {
+                WriteObject(id, truth);
+                path = "fallback";
+            }
+        }
+        else if (RestoreSnap(identity, snap, truth)) {
+            path = "copy";
+        }
+        else {
+            WriteObject(id, truth);
+            path = "fallback";
+        }
+        proof.Line(_clock.Elapsed.TotalMilliseconds, _frame.Kind.ToString(), Ffx.Map, id, path, truth, proof.Tracing ? ReadWorlds(identity) : null);
+        proof.Report(_log);
+    }
+
+    /// <summary>All the world matrix words of every mesh of an object, 12 each in mesh order (null when the mesh list is not sound).</summary>
+    private static uint[]? ReadWorlds(ulong identity) {
+        if (!MeshList(identity, out nint meshes, out int count)) return null;
+        uint[] words = new uint[count * 12];
+        for (int i = 0; i < count; i++) {
+            nint mesh = Ffx.Ptr(meshes + 4 * i);
+            nint world = mesh == 0 ? 0 : Ffx.Ptr(mesh + 4);
+            if (world == 0) return null;
+            new ReadOnlySpan<uint>(Ffx.At<uint>(world), 12).CopyTo(words.AsSpan(i * 12, 12));
+        }
+        return words;
+    }
+
+    private static void WriteWorlds(ulong identity, uint[]? words) {
+        if (words is null || !MeshList(identity, out nint meshes, out int count) || count * 12 != words.Length) return;
+        for (int i = 0; i < count; i++) {
+            nint mesh = Ffx.Ptr(meshes + 4 * i);
+            nint world = mesh == 0 ? 0 : Ffx.Ptr(mesh + 4);
+            if (world == 0) return;
+            words.AsSpan(i * 12, 12).CopyTo(new Span<uint>(Ffx.At<uint>(world), 12));
+        }
     }
 
     private static StreamWriter? OpenTrace() {
