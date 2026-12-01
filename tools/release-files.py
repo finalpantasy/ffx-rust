@@ -301,7 +301,10 @@ def check(root, dev, names, target=WINDOWS, steam=True):
                     found.add(f"user path {m.group(0)!r}")
             for lit in literal:
                 if lit in s:
-                    found.add(f"this machine's path {lit!r}")
+                    # with what it sits in, to tell where it comes from
+                    i = s.index(lit)
+                    near = s[max(0, i - 40):i + len(lit) + 80]
+                    found.add(f"this machine's path {lit!r} in {near!r}")
             for w in words:
                 if re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", low):
                     found.add(f"the user name {w!r}")
