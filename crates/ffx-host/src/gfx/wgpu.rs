@@ -321,6 +321,8 @@ struct Linked {
     /// The vertex shader reads `SV_VertexID` (its vertices can't be
     /// renumbered).
     vertex_id: bool,
+    /// The slots whose shader type depends on whether a color or depth SRV is bound.
+    multisampled_slots: [u32; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -543,7 +545,7 @@ pub struct Wgpu {
     serials: u64,
     /// Interned state and layout descriptions → key (from 1).
     intern: HashMap<(u8, Vec<u8>), u32>,
-    linked: HashMap<(u64, u64), Option<Arc<Linked>>>,
+    linked: HashMap<(u64, u64, [u32; 2]), Option<Arc<Linked>>>,
     pipelines: HashMap<PipelineKey, Option<Arc<w::RenderPipeline>>>,
     samplers: HashMap<(u32, bool), (Arc<w::Sampler>, u64)>,
     dummies: HashMap<(u8, u8), (Arc<w::TextureView>, u64)>,
@@ -1650,7 +1652,7 @@ impl Wgpu {
         }
     }
 
-    fn linked(&mut self, vs: u32, ps: u32) -> Option<Arc<Linked>> {
+    fn linked(&mut self, vs: u32, ps: u32, depth_slots: [u32; 2]) -> Option<Arc<Linked>> {
         let Some(Obj::Shader(v)) = self.objects.get(&vs) else {
             return None;
         };
@@ -1658,7 +1660,7 @@ impl Wgpu {
             Some(Obj::Shader(p)) => Some((p.hash, p.bytecode.clone())),
             _ => None,
         };
-        let key = (v.hash, p.as_ref().map_or(0, |p| p.0));
+        let key = (v.hash, p.as_ref().map_or(0, |p| p.0), depth_slots);
         if let Some(l) = self.linked.get(&key) {
             return l.clone();
         }
@@ -1677,11 +1679,26 @@ impl Wgpu {
                 None => wgsl::own_varyings(&vc),
             }
             .map_err(|e| e.to_string())?;
-            let vs = wgsl::translate(&vc, &varyings, 0).map_err(|e| e.to_string())?;
+            let vs = wgsl::translate_with_multisampled_depth(&vc, &varyings, 0, depth_slots[0])
+                .map_err(|e| e.to_string())?;
             let ps = match &pc {
-                Some(pc) => Some(wgsl::translate(pc, &varyings, 1).map_err(|e| e.to_string())?),
+                Some(pc) => Some(
+                    wgsl::translate_with_multisampled_depth(pc, &varyings, 1, depth_slots[1])
+                        .map_err(|e| e.to_string())?,
+                ),
                 None => None,
             };
+            let multisampled_slots = |shader: &wgsl::Shader| {
+                shader
+                    .textures
+                    .iter()
+                    .filter(|t| t.kind.is_multisampled())
+                    .fold(0, |mask, t| mask | 1u32.checked_shl(t.slot).unwrap_or(0))
+            };
+            let multisampled_slots = [
+                multisampled_slots(&vs),
+                ps.as_ref().map_or(0, multisampled_slots),
+            ];
             let vertex_id = vc
                 .inputs()
                 .map_err(|e| e.to_string())?
@@ -1736,6 +1753,7 @@ impl Wgpu {
                 groups: [g0, g1],
                 dynamic,
                 vertex_id,
+                multisampled_slots,
             })
         })();
         let linked = match result {
@@ -2072,6 +2090,7 @@ impl Wgpu {
             TextureKind::Sint => 2,
             TextureKind::Depth => 3,
             TextureKind::Multisampled => 4,
+            TextureKind::MultisampledDepth => 5,
         };
         let dc = match dim {
             Dim::TextureCube => 1,
@@ -2086,15 +2105,11 @@ impl Wgpu {
         let format = match kind {
             TextureKind::Uint => w::TextureFormat::Rgba8Uint,
             TextureKind::Sint => w::TextureFormat::Rgba8Sint,
-            TextureKind::Depth => w::TextureFormat::Depth32Float,
+            TextureKind::Depth | TextureKind::MultisampledDepth => w::TextureFormat::Depth32Float,
             _ => w::TextureFormat::Rgba8Unorm,
         };
         let layers = if dim == Dim::TextureCube { 6 } else { 1 };
-        let samples = if kind == TextureKind::Multisampled {
-            4
-        } else {
-            1
-        };
+        let samples = if kind.is_multisampled() { 4 } else { 1 };
         let dimension = match dim {
             Dim::Texture3D => w::TextureDimension::D3,
             Dim::Texture1D => w::TextureDimension::D1,
@@ -2200,11 +2215,11 @@ impl Wgpu {
                 v.format, v.dimension, t.kind, t.dim
             )
         };
-        if !dim_ok || ms != (t.kind == TextureKind::Multisampled) {
+        if !dim_ok || ms != t.kind.is_multisampled() {
             return Err(why());
         }
         match (t.kind, v.format.sample_type(Some(aspect), None)) {
-            (TextureKind::Depth, Some(S::Depth))
+            (TextureKind::Depth | TextureKind::MultisampledDepth, Some(S::Depth))
             | (TextureKind::Float | TextureKind::Multisampled, Some(S::Float { .. }))
             | (TextureKind::Uint, Some(S::Uint))
             | (TextureKind::Sint, Some(S::Sint)) => Ok((v.view.clone(), v.serial)),
@@ -2263,6 +2278,36 @@ impl Wgpu {
             Some(Obj::View(v)) => Some(v),
             _ => None,
         }
+    }
+
+    fn multisampled_depth_slots(
+        &self,
+        bound: &Bound,
+        slots: [u32; 2],
+        attached: &[u64],
+    ) -> [u32; 2] {
+        std::array::from_fn(|stage| {
+            let mut candidates = slots[stage];
+            let mut depth = 0;
+            while candidates != 0 {
+                let slot = candidates.trailing_zeros();
+                let bit = 1 << slot;
+                candidates &= !bit;
+                if self
+                    .view(bound.srv[stage][slot as usize])
+                    .is_some_and(|view| {
+                        view.class == class::SRV
+                        && view.depth
+                        && view.samples > 1
+                        // D3D11 unbinds an SRV that is also a render attachment.
+                        && !attached.contains(&view.tex_serial)
+                    })
+                {
+                    depth |= bit;
+                }
+            }
+            depth
+        })
     }
 
     /// Records a draw with everything bound now.
@@ -2344,9 +2389,19 @@ impl Wgpu {
             // nothing to draw into
             return;
         };
-        let Some(linked) = self.linked(b.vs, b.ps) else {
+        let Some(mut linked) = self.linked(b.vs, b.ps, [0; 2]) else {
             return;
         };
+        if linked.multisampled_slots != [0; 2] {
+            let depth_slots =
+                self.multisampled_depth_slots(&b, linked.multisampled_slots, &attached);
+            if depth_slots != [0; 2] {
+                let Some(specialized) = self.linked(b.vs, b.ps, depth_slots) else {
+                    return;
+                };
+                linked = specialized;
+            }
+        }
         let mut strides = [0u32; VERTEX_SLOTS];
         for (s, v) in strides.iter_mut().zip(&b.vertex) {
             *s = v.1;
@@ -3363,7 +3418,7 @@ fn group_layout(
             TextureKind::Multisampled => w::TextureSampleType::Float { filterable: false },
             TextureKind::Uint => w::TextureSampleType::Uint,
             TextureKind::Sint => w::TextureSampleType::Sint,
-            TextureKind::Depth => w::TextureSampleType::Depth,
+            TextureKind::Depth | TextureKind::MultisampledDepth => w::TextureSampleType::Depth,
         };
         entries.push(w::BindGroupLayoutEntry {
             binding: wgsl::TEXTURE_BINDING + t.slot,
@@ -3371,7 +3426,7 @@ fn group_layout(
             ty: w::BindingType::Texture {
                 sample_type,
                 view_dimension: view_dimension(t.dim),
-                multisampled: t.kind == TextureKind::Multisampled,
+                multisampled: t.kind.is_multisampled(),
             },
             count: None,
         });
