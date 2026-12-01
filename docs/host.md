@@ -659,6 +659,46 @@ sampler at boot. `sample reset` starts a window, and `sample stop
 host thread's CPU time per update and per flip). `replay_attach` with
 `FFX_REPLAY_PACE=1` prints updates per wall second for each script line.
 
+**Frame time.** `frametime start` and `frametime stop` (`src/perf.rs`)
+say where the wall time between two flip returns goes. Off, each
+measuring point costs one relaxed atomic load. The reply is one line,
+parts separated by `;`, all times wall time in ms over the window:
+
+- `span <main|render|other> <kind> <count> <exclusive> <inclusive> <max>`:
+  spans nest on a thread, and a span's exclusive time is its own less its
+  children's, so a thread's exclusive times add up to at most the window
+  and what is left is the thread's code outside every span. Kinds:
+  `update` (`FFXApplication_animate`), `boundary`, `flip`
+  (`Renderer_PresentFlip`), `wait`, `sleep`, `mod_hook` (a managed hook:
+  the dispatcher and the mod's own code), `mod_next` (the hooked routine,
+  run through the hook's `Next`), `mod_call` (a routine the mod calls
+  itself), `mod_frame`, `d3d11` (the layer's part of a Direct3D 11 or DXGI
+  method), `gfx_draw` and `gfx_op` (the back end's recording of a draw and
+  of a write, copy or clear), `gfx_encode` (the arena uploads and the
+  command buffer), `gfx_submit`, `gfx_show`, `gfx_poll_wait` (the blocking
+  poll for the frame two back), `gfx_poll`, `gfx_read`.
+- `count <name> <n>`: draws, passes, commands, submits, arena bytes,
+  methods.
+- `cell <main state> <render state> <ms>`: every instant of the window in
+  exactly one cell, so the cells add up to the window. The main thread is
+  in `update` or `between` two updates, the render thread in `flip` or
+  `between`, each running or with `_wait` or `_sleep` (a block of 20 µs or
+  more; shorter ones count as running). `between_wait` on the main thread
+  against `between` on the render thread is the main thread waiting for
+  the render thread.
+- `wait <role> <import> <object> <port> <count> <ms>`: the 24 longest
+  blocks of the main and the render thread by import, handle or section
+  and the port that called. `gfx_lock` is a Direct3D call's wait for the
+  layer's own lock (held by the other thread's call), kept out of `d3d11`.
+- `latency update_to_flip_ms <mean> <p50> <p95> <max>`: from an update's
+  completion to the next flip return.
+
+With the window open the points themselves cost time: about 4,300
+Direct3D calls a frame in the Besaid field each take two clock reads.
+Runs with the window open and closed did not differ by more than the
+run-to-run spread on a shared machine (null device, 2 open against 4
+closed), so the cost is not measured.
+
 **Measuring.** The sampler is built in: `FFX_HOST_SAMPLE=<prefix>` on
 any run that calls `ffx_host::sample::start` (the no-Unicorn boot test
 does) writes two files. `<prefix>.entries.tsv` holds each thread's host
@@ -679,6 +719,19 @@ python3 -I ../../tools/host-profile.py /tmp/s.pc.tsv --top 40
 
 The test prints `speed: N updates, M flips in S s` and runs without the
 recording, as `ffx-rust.exe` does (`FFX_NOU_RECORD=1` keeps it).
+
+On Windows x64 there is no `SIGPROF`: a sampler thread suspends each
+game thread every `FFX_HOST_SAMPLE_US` microseconds (1000 by default),
+walks its stack with the unwind tables and writes
+`<prefix>.<name>.stacks.tsv` (the loaded modules, then one line per
+sample: thread, microseconds since the last one, return addresses).
+`tools/host-stacks.py <file> --pdb ffx_rust.pdb --thread render --frames
+<flips in the window>` names them (`llvm-pdbutil`, `llvm-cxxfilt`) and
+prints self and inclusive ms per frame; `--focus <regex>` shows what one
+function calls, with `--callers 3` who calls it. Build with
+`CARGO_PROFILE_RELEASE_DEBUG=1` for the PDB to name every function:
+without it only the public names resolve and an address lands on the
+nearest one below it.
 
 ## x87
 
