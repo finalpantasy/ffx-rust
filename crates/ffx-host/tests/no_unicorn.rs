@@ -399,6 +399,14 @@ fn boots_until_the_first_unported_address() {
 /// 100 or more).
 #[test]
 fn the_real_clock_paces_the_updates_as_the_original() {
+    // The debug profile runs the game too slowly to hold 30 updates a
+    // second, so the rates say nothing about the limiter there.
+    if cfg!(debug_assertions) && std::env::var_os("FFX_NOU_DEBUG_CLOCK").is_none() {
+        eprintln!(
+            "debug build: skipping the real-clock pacing test (FFX_NOU_DEBUG_CLOCK=1 runs it)"
+        );
+        return;
+    }
     let Some(exe) = exe() else { return };
     let opts = ffx_host::Options {
         documents: Some(documents("real-clock")),
@@ -441,11 +449,6 @@ fn the_real_clock_paces_the_updates_as_the_original() {
         .unwrap()
         .unwrap_or_else(|| panic!("stopped first: {stop}"));
     eprintln!("real clock: updates/s per 50 updates from 100: {rates:.2?}");
-    // The window after a load window (a rate under 25) may run further
-    // ahead: a load that spreads over more than one late frame (the
-    // scene's synchronous reads, slower through WSL's mount of the game
-    // folder: 14.6 a second, then 31.1) gives the limiter one interval
-    // of catch-up per late frame.
     let in_order = rates.clone();
     rates.sort_by(f64::total_cmp);
     // a window with a load in it runs longer (as in the original): the
@@ -457,12 +460,29 @@ fn the_real_clock_paces_the_updates_as_the_original() {
     );
     // never faster than the limiter (the virtual clock ran the field at
     // 34 a second on Windows), but for its catch-up: after a late frame
-    // the limiter's last time steps by at most one interval
-    // (`now - min(over, interval)`), so the window after a slow one may
-    // run one update ahead (50 in 49 frame times: 30.6)
+    // `Game_Main` (0x0062f2a0..0x0062f3bb) sets its last time to
+    // `now - min(over, interval)`, so each late frame leaves at most one
+    // interval of credit and a window after a slow one may run one update
+    // ahead (50 in 49 frame times: 30.6). That is 30.7 by default.
+    //
+    // A load can spread over more than one late frame, and on a slow mount
+    // of the game folder (WSL's /mnt/, or `FFX_NOU_LOAD_SLACK=1`) it did:
+    // 14.6 updates/s, then 31.1 (rates only; the late frames were not
+    // counted, so the number of intervals of credit is not measured).
+    // There, a window after a slow one (under 25) gets 32.0, and so does
+    // each window after it until one runs at the normal rate (30.7 or
+    // less), so two slow windows in a row do not flake the test.
+    let slack = std::env::var_os("FFX_NOU_LOAD_SLACK").is_some_and(|v| v != "0")
+        || (cfg!(unix)
+            && std::env::var_os("FFX_GAME_DIR")
+                .is_some_and(|d| d.to_string_lossy().starts_with("/mnt/")));
+    let mut owed = false;
     for (i, &r) in in_order.iter().enumerate() {
-        let after_load = i > 0 && in_order[i - 1] < 25.0;
-        let limit = if after_load { 32.0 } else { 30.7 };
+        owed = slack && (owed || r < 25.0);
+        let limit = if owed { 32.0 } else { 30.7 };
         assert!(r < limit, "window {i}: {in_order:.2?}");
+        if (25.0..=30.7).contains(&r) {
+            owed = false;
+        }
     }
 }
