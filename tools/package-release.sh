@@ -234,7 +234,7 @@ ruffle="$("$py" -I tools/release-files.py pkgdir ruffle_core | tr -d '\r')"
 cp "$ruffle/LICENSE.md" "$lic/ruffle-LICENSE.md"
 if [[ ",$features," == *,xr,* ]]; then
     # VR: the OpenXR loader linked in (openxr-sys's bundled OpenXR-SDK)
-    oxr="$("$py" -I tools/release-files.py pkgdir openxr-sys | tr -d '\r')/OpenXR-SDK"
+    oxr="$("$py" -I tools/release-files.py pkgdir openxr-sys --features ffx-host/xr | tr -d '\r')/OpenXR-SDK"
     cp "$oxr/LICENSE" "$lic/openxr-loader-LICENSE.txt"
     cp "$oxr/LICENSES/MIT.txt" "$lic/openxr-loader-jsoncpp-MIT.txt"
 fi

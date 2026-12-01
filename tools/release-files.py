@@ -8,7 +8,7 @@ release package (tools/package-release.sh; docs/player.md; M5 stage 5).
                                                catches a planted problem
   tools/release-files.py sums DIR              DIR/SHA256SUMS.txt (as sha256sum
                                                writes it, every other file, sorted)
-  tools/release-files.py pkgdir NAME           a package's source folder
+  tools/release-files.py pkgdir NAME [--features F]  a package's source folder
                                                (for a git dependency the
                                                checkout's root)
 
@@ -149,8 +149,11 @@ def parse_spec(spec):
     return crate, target, features
 
 
-def metadata():
-    r = subprocess.run(["cargo", "metadata", "--format-version", "1", "--offline"],
+def metadata(features=""):
+    """`cargo metadata`, with `features` (`ffx-host/xr`) resolving the
+    optional dependencies behind them (the VR build's openxr-sys)."""
+    extra = ["--features", features] if features else []
+    r = subprocess.run(["cargo", "metadata", "--format-version", "1", "--offline", *extra],
                        cwd=REPO, capture_output=True, text=True, encoding="utf-8", check=True)
     return json.loads(r.stdout)
 
@@ -383,9 +386,10 @@ def main():
     sub.add_parser("sums").add_argument("dir")
     d = sub.add_parser("pkgdir")
     d.add_argument("name")
+    d.add_argument("--features", default="", help="features that bring it in (ffx-host/xr)")
     a = ap.parse_args()
     if a.cmd == "pkgdir":
-        p = next((p for p in metadata()["packages"] if p["name"] == a.name), None)
+        p = next((p for p in metadata(a.features)["packages"] if p["name"] == a.name), None)
         if p is None:
             sys.exit(f"pkgdir: no package {a.name}")
         files = licence_files(p)
