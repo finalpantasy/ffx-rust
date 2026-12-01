@@ -172,6 +172,7 @@ fn game_icon(size: i32) -> wm::HICON {
 
 /// The real window procedure of every game window: queues what the game
 /// must see, answers the rest as Windows does.
+#[allow(clippy::cast_possible_truncation)] // the game's 32-bit words
 unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     // the graphics back end's work for this thread (registered messages
     // start at 0xC000)
