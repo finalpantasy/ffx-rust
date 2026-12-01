@@ -101,6 +101,39 @@ pub fn start() {
 }
 
 #[cfg(windows)]
+struct AudioScheduling(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl AudioScheduling {
+    fn register() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+
+        let task: Vec<u16> = "Audio\0".encode_utf16().collect();
+        let mut index = 0;
+        // SAFETY: task is a NUL-terminated wide string and index is writable.
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) };
+        if handle.is_null() {
+            log(&format!(
+                "  rust audio out: Windows audio scheduling unavailable: {}",
+                std::io::Error::last_os_error()
+            ));
+            None
+        } else {
+            log("  rust audio out: registered Windows Audio scheduling");
+            Some(Self(handle))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AudioScheduling {
+    fn drop(&mut self) {
+        // SAFETY: this handle was registered by this same render thread.
+        unsafe { windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0) };
+    }
+}
+
+#[cfg(windows)]
 fn run() -> Result<(), String> {
     use wasapi::{Direction, SampleType, StreamMode, WaveFormat};
     let e = |x: wasapi::WasapiError| x.to_string();
@@ -129,6 +162,9 @@ fn run() -> Result<(), String> {
     log(&format!(
         "  rust audio out: device \"{name}\" opened, 48000 Hz stereo float (shared, converted by Windows), buffer {size} frames, period {period} x 100 ns"
     ));
+    // A full mixer queue cannot cover a missed WASAPI wake. Give this thread
+    // the Windows audio scheduling class so it can refill the device on time.
+    let _scheduling = AudioScheduling::register();
     client.start_stream().map_err(e)?;
     let mut playing = false;
     let mut report = Instant::now();
