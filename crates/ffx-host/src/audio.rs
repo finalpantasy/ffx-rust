@@ -36,19 +36,27 @@ mod movie;
 
 /// Starts the platform's device output once
 /// (`crate::platform::Platform::audio_start`; on Windows WASAPI, shared
-/// mode, the hook's `rust_audio_out.rs`). Off in harness games (their
-/// clock is virtual, as the hook keeps it off under the virtual clock)
-/// unless `FFX_RUST_AUDIO_OUT=1`; off with `--audio-wav`. Whether it was
-/// asked to start (the mix is FMOD's stereo one then, whether or not the
-/// platform has a device).
-fn start_device(wav: bool) -> bool {
+/// mode, the hook's `rust_audio_out.rs`). Off on the virtual clock (a
+/// harness game, a test: the mix would reach the speakers at the run's
+/// speed, too fast and broken up; the hook keeps it off there too) and in
+/// harness games, unless `FFX_RUST_AUDIO_OUT=1`; off with `--audio-wav`.
+/// Whether it was asked to start (the mix is FMOD's stereo one then,
+/// whether or not the platform has a device).
+fn start_device(wav: bool, real_clock: bool) -> bool {
     let env = |n: &str| std::env::var(n).unwrap_or_default();
     let harness = !env("FFX_HARNESS").is_empty();
-    if wav || (harness && env("FFX_RUST_AUDIO_OUT") != "1") {
+    if !device_wanted(wav, real_clock, harness, &env("FFX_RUST_AUDIO_OUT")) {
         return false;
     }
     crate::platform::get().audio_start();
     true
+}
+
+/// [`start_device`]'s rule: no device with a capture file; on the virtual
+/// clock or in a harness game only when `out` (`FFX_RUST_AUDIO_OUT`) is
+/// `1`.
+fn device_wanted(wav: bool, real_clock: bool, harness: bool, out: &str) -> bool {
+    !wav && ((real_clock && !harness) || out == "1")
 }
 
 /// Frames the feeder keeps queued for the device by default: the device's
@@ -411,7 +419,7 @@ fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
             .ok()
             .and_then(|w| w.clone())
             .and_then(|p| wav_file(&p));
-        let device = start_device(wav.is_some());
+        let device = start_device(wav.is_some(), e.shared().clock.is_real());
         let fed = device && e.shared().clock.is_real();
         if fed {
             let weak = Arc::downgrade(&shared);
@@ -1382,6 +1390,21 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speakers_play_only_a_real_clock_game() {
+        // the player
+        assert!(device_wanted(false, true, false, ""));
+        // a test or a replay on the virtual clock, a harness game: silent
+        assert!(!device_wanted(false, false, false, ""));
+        assert!(!device_wanted(false, true, true, ""));
+        assert!(!device_wanted(false, false, true, "0"));
+        // asked for
+        assert!(device_wanted(false, false, false, "1"));
+        assert!(device_wanted(false, true, true, "1"));
+        // a capture file: never
+        assert!(!device_wanted(true, true, false, "1"));
+    }
 
     /// The lines of a reference capture's marks file (battle-attack, the
     /// hook's `FFX_AUDIO_WAV` on the original code), field for field.
