@@ -269,7 +269,7 @@ api_struct! {
         dead: bool,
         /// Shown on the field (`+0xdd2` `stat_exist_flag`).
         exists: bool,
-        /// Its turn counter (`+0x6ec` `current_ctb`).
+        /// Its live turn delay (`+0x65c` `STAT_CTB`).
         ctb: i32,
         /// The HP last calculated against it (`+0xd34` `damage_hp`): the sum
         /// of the capped per-hit damage (9999/99999) of `DmgCalc`, before

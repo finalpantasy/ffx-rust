@@ -405,7 +405,7 @@ fn battlers(m: &Mem<'_>) -> Vec<Battler> {
                 max_mp: m.i32(f(0x598)),
                 dead: m.u8(f(0xdcc)) != 0,
                 exists: m.u8(f(0xdd2)) != 0,
-                ctb: m.i32(f(0x6ec)),
+                ctb: i32::from(m.u8(f(0x65c))),
                 damage: m.i32(f(0xd34)),
             })
         })
@@ -1748,6 +1748,30 @@ mod tests {
 
     fn f(v: f32) -> [u8; 4] {
         v.to_le_bytes()
+    }
+
+    #[test]
+    fn battlers_report_the_live_turn_delay() {
+        let top = 0x0210_0000_u32;
+        let mut m = Sparse(HashMap::new());
+        m.put(BTL_STATUS, &[1]);
+        m.put(BTL_CHR_TOP, &top.to_le_bytes());
+        for (index, delay) in [(3, 7), (0x14, 255)] {
+            let actor = top + index * BTL_CHR_SIZE;
+            m.put(actor + 0xdc8, &[1]);
+            m.put(actor + 0x65c, &[delay, 0x55, 0x33, 0x80]);
+            m.put(actor + 0x6ec, &42_i32.to_le_bytes());
+        }
+        let actors = read(&m, 0, 0.0).battlers;
+        assert_eq!(actors.len(), 2);
+        assert_eq!((actors[0].index, actors[0].ctb), (3, 7));
+        assert_eq!((actors[1].index, actors[1].ctb), (0x14, 255));
+
+        let kimahri = top + 3 * BTL_CHR_SIZE;
+        m.put(kimahri + 0x6ec, &99_i32.to_le_bytes());
+        assert_eq!(read(&m, 0, 0.0).battlers[0].ctb, 7);
+        m.put(kimahri + 0x65c, &[20]);
+        assert_eq!(read(&m, 0, 0.0).battlers[0].ctb, 20);
     }
 
     #[test]
