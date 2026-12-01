@@ -1478,6 +1478,7 @@ dependencies = [
 name = "ffx-host"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "cpal",
  "egui 0.37.0",
  "ffx-bridge",
@@ -1503,6 +1504,7 @@ dependencies = [
  "libloading",
  "md-5",
  "miniz_oxide 0.9.1",
+ "openxr",
  "pollster 0.4.0",
  "raw-window-handle",
  "serde",
@@ -3843,6 +3845,26 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "openxr"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53770c8f7d3f185bcb577b78f2ed8e33bbf7cdf5cd57fb68b5ec0b4117b79de6"
+dependencies = [
+ "libc",
+ "openxr-sys",
+]
+
+[[package]]
+name = "openxr-sys"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "febb5d50cee7b964b69d5b7a810ed9620fc64f41382ffefe05434754c7a48877"
+dependencies = [
+ "cmake",
+ "libc",
+]
 
 [[package]]
 name = "orbclient"

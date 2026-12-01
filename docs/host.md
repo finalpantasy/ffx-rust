@@ -2494,7 +2494,8 @@ flip, well inside the 33 ms frame. A back end that wants it lower can
 compare the upload with its own copy of the buffer.
 
 **Building.** Linux needs ALSA's and udev's development files
-(`libasound2-dev`, `libudev-dev`, `pkg-config`; the release workflow
+(`libasound2-dev`, `libudev-dev`, `pkg-config`, and for the VR build
+`libx11-dev` and CMake; the release workflow
 installs them); winit loads X11 and Wayland at run time. macOS needs
 nothing besides Xcode's command-line tools. `cargo check --target
 aarch64-unknown-linux-gnu` from x86_64 needs `PKG_CONFIG_ALLOW_CROSS=1`

@@ -262,6 +262,9 @@ fn run() -> ExitCode {
     // run; off in the harness and replays unless FFX_FIXES says
     ffx_host::fixes::load(settings.as_deref(), player_run);
     let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
+    // VR's world/UI split (crate::gfx::split): its hooks when a mod asked
+    // for VR in its Load or FFX_XR=split
+    ffx_host::gfx::split::register(&mut table);
     // the mods' overlay (F8 window, their corner text and keys) in runs
     // with mods that show a player the game: no harness, no replay
     if ffx_host::overlay::wanted(!mods.mods.is_empty(), harness, replay.is_some()) {

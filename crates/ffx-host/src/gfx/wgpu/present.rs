@@ -385,8 +385,12 @@ impl Wgpu {
     /// A present that shows nothing on a window that is there (no client
     /// area, a surface that answers nothing, a lost device): waits so such
     /// presents come no closer than [`IDLE`]. Without a window (offscreen)
-    /// nothing waits.
+    /// nothing waits. In VR the headset paces the frames (`xrWaitFrame`):
+    /// a hidden desktop window must not hold them back either.
     pub(super) fn surface_idle(&mut self) {
+        if self.xr_running() {
+            return;
+        }
         let Some(dev) = self.dev.as_mut() else {
             return;
         };

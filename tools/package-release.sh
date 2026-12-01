@@ -35,9 +35,10 @@
 #              the game runs, achievements stay off).
 # --out DIR    where the archive goes (default target/package/dist).
 #
-# FFX_RELEASE_FEATURES: ffx-host's features for the package (default "swf":
-# Iggy's screens on Ruffle), built with --no-default-features. dev-unicorn in
-# it is refused unless --dev; --dev adds it. Since WP9 (2026-11-12) ffx-host
+# FFX_RELEASE_FEATURES: ffx-host's features for the package (default "swf",
+# Iggy's screens on Ruffle; "swf,xr" on Linux and Windows: VR), built with
+# --no-default-features. dev-unicorn in it is refused unless --dev; --dev
+# adds it. Since WP9 (2026-11-12) ffx-host
 # builds without dev-unicorn: the release's executor has no emulator, and a
 # call to an address with no Rust side stops the run naming it (docs/host.md,
 # "Without Unicorn").
@@ -89,7 +90,12 @@ windows=0
 [[ $platform == win64 ]] && windows=1
 exe=""
 [[ $windows == 1 ]] && exe=.exe
-features="${FFX_RELEASE_FEATURES-swf}"
+# VR (OpenXR on the wgpu back end's Vulkan, docs/spira-vr.md) where there
+# is Vulkan: Linux and Windows. The Khronos OpenXR loader is built in
+# (openxr's static feature: CMake and a C++ compiler at build time).
+default_features=swf
+[[ $platform == linux-* || $platform == win64 ]] && default_features=swf,xr
+features="${FFX_RELEASE_FEATURES-$default_features}"
 has_unicorn() { [[ ",$features," == *,dev-unicorn,* ]]; }
 if [[ $dev == 0 ]] && has_unicorn; then
     echo "package-release.sh: FFX_RELEASE_FEATURES has dev-unicorn (Unicorn, GPL-2.0): a release must not link it. Use --dev for a development package." >&2
@@ -137,6 +143,21 @@ elif [[ $dry == 0 ]]; then
         "--remap-path-prefix=$(native_path "${RUSTUP_HOME:-$HOME/.rustup}")=rustup"
         "--remap-path-prefix=$(native_path "$repo")=ffx-rust")
     export CARGO_TARGET_DIR="$repo/target/package"
+    if [[ ",$features," == *,xr,* && $windows == 1 ]]; then
+        # MSVC keeps the loader's source paths (__FILE__) under cargo's
+        # home: trimmed to the path inside it
+        trim="/d1trimfile:$(native_path "${CARGO_HOME:-$HOME/.cargo}")\\"
+        export CFLAGS_x86_64_pc_windows_msvc="$trim" CXXFLAGS_x86_64_pc_windows_msvc="$trim"
+    fi
+    if [[ ",$features," == *,xr,* && $windows == 0 ]]; then
+        # the OpenXR loader built in (CMake) would keep its install folder
+        # (this machine's build path) as the folder it looks in for runtime
+        # manifests: /etc, as a system's loader has it
+        tc="$repo/target/package/openxr-sysconfdir.cmake"
+        mkdir -p "$(dirname "$tc")"
+        printf 'set(CMAKE_INSTALL_SYSCONFDIR "/etc" CACHE PATH "" FORCE)\n' > "$tc"
+        export CMAKE_TOOLCHAIN_FILE="$tc"
+    fi
     if [[ "$host" == "$target" ]]; then
         # a native build (the workflow's runners); the flags as one
         # unit-separated list, so no path is split at a space
@@ -226,6 +247,12 @@ cp third_party/zvidlib-vp8/THIRD_PARTY_NOTICES.md "$lic/zvidlib-vp8-THIRD_PARTY_
 cp crates/ffx-movie/NOTICE "$lic/ffx-movie-NOTICE"
 ruffle="$("$py" -I tools/release-files.py pkgdir ruffle_core --target "$target" | tr -d '\r')"
 cp "$ruffle/LICENSE.md" "$lic/ruffle-LICENSE.md"
+if [[ ",$features," == *,xr,* ]]; then
+    # VR: the OpenXR loader linked in (openxr-sys's bundled OpenXR-SDK)
+    oxr="$("$py" -I tools/release-files.py pkgdir openxr-sys --target "$target" --features ffx-host/xr | tr -d '\r')/OpenXR-SDK"
+    cp "$oxr/LICENSE" "$lic/openxr-loader-LICENSE.txt"
+    cp "$oxr/LICENSES/MIT.txt" "$lic/openxr-loader-jsoncpp-MIT.txt"
+fi
 gpl=()
 if [[ $dev == 1 ]]; then
     gpl=(--allow-gpl)

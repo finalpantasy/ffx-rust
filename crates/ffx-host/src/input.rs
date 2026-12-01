@@ -610,32 +610,227 @@ pub fn device_status(guid: u128) -> Option<u32> {
 /// The attached game controllers' `DIDEVICEINSTANCEA`s for the game's
 /// `EnumDevices(class, .., flags)` (none when the real devices are not
 /// used, or for a class that is not all (0) or game controllers).
+///
+/// With VR asked for ([`vr_pad_on`]) the VR controllers' pad comes last
+/// ([`list_vr_pad`]).
 #[must_use]
 pub fn controllers(class: u32, flags: u32) -> Vec<Vec<u8>> {
-    if !real() || (class != 0 && class != CLASS_GAME_CONTROLLERS) {
+    let (real, vr) = (real(), vr_pad_on());
+    if !(real || vr) || (class != 0 && class != CLASS_GAME_CONTROLLERS) {
         return Vec::new();
     }
-    let pads = platform::get().input_controllers(flags);
-    trace::changed("enum", i64::try_from(pads.len()).unwrap_or(0), || {
-        let list: Vec<String> = pads
-            .iter()
-            .map(|p| {
-                let w = |at: usize| u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
-                format!(
-                    "type {:#x} vendor {:#06x} product {:#06x}",
-                    w(0x24) & 0xff,
-                    w(0x14) & 0xffff,
-                    w(0x14) >> 16
-                )
-            })
-            .collect();
-        format!(
-            "EnumDevices(class {class}, flags {flags:#x}) offers {} game controllers: {}",
-            pads.len(),
-            list.join("; ")
+    let host = platform::get();
+    let list = if real {
+        host.input_controllers(flags)
+    } else {
+        Vec::new()
+    };
+    // the platform's list, as when the real devices alone are used
+    if real {
+        trace::changed("enum", i64::try_from(list.len()).unwrap_or(0), || {
+            let names: Vec<String> = list
+                .iter()
+                .map(|p| {
+                    let w =
+                        |at: usize| u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
+                    format!(
+                        "type {:#x} vendor {:#06x} product {:#06x}",
+                        w(0x24) & 0xff,
+                        w(0x14) & 0xffff,
+                        w(0x14) >> 16
+                    )
+                })
+                .collect();
+            format!(
+                "EnumDevices(class {class}, flags {flags:#x}) offers {} game controllers: {}",
+                list.len(),
+                names.join("; ")
+            )
+        });
+    }
+    if !vr {
+        return list;
+    }
+    let ids = if real { host.xinput_ids() } else { Vec::new() };
+    let (list, user) = list_vr_pad(list, &ids);
+    let mut vr = VR_USER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if vr.is_none() {
+        // the first listing decides (a rescan's new pads come after it)
+        *vr = Some(user);
+        crate::log::note(&format!(
+            "input: VR controllers listed as XInput pad {user}{}",
+            if user == 0 {
+                ""
+            } else {
+                " (and merged into pad 0, the one the game reads)"
+            }
+        ));
+    }
+    list
+}
+
+/// The VR controllers' pad: Valve's vendor id and a product id of the
+/// host's own (no real device has it), so `Input_IsXInputDevice` tells it
+/// apart.
+pub const VR_IDS: (u32, u32) = (0x28de, 0x7672);
+/// The VR pad's `guidInstance` (`{FFC0565A-0000-11F0-8000-464658520000}`).
+const VR_INSTANCE: u128 = 0xffc0_565a_0000_11f0_8000_4646_5852_0000;
+
+/// The `XInput` user index the game gave the VR pad (the first listing's).
+static VR_USER: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+/// Whether the VR controllers are a pad: VR was asked for and hasn't
+/// ended ([`vr_wanted`]), and the player's input reaches the game ([`real`]'s
+/// rule without the platform's devices: the headless platform has none,
+/// the VR controllers are the player's all the same).
+#[must_use]
+pub fn vr_pad_on() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allowed = *ALLOWED.get_or_init(|| {
+        decide(
+            true,
+            &std::env::var("FFX_HOST_INPUT").unwrap_or_default(),
+            harness(),
+            crate::harness::background(),
         )
     });
-    pads
+    allowed && vr_wanted(crate::xr::status())
+}
+
+/// The VR pad's rule: listed from the request on (the game finds its pads
+/// at the boot, the device comes later), disconnected once VR is
+/// unavailable or ended.
+#[must_use]
+pub fn vr_wanted(status: crate::xr::Status) -> bool {
+    use crate::xr::Status;
+    matches!(status, Status::Requested | Status::Idle | Status::Running)
+}
+
+/// The device list with the VR pad, and the `XInput` user index the game
+/// gives it: its place among the `XInput` devices (`Input_AddPadDevice`
+/// numbers them in enumeration order; the real ones are those whose
+/// product ids are in `xinput_ids`). The game reads only the first pad in
+/// the list: with a real `XInput` pad the VR pad goes after the real
+/// controllers (`XInput` pad 0 reads both merged); with none it goes first,
+/// so a `DirectInput`-only pad (read as pad 1, and so not at all) doesn't
+/// shut the controllers out.
+#[must_use]
+pub fn list_vr_pad(mut list: Vec<Vec<u8>>, xinput_ids: &[(u32, u32)]) -> (Vec<Vec<u8>>, u32) {
+    let xinput = list
+        .iter()
+        .filter(|i| instance_ids(i).is_some_and(|ids| xinput_ids.contains(&ids)))
+        .count();
+    if xinput == 0 {
+        list.insert(0, vr_instance());
+    } else {
+        list.push(vr_instance());
+    }
+    (list, u32::try_from(xinput).unwrap_or(u32::MAX))
+}
+
+/// A `DIDEVICEINSTANCEA`'s vendor and product (`guidProduct.Data1`).
+fn instance_ids(inst: &[u8]) -> Option<(u32, u32)> {
+    let d = u32::from_le_bytes(inst.get(0x14..0x18)?.try_into().ok()?);
+    Some((d & 0xffff, d >> 16))
+}
+
+/// The VR pad's `DIDEVICEINSTANCEA`: a gamepad (`DI8DEVTYPE_GAMEPAD`
+/// 0x15, standard, HID) whose `guidProduct` is `DirectInput`'s for
+/// [`VR_IDS`] (`Data1` = product << 16 | vendor, `Data4` "\0\0PIDVID").
+#[must_use]
+pub fn vr_instance() -> Vec<u8> {
+    let guid = |g: u128| {
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(&u32::try_from(g >> 96).unwrap_or(0).to_le_bytes());
+        b[4..6].copy_from_slice(&u16::try_from((g >> 80) & 0xffff).unwrap_or(0).to_le_bytes());
+        b[6..8].copy_from_slice(&u16::try_from((g >> 64) & 0xffff).unwrap_or(0).to_le_bytes());
+        b[8..16].copy_from_slice(
+            &u64::try_from(g & u128::from(u64::MAX))
+                .unwrap_or(0)
+                .to_be_bytes(),
+        );
+        b
+    };
+    let (vendor, product) = VR_IDS;
+    let product_guid =
+        u128::from(product << 16 | vendor) << 96 | u128::from(u64::from_be_bytes(*b"\0\0PIDVID"));
+    let name = b"VR controllers";
+    let mut b = vec![0u8; DEVICE_INSTANCE];
+    b[0..4].copy_from_slice(&0x244u32.to_le_bytes());
+    b[4..0x14].copy_from_slice(&guid(VR_INSTANCE));
+    b[0x14..0x24].copy_from_slice(&guid(product_guid));
+    b[0x24..0x28].copy_from_slice(&0x0001_0215u32.to_le_bytes());
+    b[0x28..0x28 + name.len()].copy_from_slice(name);
+    b[0x12c..0x12c + name.len()].copy_from_slice(name);
+    b
+}
+
+/// The pad 0 the game reads while the VR pad is on: the real pad 0 (if
+/// any) and the VR controllers together, with a packet number of its own.
+#[derive(Debug, Default)]
+pub struct Merged {
+    /// The last answer (packet included).
+    last: Option<crate::xr::Pad>,
+}
+
+impl Merged {
+    /// The merged state of `real` (the platform's pad 0, `None` when not
+    /// connected) and `vr`: the buttons of both, the larger trigger, and
+    /// per stick the one pushed further. The packet advances when the
+    /// state changes.
+    pub fn state(&mut self, real: Option<[u8; 16]>, vr: crate::xr::Pad) -> [u8; 16] {
+        let mut m = crate::xr::Pad { packet: 0, ..vr };
+        if let Some(r) = real.map(|b| crate::xr::Pad::from_bytes(&b)) {
+            m.buttons |= r.buttons;
+            m.triggers = [
+                m.triggers[0].max(r.triggers[0]),
+                m.triggers[1].max(r.triggers[1]),
+            ];
+            for i in [0, 2] {
+                let len = |s: &[i16; 4]| i32::from(s[i]).pow(2) + i32::from(s[i + 1]).pow(2);
+                if len(&r.sticks) > len(&m.sticks) {
+                    m.sticks[i] = r.sticks[i];
+                    m.sticks[i + 1] = r.sticks[i + 1];
+                }
+            }
+        }
+        let packet = match self.last {
+            Some(l) if crate::xr::Pad { packet: 0, ..l } == m => l.packet,
+            Some(l) => l.packet.wrapping_add(1),
+            None => 1,
+        };
+        m.packet = packet;
+        self.last = Some(m);
+        m.bytes()
+    }
+}
+
+static MERGED: std::sync::Mutex<Merged> = std::sync::Mutex::new(Merged { last: None });
+
+/// What `XInputGetState(user)` answers: `real` is the platform's answer,
+/// `vr` the VR pad's state while it is on, `vr_user` the index the game
+/// gave the VR pad. Pad 0 (the only one the game reads, the mapper's
+/// first pad) is the real pad 0 and the VR controllers merged; the VR
+/// pad's own index reads the VR controllers alone; any other index is the
+/// platform's.
+///
+/// # Errors
+/// `ERROR_DEVICE_NOT_CONNECTED` for a pad that isn't there.
+pub fn xinput_answer(
+    user: u32,
+    real: Result<[u8; 16], u32>,
+    vr: Option<crate::xr::Pad>,
+    vr_user: Option<u32>,
+    merged: &mut Merged,
+) -> Result<[u8; 16], u32> {
+    match vr {
+        Some(v) if user == 0 => Ok(merged.state(real.ok(), v)),
+        Some(v) if vr_user == Some(user) => Ok(v.bytes()),
+        None if user != 0 && vr_user == Some(user) => Err(NOT_CONNECTED),
+        _ => real,
+    }
 }
 
 /// `IDirectInputDevice8A::EnumObjects(this, callback, ref, flags)`: the
@@ -667,23 +862,34 @@ pub fn enum_objects(e: &mut Exec, args: &Args) -> Ret {
 }
 
 /// `XInputGetState(user, &state)`: the host's pad (`XINPUT_STATE`, 16
-/// bytes in both builds); no controller when the real devices are not
-/// used.
+/// bytes in both builds), with the VR controllers ([`xinput_answer`]); no
+/// host pad when the real devices are not used.
 pub fn xinput_get_state(e: &mut Exec, args: &Args) -> Ret {
-    if !real() {
+    let vr = vr_pad_on().then(crate::xr::pad);
+    if !real() && vr.is_none() {
         return Ret::eax(NOT_CONNECTED);
     }
     let user = a(args, 0);
-    let result = platform::get().xinput_state(user);
-    trace::changed(
-        &format!("xinput{user}"),
-        result.as_ref().map_or_else(|&r| i64::from(r), |_| 0),
-        || match &result {
-            Ok(_) => format!("XInputGetState({user}): connected"),
-            Err(r) => format!("XInputGetState({user}): {r}"),
-        },
-    );
-    if let Ok(s) = &result {
+    let vr_user = *VR_USER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let host = real();
+    let real = if host {
+        platform::get().xinput_state(user)
+    } else {
+        Err(NOT_CONNECTED)
+    };
+    if host {
+        trace::changed(
+            &format!("xinput{user}"),
+            real.as_ref().map_or_else(|&r| i64::from(r), |_| 0),
+            || match &real {
+                Ok(_) => format!("XInputGetState({user}): connected"),
+                Err(r) => format!("XInputGetState({user}): {r}"),
+            },
+        );
+    }
+    if let Ok(s) = &real {
         trace::pad_polled(u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
         // the pad's buttons: each new combination, a few
         let buttons = i64::from(u16::from_le_bytes([s[4], s[5]]));
@@ -696,7 +902,16 @@ pub fn xinput_get_state(e: &mut Exec, args: &Args) -> Ret {
             )
         });
     }
-    match result {
+    let answer = xinput_answer(
+        user,
+        real,
+        vr,
+        vr_user,
+        &mut MERGED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    match answer {
         Ok(state) => {
             if a(args, 1) != 0 {
                 e.mem().write_bytes(a(args, 1), &state);
@@ -707,41 +922,64 @@ pub fn xinput_get_state(e: &mut Exec, args: &Args) -> Ret {
     }
 }
 
-/// `XInputSetState(user, &vibration)` (4 bytes): the host's pad.
+/// `XInputSetState(user, &vibration)` (4 bytes): the host's pad; on pad 0
+/// and the VR pad also the VR controllers' haptics (`crate::xr::rumble`).
 pub fn xinput_set_state(e: &mut Exec, args: &Args) -> Ret {
-    if !real() || a(args, 1) == 0 {
+    if !(real() || vr_pad_on()) || a(args, 1) == 0 {
         return Ret::eax(NOT_CONNECTED);
     }
     let mut v = [0u8; 4];
     e.mem().read_bytes(a(args, 1), &mut v);
-    Ret::eax(platform::get().xinput_set_state(a(args, 0), v))
+    let user = a(args, 0);
+    let real = if real() {
+        platform::get().xinput_set_state(user, v)
+    } else {
+        NOT_CONNECTED
+    };
+    let vr_user = *VR_USER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // pad 0 (merged) and the VR pad's own index rumble the hands
+    if vr_pad_on() && (user == 0 || vr_user == Some(user)) {
+        crate::xr::set_rumble([
+            u16::from_le_bytes([v[0], v[1]]),
+            u16::from_le_bytes([v[2], v[3]]),
+        ]);
+        return Ret::eax(0);
+    }
+    Ret::eax(real)
 }
 
-/// `Input_IsXInputDevice(&guidProduct)` (cdecl -> al): with the real
-/// devices, whether the host has an `XInput` device of that vendor and
+/// `Input_IsXInputDevice(&guidProduct)` (cdecl -> al): the VR pad's ids
+/// while it is on ([`VR_IDS`]); with the real devices, whether the host has an `XInput` device of that vendor and
 /// product (`Data1`: vendor in the low word, product in the high one);
 /// otherwise the game's port (its WMI query, which the host's
 /// `CoCreateInstance` refuses: "not an `XInput` device").
 fn is_xinput_device(e: &mut Exec, args: &Args) -> Ret {
-    if !real() {
-        return e
-            .call_original(IS_XINPUT, Conv::Cdecl, args)
-            .unwrap_or(Ret::eax(0));
-    }
     let guid = a(args, 0);
     let data1 = if guid == 0 {
         0
     } else {
         e.mem().read::<u32>(guid)
     };
-    let ids = platform::get().xinput_ids();
-    let yes = data1 != 0 && ids.contains(&(data1 & 0xffff, data1 >> 16));
+    let ids = (data1 & 0xffff, data1 >> 16);
+    if data1 != 0 && ids == VR_IDS && vr_pad_on() {
+        return Ret::eax(1);
+    }
+    if !real() {
+        return e
+            .call_original(IS_XINPUT, Conv::Cdecl, args)
+            .unwrap_or(Ret::eax(0));
+    }
+    let host_ids = platform::get().xinput_ids();
+    let yes = data1 != 0 && host_ids.contains(&ids);
     trace::changed(&format!("isx{data1:08x}"), i64::from(yes), || {
         format!(
             "Input_IsXInputDevice(vendor {:#06x}, product {:#06x}) -> {yes}; the host's XInput devices: {}",
             data1 & 0xffff,
             data1 >> 16,
-            ids.iter()
+            host_ids
+                .iter()
                 .map(|(v, p)| format!("{v:#06x}/{p:#06x}"))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -920,6 +1158,100 @@ mod tests {
         assert_eq!(b.len(), 20);
         assert_eq!(&b[16..], &0x1234u32.to_le_bytes());
         assert_eq!(object_data_bytes([1, 2, 3, 4, 5], 16).len(), 16);
+    }
+
+    #[test]
+    fn the_vr_pad_is_listed_where_the_game_reads_it() {
+        let pad = |vendor: u32, product: u32| {
+            let mut b = vec![0u8; DEVICE_INSTANCE];
+            b[0x14..0x18].copy_from_slice(&(product << 16 | vendor).to_le_bytes());
+            b
+        };
+        let xbox = (0x045e, 0x028e);
+        // an XInput pad and a DirectInput-only one before it
+        let real = vec![pad(0x054c, 0x0ce6), pad(xbox.0, xbox.1)];
+        let (list, user) = list_vr_pad(real.clone(), &[xbox]);
+        assert_eq!(list.len(), 3);
+        assert_eq!(&list[..2], &real[..]);
+        assert_eq!(user, 1);
+        assert_eq!(instance_ids(&list[2]), Some(VR_IDS));
+        assert_eq!(list[2][0x24], 0x15);
+        assert_eq!(&list[2][0x1c..0x24], b"\0\0PIDVID");
+        assert_eq!(&list[2][0x28..0x36], b"VR controllers");
+        // no real pad: the VR pad is pad 0
+        assert_eq!(list_vr_pad(Vec::new(), &[xbox]).1, 0);
+        // a DirectInput-only pad: the VR pad goes first (the game's pad 0)
+        let ds4 = vec![pad(0x054c, 0x0ce6)];
+        let (list, user) = list_vr_pad(ds4.clone(), &[xbox]);
+        assert_eq!((list.len(), user), (2, 0));
+        assert_eq!(instance_ids(&list[0]), Some(VR_IDS));
+        assert_eq!(&list[1..], &ds4[..]);
+    }
+
+    #[test]
+    fn the_vr_pad_is_there_from_the_request_until_vr_ends() {
+        use crate::xr::Status;
+        assert!(!vr_wanted(Status::Off));
+        assert!(vr_wanted(Status::Requested));
+        assert!(vr_wanted(Status::Idle));
+        assert!(vr_wanted(Status::Running));
+        assert!(!vr_wanted(Status::Unavailable));
+        assert!(!vr_wanted(Status::Ended));
+    }
+
+    #[test]
+    fn pad_0_merges_the_real_pad_and_the_vr_controllers() {
+        use crate::xr::{Pad, button};
+        let mut m = Merged::default();
+        let real = Pad {
+            packet: 40,
+            buttons: button::DPAD_UP,
+            triggers: [10, 200],
+            sticks: [100, 0, -30000, 0],
+        };
+        let vr = Pad {
+            packet: 3,
+            buttons: button::A,
+            triggers: [50, 0],
+            sticks: [0, 20000, 0, 100],
+        };
+        let s = xinput_answer(0, Ok(real.bytes()), Some(vr), Some(1), &mut m).unwrap();
+        let p = Pad::from_bytes(&s);
+        assert_eq!(p.buttons, button::DPAD_UP | button::A);
+        assert_eq!(p.triggers, [50, 200]);
+        // per stick, the one pushed further
+        assert_eq!(p.sticks, [0, 20000, -30000, 0]);
+        assert_eq!(p.packet, 1);
+        // unchanged: the same packet; a change advances it
+        let again = xinput_answer(0, Ok(real.bytes()), Some(vr), Some(1), &mut m).unwrap();
+        assert_eq!(Pad::from_bytes(&again).packet, 1);
+        let s = xinput_answer(0, Err(NOT_CONNECTED), Some(vr), Some(1), &mut m).unwrap();
+        let p = Pad::from_bytes(&s);
+        assert_eq!((p.packet, p.buttons, p.sticks), (2, button::A, vr.sticks));
+        // the VR pad's own index: the controllers alone
+        assert_eq!(
+            xinput_answer(1, Err(NOT_CONNECTED), Some(vr), Some(1), &mut m),
+            Ok(vr.bytes())
+        );
+        // other pads: the platform's
+        assert_eq!(
+            xinput_answer(2, Err(NOT_CONNECTED), Some(vr), Some(1), &mut m),
+            Err(NOT_CONNECTED)
+        );
+        // VR over: pad 0 is the real one again, the VR pad disconnected
+        assert_eq!(
+            xinput_answer(0, Ok(real.bytes()), None, Some(1), &mut m),
+            Ok(real.bytes())
+        );
+        assert_eq!(
+            xinput_answer(1, Ok(real.bytes()), None, Some(1), &mut m),
+            Err(NOT_CONNECTED)
+        );
+        // the VR pad alone as pad 0, then VR over: not connected
+        assert_eq!(
+            xinput_answer(0, Err(NOT_CONNECTED), None, Some(0), &mut m),
+            Err(NOT_CONNECTED)
+        );
     }
 
     #[test]
