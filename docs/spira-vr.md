@@ -33,6 +33,7 @@ ffx-rust owns the renderer and the game's code:
   - `vr.ui_distance`: how far the screen is (metres; read at the start);
   - `vr.margin`: how much wider than the headset's view the world is drawn (percent), against the
     picture's edge showing on fast head turns;
+  - `vr.flat_2d_rooms`: the pre-rendered rooms on the screen, without head look;
   - `vr.status`: a status line in the corner.
 - **Keys:** F7 makes where the head looks now the front (the runtime's own recentre does the
   same); Shift+F7 turns head look on and off.
@@ -63,8 +64,8 @@ Three hooks, all on the renderer's side of the game:
   one, the head.
 
 The hooks leave the game alone (and report a flat frame) on the desktop, with head look off,
-and during movies (`0x012fb8fb`). (`g_PhyreScene3D` is no test for a room drawn from a picture: it
-is clear on the salvage ship's deck, a 3D map.) Because the camera is turned after the store, it doesn't matter where the hooks
+during movies (`0x012fb8fb`) and in the pre-rendered rooms (`g_PhyreScene3D` clear, with
+`flat_2d_rooms`). Because the camera is turned after the store, it doesn't matter where the hooks
 sit in the chain: FPS unlock's camera hook (which interpolates `g_CameraMatrix` before the store)
 may run before or after.
 
@@ -281,6 +282,4 @@ seen in a headset.
 
 - Stereo: a second world view per eye, or a depth-based shift as SpiraVR offers.
 - The minimap's camera gets the widened field of view too (`PhyreScene_setCameraFOVy` sets both).
-- The game culls by its own camera in places: things outside the game's view may be missing, and a
-  room's painted backdrop ends where the game's view ends. A reliable test for such rooms would
-  let them go onto the screen in front.
+- The game culls by its own camera in places: things outside the game's view may be missing.

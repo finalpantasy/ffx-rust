@@ -30,6 +30,10 @@ ui_distance = 2.0
 # @range 0 60
 # @step 1
 margin = 15.0
+# Rooms the game draws from a picture (no 3D around you) on the screen in front
+# of you, without head look.
+# @label Pre-rendered rooms on the screen
+flat_2d_rooms = true
 # A line in the corner: what the headset does, the frame rate.
 # @label Status line
 status = false
