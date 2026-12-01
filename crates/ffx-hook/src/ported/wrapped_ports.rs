@@ -76,6 +76,15 @@ wrapper_owned! {
     FFXApplication_animate @ 0x0042_f520 => extern "thiscall" fn animate(app: u32) -> u32 {
         super::ffx_application_animate(app)
     }
+    /// `CDfileSize_CD(number)` -> the size (w6-misc, 2026-12-01): the PS2
+    /// file size from the sector table. The PC game reaches it from
+    /// `Cd_QueueRead` mode 1, HDD mode and Eternal Calm (`pc_file`), and
+    /// `CDfileSize_PC` in HDD mode. In the 32-bit game the mod wrapper
+    /// (`mods.rs`) holds the address and calls the same port; parity:
+    /// `m5_system_b.rs` (`size cd`) and `ffx-host/tests/table.rs`.
+    CDfileSize_CD @ 0x0076_c320 => extern "C" fn cd_file_size_cd(number: u32) -> u32 {
+        ffx_system::m5b_hdd::bridge::file_size_cd(&mut super::mem(), number)
+    }
     /// `CDfileSize_PC(number)` -> the size.
     CDfileSize_PC @ 0x00a4_28a0 => extern "C" fn cd_file_size_pc(number: u32) -> u32 {
         ffx_system::m5b_hdd::bridge::file_size_pc(&mut super::mem(), number)

@@ -42,6 +42,8 @@ fn every_ported_line_is_an_entry() {
             Conv::Thiscall,
             4,
         ),
+        (0x0076_c320, "CDfileSize_CD", Conv::Cdecl, 1),
+        (0x00a4_28a0, "CDfileSize_PC", Conv::Cdecl, 1),
     ] {
         let e = table.get(addr).expect(name);
         assert_eq!((e.name, e.conv, e.words), (name, conv, words));
@@ -339,6 +341,70 @@ fn ported_functions_match_unicorn_through_the_table() {
     }
     assert!(original.stats.ports.is_empty());
     eprintln!("{checked} ported functions match Unicorn through the table");
+}
+
+/// `CDfileSize_CD(number)` through the table against the original's code
+/// in Unicorn, on a sector table and a 24-bit size table both executors
+/// hold alike, for every flag combination (plain span, 0x400000 size
+/// table, 0x800000 none) and for numbers whose `% 18` asks the Eternal
+/// Calm checks (3 and 0).
+#[test]
+fn cd_file_size_cd_matches_unicorn_through_the_table() {
+    const WORDS: u32 = 64;
+    let Some(exe) = exe() else { return };
+    let mut ported = ffx_host::boot_with(&exe, ffx_host::ports::ported()).unwrap();
+    let mut original = ffx_host::boot_with(&exe, Table::new()).unwrap();
+    assert!(ported.table().get(0x0076_c320).is_some());
+    // globals: current module's first file number, module, sector table
+    // pointer, size table pointer
+    let setup = |e: &mut Exec| {
+        let block = e.alloc_code(&[0; (WORDS as usize) * 8 + 16]).unwrap();
+        let mut m = e.mem();
+        for k in 0..WORDS {
+            let flag = [0u32, 0x40_0000, 0x80_0000, 0xc0_0000][(k % 4) as usize];
+            let v = flag | (k * 0x1d3 + 7) & 0x3f_ffff;
+            m.write(block + 4 * k, v | ((k * 5 + 1) << 24 & 0xff00_0000));
+        }
+        let sizes = block + WORDS * 4;
+        for k in 0..WORDS * 3 {
+            m.write(sizes + k, u8::try_from((k * 37 + 11) % 256).unwrap());
+        }
+        m.write(0x0231_0c60_u32, 2u32); // file base
+        m.write(0x0231_0c64_u32, 0u32); // module
+        m.write(0x0231_0c68_u32, block); // sector table
+        m.write(0x0112_8ae0_u32, sizes); // size table
+    };
+    setup(&mut ported);
+    setup(&mut original);
+    let mut distinct = std::collections::BTreeSet::new();
+    for number in [
+        0u32, 1, 2, 3, 4, 5, 18, 21, 36, 39, 40, 41, 42, 54, 57, 58, 59,
+    ] {
+        let numbers: &'static [Arg] = Box::leak(Box::new([Arg::W(number)]));
+        let case = Case {
+            name: "CDfileSize_CD",
+            addr: 0x0076_c320,
+            conv: Conv::Cdecl,
+            ecx: Arg::W(0),
+            words: numbers,
+            res: Res::Eax,
+        };
+        let before = ported.stats.ports.get(&case.addr).copied().unwrap_or(0);
+        let a = caller(&mut ported, &case, &[0; BUFS], 0);
+        let b = caller(&mut original, &case, &[0; BUFS], 0);
+        assert_eq!(ported.stopped(), None, "number {number}");
+        assert_eq!(original.stopped(), None, "number {number}");
+        assert_eq!(a, b, "CDfileSize_CD({number})");
+        assert!(
+            ported.stats.ports.get(&case.addr).copied().unwrap_or(0) > before,
+            "number {number} ran in Rust"
+        );
+        distinct.insert(a);
+    }
+    assert!(
+        distinct.len() > 3,
+        "the cases reach different paths: {distinct:?}"
+    );
 }
 
 /// A fresh, empty documents folder for one test.
