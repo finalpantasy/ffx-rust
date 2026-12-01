@@ -5,7 +5,6 @@
 //! Read from the disassembly (Ghidra says `void`; the result is in `eax`
 //! and `renderMeshInstanceList` reads it).
 
-use ffx_bridge::x87;
 use ffx_graphic::host::{Conv, Host};
 
 /// The preprocess ring (`GetSingleton()` cdecl, `allocate(ring; bytes)`
@@ -62,7 +61,7 @@ pub mod bridge {
     use super::{
         Alloca, COMPUTE_JOINTS, CONTEXT_CTOR, COPY, Conv, DATA_ALLOCATE, FILL_BUFFERS, HAS_ROOM,
         HEADER_CTOR, Host, INSTANCE_SIZES, INVERSE, QUEUE_COMMANDS, RING_ALLOCATE, RING_SINGLETON,
-        SELECT_PASS, SKIP_CONTEXT, SKIP_EFFECT, UPLOAD_SKIN, at, x87,
+        SELECT_PASS, SKIP_CONTEXT, SKIP_EFFECT, UPLOAD_SKIN, at,
     };
 
     /// `PRendererBase::renderMeshInstance(renderer; instance, contexts,
@@ -226,10 +225,7 @@ pub mod bridge {
         h.write(l(-0x10c), i);
         let inv = h.call_sym(INVERSE, Conv::Cdecl, &[l(-0x188), m]);
         h.call_sym(COPY, Conv::Thiscall(l(-0xb8)), &[inv]);
-        for k in 0..16u32 {
-            let v: f32 = h.read(l(-0xb8) + 4 * k);
-            h.write(l(-0x104) + 4 * k, x87::round_trip(v));
-        }
+        ffx_bridge::batch::copy_rounded::<16>(h, l(-0x104), l(-0xb8));
         let own = if h.read::<u32>(data.wrapping_add(0x18)) == mat {
             data
         } else {

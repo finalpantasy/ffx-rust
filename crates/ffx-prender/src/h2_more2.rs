@@ -40,7 +40,7 @@ pub mod bridge {
     //! The originals over game memory.
 
     use super::{BORROWED, COUNT, Conv, Host, MEMSET, PHYRE_FREE, free_sharray, release};
-    use ffx_bridge::x87;
+    use ffx_bridge::{Mem, x87};
 
     /// The pattern of several render-object constructors: the base
     /// constructor `base(this)` (thiscall), `+flag = 0`, an empty
@@ -220,17 +220,15 @@ pub mod bridge {
     /// wins strictly (`b < a` for the maximum, `b > a` for the minimum),
     /// so an unordered pair gives `b`; each value through `fld`/`fstp`.
     /// Returns `out`.
-    pub fn vec3_select(h: &mut impl Host, out: u32, a: u32, b: u32, max: bool) -> u32 {
+    pub fn vec3_select(h: &mut impl Mem, out: u32, a: u32, b: u32, max: bool) -> u32 {
+        let (av, bv): ([u32; 3], [u32; 3]) = (h.read(a), h.read(b));
         let mut r = [0u32; 3];
-        for (i, slot) in (0u32..).zip(r.iter_mut()) {
-            let x = x87::load(h.read(a + 4 * i));
-            let y = x87::load(h.read(b + 4 * i));
+        for ((slot, x), y) in r.iter_mut().zip(av).zip(bv) {
+            let (x, y) = (x87::load(x), x87::load(y));
             let a_wins = if max { y < x } else { y > x };
             *slot = x87::store(if a_wins { x } else { y });
         }
-        for (i, w) in (0u32..).zip(r) {
-            h.write(out + 4 * i, w);
-        }
+        h.write(out, r);
         out
     }
 
@@ -369,5 +367,84 @@ pub mod bridge {
             h.call_sym(0x0058_cf20, Conv::Thiscall(p), &[]);
         }
         p
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod select_tests {
+    use super::bridge::vec3_select;
+    use ffx_bridge::{Mem, VecMem, x87};
+
+    /// The select as it was, one word of each at a time.
+    fn old(h: &mut impl Mem, out: u32, a: u32, b: u32, max: bool) -> u32 {
+        let mut r = [0u32; 3];
+        for (i, slot) in (0u32..).zip(r.iter_mut()) {
+            let x = x87::load(h.read(a + 4 * i));
+            let y = x87::load(h.read(b + 4 * i));
+            let a_wins = if max { y < x } else { y > x };
+            *slot = x87::store(if a_wins { x } else { y });
+        }
+        for (i, w) in (0u32..).zip(r) {
+            h.write(out + 4 * i, w);
+        }
+        out
+    }
+
+    const BASE: u32 = 0x1_0000;
+    const LEN: usize = 0x200;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn word(&mut self) -> u32 {
+            let r = self.next();
+            let v = (r >> 8) as u32;
+            match r % 10 {
+                0 => 0x8000_0000,
+                1 => 0,
+                2 => 0x7fa0_0001 | (v & 0x8000_0000),
+                3 => 0x7f80_0000 | (v & 0x8000_0000),
+                4 => 0x7fc0_0000 | (v & 0x803f_ffff),
+                5 => v & 0x807f_ffff,
+                // a few values, so that equal ones meet
+                _ => ((v % 5) as f32 - 2.0).to_bits(),
+            }
+        }
+        fn at(&mut self, near: Option<u32>) -> u32 {
+            if let (Some(n), 0..=2) = (near, self.next() % 6) {
+                let d = (self.next() % 33) as i64 - 16;
+                return (n as i64 + d).clamp(BASE as i64, (BASE as usize + LEN - 12) as i64) as u32;
+            }
+            let o = (self.next() as usize) % (LEN - 12);
+            BASE + if self.next() & 3 == 0 { o } else { o & !3 } as u32
+        }
+    }
+
+    #[test]
+    fn a_select_writes_what_it_wrote() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for step in 0..40_000 {
+            let mut a = VecMem::new(BASE, LEN);
+            for w in a.bytes.chunks_mut(4) {
+                w.copy_from_slice(&rng.word().to_le_bytes());
+            }
+            let mut b = a.clone();
+            let (pa, pb) = (rng.at(None), rng.at(None));
+            let out = rng.at(Some(pa));
+            let max = step % 2 == 0;
+            let ra = old(&mut a, out, pa, pb, max);
+            let rb = vec3_select(&mut b, out, pa, pb, max);
+            assert_eq!(ra, rb);
+            assert_eq!(
+                a.bytes, b.bytes,
+                "a {pa:#x}, b {pb:#x}, out {out:#x}, max {max}"
+            );
+        }
     }
 }

@@ -1416,9 +1416,7 @@ pub mod bridge {
             (0xc, 0x1770),
         ] {
             let dst: u32 = mem.read(rec(mem).wrapping_add(off));
-            for i in (0..n).step_by(4) {
-                mem.write(dst.wrapping_add(i), 0u32);
-            }
+            ffx_bridge::batch::zero_words(mem, dst, n);
             last = dst;
         }
         last

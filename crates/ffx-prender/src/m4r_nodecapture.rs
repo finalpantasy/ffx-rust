@@ -383,10 +383,7 @@ pub mod bridge {
         h.write(f.at(0x30), renderer.wrapping_add(0xa0));
         // the projection with depth 0..1, the camera's 4x4, their product
         let projection = f.at(0x18c);
-        for k in 0..16 {
-            let w: u32 = h.read(camera + 0x30 + 4 * k);
-            h.write(projection + 4 * k, w);
-        }
+        ffx_bridge::batch::copy_words::<16>(h, projection, camera + 0x30);
         let near = through_x87(h.read(camera + 0xb4));
         let far = through_x87(h.read(camera + 0xb8));
         h.call_sym(DEPTH_TO_ZERO_ONE, Conv::Cdecl, &[projection, near, far]);

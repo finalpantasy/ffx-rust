@@ -313,16 +313,14 @@ pub mod bridge {
     /// read first (`out` may be `m`), then `out[r][c] = m[c][r]`, each
     /// float through `fld`/`fstp` (a signalling NaN comes out quiet).
     pub fn transpose(m: &mut impl ffx_bridge::Mem, out: u32, src: u32) -> u32 {
-        let mut v = [0f32; 16];
-        for (i, x) in (0u32..).zip(v.iter_mut()) {
-            *x = m.read(src + 4 * i);
-        }
-        for r in 0..4u32 {
-            for c in 0..4u32 {
-                let x = v[(c * 4 + r) as usize];
-                m.write(out + 4 * (r * 4 + c), ffx_bridge::x87::round_trip(x));
+        let v: [u32; 16] = m.read(src);
+        let mut t = [0u32; 16];
+        for r in 0..4 {
+            for c in 0..4 {
+                t[r * 4 + c] = ffx_bridge::batch::rounded(v[c * 4 + r]);
             }
         }
+        m.write(out, t);
         out
     }
 }
@@ -442,3 +440,67 @@ pub const P5_PSHADOWSPLIT_ABSTRACT: ffx_prender::declare::Abstract =
         validation_buffer: 0x00ca_49d0,
         write_mask_buffer: 0x00ca_4ab0,
     };
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod transpose_tests {
+    use super::bridge::transpose;
+    use ffx_bridge::{Mem, VecMem, x87};
+
+    /// The transpose as it was, one float at a time.
+    fn old(m: &mut impl Mem, out: u32, src: u32) -> u32 {
+        let mut v = [0f32; 16];
+        for (i, x) in (0u32..).zip(v.iter_mut()) {
+            *x = m.read(src + 4 * i);
+        }
+        for r in 0..4u32 {
+            for c in 0..4u32 {
+                let x = v[(c * 4 + r) as usize];
+                m.write(out + 4 * (r * 4 + c), x87::round_trip(x));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_transpose_writes_what_it_wrote() {
+        const BASE: u32 = 0x1_0000;
+        const LEN: usize = 0x200;
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for step in 0..40_000 {
+            let mut a = VecMem::new(BASE, LEN);
+            for w in a.bytes.chunks_mut(4) {
+                let r = next();
+                let v = (r >> 8) as u32;
+                let bits = match r % 8 {
+                    0 => 0x8000_0000,
+                    1 => 0x7fa0_0001 | (v & 0x8000_0000),
+                    2 => 0x7f80_0000 | (v & 0x8000_0000),
+                    3 => 0x7fc0_0000 | (v & 0x803f_ffff),
+                    4 => v & 0x807f_ffff,
+                    _ => v,
+                };
+                w.copy_from_slice(&bits.to_le_bytes());
+            }
+            let mut b = a.clone();
+            let src = (BASE + (next() as usize % (LEN - 64)) as u32)
+                & !(if next() & 3 == 0 { 0 } else { 3 });
+            // the output over the input (or near it) now and then
+            let out = match next() % 4 {
+                0 => src,
+                1 => (src as i64 + (next() % 65) as i64 - 32)
+                    .clamp(BASE as i64, (BASE as usize + LEN - 64) as i64)
+                    as u32,
+                _ => (BASE + (next() as usize % (LEN - 64)) as u32) & !3,
+            };
+            assert_eq!(old(&mut a, out, src), transpose(&mut b, out, src));
+            assert_eq!(a.bytes, b.bytes, "src {src:#x}, out {out:#x}, step {step}");
+        }
+    }
+}

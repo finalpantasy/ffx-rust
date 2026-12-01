@@ -42,14 +42,14 @@ pub mod bridge {
         load, mul, store, sub,
     };
 
-    fn vec3(m: &impl Mem, p: u32) -> [f64; 3] {
-        [load(m.read(p)), load(m.read(p + 4)), load(m.read(p + 8))]
+    /// Three floats as loaded (one read of the three words).
+    pub(super) fn vec3(m: &impl Mem, p: u32) -> [f64; 3] {
+        m.read::<[u32; 3]>(p).map(load)
     }
 
-    fn put3(m: &mut impl Mem, p: u32, v: [f64; 3]) {
-        for (i, x) in (0u32..).zip(v) {
-            m.write(p + 4 * i, store(x));
-        }
+    /// Three floats stored (one write of the three words).
+    pub(super) fn put3(m: &mut impl Mem, p: u32, v: [f64; 3]) {
+        m.write(p, v.map(store));
     }
 
     /// `PMatrix4_lookAt(m; p, q, u)` (`0x00451c30`, thiscall, `ret 0xc`)
@@ -124,7 +124,12 @@ pub mod bridge {
     /// `out` is written. `eax`: `out` is not what the original leaves
     /// (its last load is `out`'s pointer): the shim returns it.
     pub fn transform3_inverse(m: &mut impl Mem, out: u32, src: u32) -> u32 {
-        let x = |i: u32| load(m.read(src + 4 * i));
+        // the original reads each word where it uses it and writes nothing
+        // until the end: the rotation's words and the translation's, one
+        // read (the three it never reads sit between them)
+        let words: [u32; 15] = m.read(src);
+        let xs = words.map(load);
+        let x = |i: u32| xs[i as usize];
         let cof = |a: u32, b: u32, c: u32, d: u32| f32s(sub(mul(x(a), x(b)), mul(x(c), x(d))));
         let v1 = cof(10, 5, 6, 9);
         let v2 = cof(6, 8, 10, 4);
@@ -175,5 +180,154 @@ pub mod bridge {
         let inv = h.call_sym(TRANSFORM3_INVERSE, Conv::Cdecl, &[frame, copy]);
         h.call_sym(SET_AFFINE, Conv::Thiscall(out), &[inv]);
         out
+    }
+}
+
+/// The affine inverse as it was before it read `m` in one block and wrote
+/// each row in one, for [`tests`] to compare against.
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod old {
+    use super::{add, div, f32s, load, mul, store, sub};
+    use ffx_bridge::Mem;
+
+    fn put3(m: &mut impl Mem, p: u32, v: [f64; 3]) {
+        for (i, x) in (0u32..).zip(v) {
+            m.write(p + 4 * i, store(x));
+        }
+    }
+
+    pub fn vec3(m: &impl Mem, p: u32) -> [f64; 3] {
+        [load(m.read(p)), load(m.read(p + 4)), load(m.read(p + 8))]
+    }
+
+    pub fn vec3_put3(m: &mut impl Mem, from: u32, to: u32) {
+        let v = vec3(m, from);
+        put3(m, to, v);
+    }
+
+    pub fn transform3_inverse(m: &mut impl Mem, out: u32, src: u32) -> u32 {
+        let x = |i: u32| load(m.read(src + 4 * i));
+        let cof = |a: u32, b: u32, c: u32, d: u32| f32s(sub(mul(x(a), x(b)), mul(x(c), x(d))));
+        let v1 = cof(10, 5, 6, 9);
+        let v2 = cof(6, 8, 10, 4);
+        let v3 = cof(9, 4, 8, 5);
+        let v4 = cof(2, 9, 10, 1);
+        let v5 = cof(10, 0, 2, 8);
+        let v6 = cof(1, 8, 0, 9);
+        let v7 = cof(6, 1, 2, 5);
+        let v8 = cof(2, 4, 6, 0);
+        let v9 = cof(5, 0, 4, 1);
+        let d1 = f32s(mul(x(8), v7));
+        let d2 = f32s(add(mul(x(9), v8), d1));
+        let d3 = f32s(add(mul(x(10), v9), d2));
+        let inv = f32s(div(1.0, d3));
+        let rows = [
+            [f32s(mul(v1, inv)), f32s(mul(v4, inv)), f32s(mul(v7, inv))],
+            [f32s(mul(v2, inv)), f32s(mul(v5, inv)), f32s(mul(v8, inv))],
+            [f32s(mul(v3, inv)), f32s(mul(v6, inv)), f32s(mul(inv, v9))],
+        ];
+        let mut tr = [0f64; 3];
+        for (k, t) in tr.iter_mut().enumerate() {
+            let a = f32s(mul(x(12), rows[0][k]));
+            let b = f32s(mul(x(13), rows[1][k]));
+            let s = f32s(add(b, a));
+            let c = f32s(mul(x(14), rows[2][k]));
+            *t = f32s(add(c, s));
+        }
+        for (r, row) in (0u32..).zip(rows) {
+            put3(m, out + 0x10 * r, row);
+        }
+        put3(m, out + 0x30, [-tr[0], -tr[1], -tr[2]]);
+        out
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod tests {
+    use super::{bridge, old};
+    use ffx_bridge::VecMem;
+
+    const BASE: u32 = 0x1_0000;
+    const LEN: usize = 0x400;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        /// A float's bits: mostly small values, with signed zero,
+        /// signalling and quiet NaNs, denormals, infinities and huge ones.
+        fn float(&mut self) -> u32 {
+            let r = self.next();
+            let v = (r >> 8) as u32;
+            match r % 14 {
+                0 => 0x8000_0000,
+                1 => 0x0000_0000,
+                2 => 0x7fa0_0001 | (v & 0x8000_0000),
+                3 => v & 0x807f_ffff,
+                4 => 0x7f80_0000 | (v & 0x8000_0000),
+                5 => 0x7f7f_ffff,
+                6 => 0x7fc0_0000 | (v & 0x803f_ffff),
+                7 => v,
+                _ => (((v % 4001) as f32 - 2000.0) / 100.0).to_bits(),
+            }
+        }
+    }
+
+    fn memory(rng: &mut Rng) -> VecMem {
+        let mut m = VecMem::new(BASE, LEN);
+        for w in m.bytes.chunks_mut(4) {
+            w.copy_from_slice(&rng.float().to_le_bytes());
+        }
+        m
+    }
+
+    /// A place for `span` bytes: aligned mostly, near the other one often.
+    fn place(rng: &mut Rng, span: usize, near: Option<u32>) -> u32 {
+        if let (Some(n), 0..=3) = (near, rng.next() % 8) {
+            let d = (rng.next() % 129) as i64 - 64;
+            let at = (n as i64 + d).clamp(BASE as i64, (BASE as usize + LEN - span) as i64);
+            return at as u32;
+        }
+        let o = (rng.next() as usize) % (LEN - span);
+        BASE + if rng.next() & 3 == 0 { o } else { o & !3 } as u32
+    }
+
+    #[test]
+    fn transform3_inverse_writes_what_it_wrote() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for step in 0..20_000 {
+            let mut a = memory(&mut rng);
+            let mut b = a.clone();
+            let src = place(&mut rng, 64, None);
+            // the output over the input now and then
+            let out = place(&mut rng, 64, Some(src));
+            let ra = old::transform3_inverse(&mut a, out, src);
+            let rb = bridge::transform3_inverse(&mut b, out, src);
+            assert_eq!(ra, rb);
+            assert_eq!(a.bytes, b.bytes, "m {src:#x}, out {out:#x}, step {step}");
+        }
+    }
+
+    #[test]
+    fn a_vector_is_read_and_stored_as_three_words() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for step in 0..20_000 {
+            let mut a = memory(&mut rng);
+            let mut b = a.clone();
+            let from = place(&mut rng, 12, None);
+            let to = place(&mut rng, 12, Some(from));
+            old::vec3_put3(&mut a, from, to);
+            let v = bridge::vec3(&b, from);
+            let o = old::vec3(&b, from);
+            assert_eq!(v.map(f64::to_bits), o.map(f64::to_bits));
+            bridge::put3(&mut b, to, v);
+            assert_eq!(a.bytes, b.bytes, "from {from:#x}, to {to:#x}, step {step}");
+        }
     }
 }

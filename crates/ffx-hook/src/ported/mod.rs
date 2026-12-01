@@ -615,18 +615,14 @@ pub(crate) fn wrapper_port_on(name: &str) -> bool {
 #[cfg(not(ffx_host))]
 fn mem() -> RawMem {
     #[allow(clippy::cast_possible_truncation)] // 32-bit process
-    RawMem {
-        image: crate::GAME_BASE.load(std::sync::atomic::Ordering::Acquire) as u32,
-    }
+    RawMem::new(crate::GAME_BASE.load(std::sync::atomic::Ordering::Acquire) as u32)
 }
 
 /// The game's memory, for the bridges: the arena (`FFX.exe` at its
 /// preferred base).
 #[cfg(ffx_host)]
 fn mem() -> RawMem {
-    RawMem {
-        image: ffx_bridge::IMAGE_BASE,
-    }
+    RawMem::new(ffx_bridge::IMAGE_BASE)
 }
 
 /// The address an import slot of `FFX.exe` holds (the slot's `ffx.sym`

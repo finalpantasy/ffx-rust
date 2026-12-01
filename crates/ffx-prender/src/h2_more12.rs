@@ -3,7 +3,7 @@
 //! buffers' layout of a stream set (`0x0058c0d0`), and the mesh
 //! instance's skinning matrices (`0x004f98b0`).
 
-use ffx_bridge::{Mem, x87};
+use ffx_bridge::Mem;
 use ffx_graphic::host::{Conv, Host};
 
 use crate::declare::{
@@ -78,7 +78,7 @@ pub mod bridge {
         ATEXIT, COMPUTE_JOINT_MATRICES, Conv, DATA_MEMBER_CTOR, Host, M_COUNT, MAPPING_CTOR,
         MAPPING_DTOR, MARK_SLOT, MATRIX_MUL, MEMBER_ARRAY_CTOR, MEMBER_HANDLER, Mem,
         NEW_CONSTANT_BUFFER, PHYRE_FREE, REGISTER_TYPE, RESIZE_BLOCK, RESIZE_U32_ARRAY, RING_NEXT,
-        SKIN_STACK_MATRICES, TRANSPOSE, TYPE_UINT, align16, sharray, sharray_data, x87,
+        SKIN_STACK_MATRICES, TRANSPOSE, TYPE_UINT, align16, sharray, sharray_data,
     };
 
     /// `atexit(f)` of the image function `f`.
@@ -451,10 +451,7 @@ pub mod bridge {
                     let a = (joint << 6).wrapping_add(base);
                     let p = h.call_sym(MATRIX_MUL, Conv::Thiscall(a), &[product, b]);
                     let t = h.call_sym(TRANSPOSE, Conv::Cdecl, &[transposed, p]);
-                    for w in 0..16 {
-                        let v: u32 = h.read(t + 4 * w);
-                        h.write(to.wrapping_add(k * 0x40 + 4 * w), x87::store(x87::load(v)));
-                    }
+                    ffx_bridge::batch::copy_rounded::<16>(h, to.wrapping_add(k * 0x40), t);
                 }
             }
             let buffer: u32 = h.read(h.read::<u32>(this + 0x74).wrapping_add(i * 4));
