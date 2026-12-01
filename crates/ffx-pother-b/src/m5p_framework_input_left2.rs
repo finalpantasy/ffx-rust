@@ -1012,6 +1012,23 @@ pub mod bridge {
         }
     }
 
+    /// A motor's `XINPUT_VIBRATION` word from its strength byte (`+0x58`,
+    /// `+0x59`) and the scale at `0x00b170d8` (65535.0). The original keeps
+    /// the low word of `byte * scale`, i.e. `-byte` mod 65536 (65535 is
+    /// -1), so the motor gets 0xff01 for 255 and 0 for 0: wrapped, not
+    /// graded. `fix` (`rumble-graded`): `byte * scale / 255` maps 0..=255
+    /// onto 0..=65535 (exact: 65535 = 255 * 257), so full strength is full
+    /// motor speed and the steps stay in order.
+    #[must_use]
+    pub fn motor_word(byte: u8, scale: f64, fix: bool) -> u16 {
+        let v = f64::from(byte);
+        let x = if fix { v * scale / 255.0 } else { v * scale };
+        #[allow(clippy::cast_possible_truncation)] // the low word
+        {
+            fistp_trunc(x) as u16
+        }
+    }
+
     /// An axis as the pad keeps it: the stick's signed 16 bits divided by
     /// 128 (toward zero).
     fn axis(raw: u16) -> u32 {
@@ -1028,6 +1045,12 @@ pub mod bridge {
     /// `+0x59`) times the scale at `0x00b170d8` (truncated) is set, the
     /// state kept at `+0x3b4..+0x3c0`, and the mappings updated.
     pub fn xinput_pad_update(h: &mut impl Host, this: u32, frame: u32) {
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::RumbleGraded);
+        xinput_pad_update_with(h, this, frame, fix);
+    }
+
+    /// [`xinput_pad_update`] with the `rumble-graded` fix as `fix`.
+    pub fn xinput_pad_update_with(h: &mut impl Host, this: u32, frame: u32, fix: bool) {
         let state = frame + 0x10;
         for i in 0..4 {
             h.write(state + 4 * i, 0u32);
@@ -1072,9 +1095,7 @@ pub mod bridge {
         let scale = f64::from_bits(h.read(h.rebase(XINPUT[5])));
         h.write(frame, 0u32);
         for (i, motor) in [0x58u32, 0x59].into_iter().enumerate() {
-            let v = f64::from(h.read::<u8>(this + motor));
-            #[allow(clippy::cast_possible_truncation)] // the low word
-            let w = fistp_trunc(v * scale) as u16;
+            let w = motor_word(h.read::<u8>(this + motor), scale, fix);
             h.write(frame + 2 * i as u32, w);
         }
         let pad: u32 = h.read(this + 0x3b0);
@@ -2128,5 +2149,34 @@ pub mod bridge {
         let msg = h.rebase(unmapped);
         h.call_sym(PRINTF, Conv::Cdecl, &[1, msg, name]);
         set
+    }
+}
+
+#[cfg(test)]
+mod rumble_tests {
+    use super::bridge::motor_word;
+
+    /// Without the fix: the low word of `byte * 65535`, today's wrapped
+    /// result (255 gives 0xff01, 1 gives 0xffff, 2 gives 0xfffe).
+    #[test]
+    fn motor_word_original_wraps() {
+        assert_eq!(motor_word(0, 65535.0, false), 0);
+        assert_eq!(motor_word(1, 65535.0, false), 0xffff);
+        assert_eq!(motor_word(2, 65535.0, false), 0xfffe);
+        assert_eq!(motor_word(255, 65535.0, false), 0xff01);
+    }
+
+    /// With `rumble-graded`: the strength byte 0..=255 maps linearly onto
+    /// 0..=65535 (`byte * 257`), full strength is 0xffff, never decreasing.
+    #[test]
+    fn motor_word_fixed_is_graded() {
+        let mut last = 0;
+        for b in 0..=255u8 {
+            let w = motor_word(b, 65535.0, true);
+            assert_eq!(u32::from(w), u32::from(b) * 257);
+            assert!(w >= last);
+            last = w;
+        }
+        assert_eq!(motor_word(255, 65535.0, true), 0xffff);
     }
 }
