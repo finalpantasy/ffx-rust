@@ -134,22 +134,33 @@ pub struct Sound {
     stream: Option<cpal::Stream>,
 }
 
+fn output_enabled(output: &str, harness: bool) -> bool {
+    output != "0" && (!harness || output == "1")
+}
+
 impl Sound {
-    /// The default output device's stream (silent without one).
+    /// The default output stream, disabled by `FFX_RUST_AUDIO_OUT=0` or
+    /// by the harness unless it explicitly asks for output.
     #[must_use]
     pub fn new() -> Self {
         let mix = Arc::new(Mutex::new(Mix::default()));
         let music_volume = Arc::new(AtomicU32::new(volume_bits(1.0)));
         let effect_volume = Arc::new(AtomicU32::new(volume_bits(1.0)));
         let effect_playing = Arc::new(AtomicBool::new(false));
-        let stream = open(
-            mix.clone(),
-            music_volume.clone(),
-            effect_volume.clone(),
-            effect_playing.clone(),
-        )
-        .map_err(|e| eprintln!("ffx-rust-launcher: no sound: {e}"))
-        .ok();
+        let output = std::env::var("FFX_RUST_AUDIO_OUT").unwrap_or_default();
+        let harness = std::env::var_os("FFX_HARNESS").is_some_and(|port| !port.is_empty());
+        let stream = if output_enabled(&output, harness) {
+            open(
+                mix.clone(),
+                music_volume.clone(),
+                effect_volume.clone(),
+                effect_playing.clone(),
+            )
+            .map_err(|e| eprintln!("ffx-rust-launcher: no sound: {e}"))
+            .ok()
+        } else {
+            None
+        };
         Self {
             mix,
             music_volume,
@@ -314,6 +325,15 @@ fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_audio_is_opt_in_for_the_harness() {
+        assert!(output_enabled("", false));
+        assert!(!output_enabled("0", false));
+        assert!(!output_enabled("", true));
+        assert!(!output_enabled("0", true));
+        assert!(output_enabled("1", true));
+    }
 
     fn vag(blocks: &[[u8; 16]]) -> Vec<u8> {
         let mut b = b"VAGp".to_vec();
