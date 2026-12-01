@@ -143,6 +143,15 @@ elif [[ $dry == 0 ]]; then
         "--remap-path-prefix=$(native_path "${RUSTUP_HOME:-$HOME/.rustup}")=rustup"
         "--remap-path-prefix=$(native_path "$repo")=ffx-rust")
     export CARGO_TARGET_DIR="$repo/target/package"
+    if [[ ",$features," == *,xr,* && $windows == 0 ]]; then
+        # the OpenXR loader built in (CMake) would keep its install folder
+        # (this machine's build path) as the folder it looks in for runtime
+        # manifests: /etc, as a system's loader has it
+        tc="$repo/target/package/openxr-sysconfdir.cmake"
+        mkdir -p "$(dirname "$tc")"
+        printf 'set(CMAKE_INSTALL_SYSCONFDIR "/etc" CACHE PATH "" FORCE)\n' > "$tc"
+        export CMAKE_TOOLCHAIN_FILE="$tc"
+    fi
     if [[ "$host" == "$target" ]]; then
         # a native build (the workflow's runners); the flags as one
         # unit-separated list, so no path is split at a space
