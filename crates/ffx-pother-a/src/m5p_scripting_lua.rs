@@ -59,7 +59,7 @@ pub struct Accessor {
 }
 
 /// The pointer accessors.
-pub const ACCESSORS: [Accessor; 7] = [
+pub const ACCESSORS: [Accessor; 8] = [
     Accessor {
         addr: 0x0043_5650,
         class: 0x00c9_02e8,
@@ -101,6 +101,14 @@ pub const ACCESSORS: [Accessor; 7] = [
         class: 0x00ca_fb70,
         function: 0x00b2_d7f0,
         adjust: 4,
+    },
+    // `PObjectAccessor<POccluderGeometryObject *>::Get`, 221 bytes like its
+    // siblings; the slot-5 `OccluderDescriptor_get_00a424b0` calls it.
+    Accessor {
+        addr: 0x00a4_12b0,
+        class: 0x01a8_5990,
+        function: 0x00b7_aca8,
+        adjust: 0,
     },
 ];
 

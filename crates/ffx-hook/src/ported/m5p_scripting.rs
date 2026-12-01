@@ -626,6 +626,10 @@ ported! {
     Phyre_PScripting_PScriptAccessors_PObjectAccessor_Phyre_PEntity__Get @ 0x0044_f7f0 => extern "C" fn s_0044f7f0(l: u32) -> u32 {
         lua::entity_get(&mut mem(), l)
     }
+    /// `Phyre_PScripting_PScriptAccessors_PObjectAccessor_Phyre_POccluderGeometry_POccluderGeometryObject__Get`.
+    Phyre_PScripting_PScriptAccessors_PObjectAccessor_Phyre_POccluderGeometry_POccluderGeometryObject__Get @ 0x00a4_12b0 => extern "C" fn s_00a412b0(l: u32) -> u32 {
+        lua::accessor_get(&mut mem(), &lb::ACCESSORS[7], l)
+    }
     /// `Phyre_PScripting_Vector_length3_00573160`.
     Phyre_PScripting_Vector_length3_00573160 @ 0x0057_3160 => extern "C" fn s_00573160(l: u32) -> u32 {
         lua::vector_length(&mut mem(), l, 3, true)
