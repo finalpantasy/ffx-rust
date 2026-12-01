@@ -235,7 +235,7 @@ internal sealed unsafe class FrameHooks {
 
     private void Fail(string where, string why) {
         if (Interlocked.Exchange(ref _failed, 1) != 0) return;
-        _pcMenuInputEdges.Reset();
+        if (OnGameThread) _pcMenuInputEdges.Reset();
         _log.Error($"{where} failed; the mod passes everything through to the game from now on: {why}");
         Status = $"stopped: {where} failed (see the log)";
         try {
@@ -402,6 +402,10 @@ internal sealed unsafe class FrameHooks {
     }
 
     private void h_pc_menu_input_poll(ref Call call) {
+        if (!OnGameThread) {
+            call.Next();
+            return;
+        }
         bool enabled = !Failed && _settings().Enabled;
         bool scoped = _pcMenuInputEdges.BeginPoll(Ffx.U32(0x00ce72e8), Ffx.U32(0x0133c930) != 0, enabled);
         try {
@@ -415,7 +419,7 @@ internal sealed unsafe class FrameHooks {
 
     private void h_pc_menu_input_press(ref Call call) {
         call.Next();
-        if (!_pcMenuInputEdges.InPoll || call.Caller != 0x006ef320 || call.Words < 1) return;
+        if (!OnGameThread || !_pcMenuInputEdges.InPoll || call.Caller != 0x006ef320 || call.Words < 1) return;
         // The cdecl wrapper's first stack word is its mask. Preserve the
         // complete original result unless a saved edge changes false to true.
         bool native = (call.Eax & 0xff) != 0;
