@@ -30,10 +30,11 @@
 mod cpu;
 #[cfg(all(test, not(feature = "dev-unicorn")))]
 mod fastpath_tests;
+mod hits;
 pub mod seh;
 pub mod spot;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
@@ -44,6 +45,7 @@ use unicorn_engine::{Arch, HookType, MemType, Mode, Prot, Unicorn};
 
 use cpu::Cpu;
 pub(crate) use cpu::RegisterX86;
+pub use hits::{ImportHits, ImportNames};
 
 use crate::arena::{Arena, ArenaMem, PAGE};
 use crate::dll::Dll;
@@ -157,7 +159,7 @@ pub struct Stats {
     /// every call, so a fast map: sort for a listing).
     pub ports: crate::table::PortHits,
     /// Import calls by name.
-    pub imports: BTreeMap<String, u64>,
+    pub imports: ImportHits,
     /// Unstubbed imports, in the order first called.
     pub missing_imports: Vec<String>,
     /// Calls from Rust into Unicorn.
@@ -193,7 +195,7 @@ impl Stats {
             self.ports.add(*k, *v);
         }
         for (k, v) in &o.imports {
-            *self.imports.entry(k.clone()).or_default() += v;
+            self.imports.add(k, *v);
         }
         for m in &o.missing_imports {
             if !self.missing_imports.contains(m) {
@@ -298,6 +300,25 @@ pub struct Trap {
     pub words: usize,
 }
 
+/// What the call path needs of one bound import ([`Shared::import_fast`]).
+#[derive(Debug, Clone, Copy)]
+struct ImportFast {
+    /// Its Rust side, `None` when unstubbed.
+    run: Option<ImportFn>,
+    /// `RaiseException`: the call starts a dispatch.
+    raise: bool,
+}
+
+/// Where a call to an address that is no port's goes
+/// ([`Exec::resolved`]).
+#[derive(Debug, Clone, Copy)]
+enum Resolved {
+    /// A port's address, behind thunks (`to`).
+    Port { to: u32, entry: Entry, id: u32 },
+    /// An import's stub (`to`), index `i`.
+    Import { to: u32, i: usize },
+}
+
 /// What every game thread shares.
 pub struct Shared {
     arena: Arc<Arena>,
@@ -308,6 +329,11 @@ pub struct Shared {
     /// The table's dense port numbers, for each thread's call counts.
     port_ids: Arc<crate::table::PortIds>,
     imports: Imports,
+    /// What a call of each import needs, by import index (the call path
+    /// reads this, not [`Imports::bound`]'s hash map and the name).
+    import_fast: Vec<ImportFast>,
+    /// The imports' names by index, for each thread's call counts.
+    import_names: Arc<ImportNames>,
     /// Import stub address → index into `imports`' bound list.
     stubs: crate::table::AddrMap<usize>,
     /// Every import of `FFX.exe` and the DLLs: `DLL!name` (`(from X)` for a
@@ -475,6 +501,8 @@ impl Shared {
             port_ids: table.port_ids(),
             table,
             imports: Imports::new(),
+            import_fast: Vec::new(),
+            import_names: Arc::default(),
             stubs: crate::table::AddrMap::default(),
             routes: Vec::new(),
             heap: Mutex::new(heap),
@@ -534,6 +562,7 @@ impl Shared {
             }
         }
         s.mark_x87();
+        s.index_imports();
         let s = Arc::new(s);
         let weak = Arc::downgrade(&s);
         std::thread::Builder::new()
@@ -541,6 +570,26 @@ impl Shared {
             .spawn(move || watchdog(&weak))
             .map_err(Error::Io)?;
         Ok(s)
+    }
+
+    /// [`Shared::import_fast`] and [`Shared::import_names`] from what
+    /// is bound.
+    fn index_imports(&mut self) {
+        let n = self.stubs.values().map(|&i| i + 1).max().unwrap_or(0);
+        let bound: Vec<_> = (0..n).map(|i| self.imports.bound(i)).collect();
+        self.import_fast = bound
+            .iter()
+            .map(|b| ImportFast {
+                run: b.and_then(|b| b.run),
+                raise: b.is_some_and(|b| b.name.ends_with("!RaiseException")),
+            })
+            .collect();
+        self.import_names = Arc::new(ImportNames::new(
+            bound
+                .iter()
+                .map(|b| b.map(|b| b.name.clone()).unwrap_or_default())
+                .collect(),
+        ));
     }
 
     /// Copies each wrapped original's prologue (`Table::wrap`) into a
@@ -1507,6 +1556,10 @@ pub struct Exec {
     /// the copy of the arguments that carries `slots` (no allocation per
     /// call).
     spare_words: Vec<Vec<u32>>,
+    /// Where the calls to addresses behind thunks went, once resolved
+    /// ([`Exec::call_in`]): the same answer every time, as the table,
+    /// the thunks and the import stubs are fixed once the run starts.
+    resolved: crate::table::AddrMap<Resolved>,
     /// The call path as it was before the fast paths (`fastpath_tests`
     /// run both and compare).
     #[cfg(test)]
@@ -1594,6 +1647,7 @@ impl Exec {
         let uc = Cpu::new(State::default());
 
         let port_ids = Arc::clone(&shared.port_ids);
+        let import_names = Arc::clone(&shared.import_names);
         let mut exec = Self {
             uc,
             shared,
@@ -1611,6 +1665,7 @@ impl Exec {
             stopped: None,
             stats: Stats {
                 ports: crate::table::PortHits::new(port_ids),
+                imports: ImportHits::new(import_names),
                 ..Stats::default()
             },
             trace: Vec::new(),
@@ -1621,6 +1676,7 @@ impl Exec {
             frames: Vec::new(),
             slots_error: None,
             spare_words: Vec::new(),
+            resolved: crate::table::AddrMap::default(),
             #[cfg(test)]
             reference: false,
             #[cfg(feature = "dev-unicorn")]
@@ -2039,15 +2095,9 @@ impl Exec {
         }
         self.spot.count(spot::Count::Call, 1);
         // a port's address first: one lookup for the common case (m5-perf1)
-        let (addr, port) = match self.shared.table.get_numbered(addr) {
-            Some((&e, id)) => (addr, Some((e, id))),
-            None => {
-                let to = self.shared.resolve_call(addr);
-                (
-                    to,
-                    self.shared.table.get_numbered(to).map(|(&e, id)| (e, id)),
-                )
-            }
+        let (addr, port, stub) = match self.shared.table.get_numbered(addr) {
+            Some((&e, id)) => (addr, Some((e, id)), None),
+            None => self.resolve(addr),
         };
         let esp_read = self.reg(RegisterX86::ESP);
         let esp = esp_read.as_ref().copied().unwrap_or(0);
@@ -2068,12 +2118,8 @@ impl Exec {
             } else {
                 Ok(ret)
             }
-        } else if let Some(&i) = self.shared.stubs.get(&addr) {
-            let raise = self
-                .shared
-                .imports
-                .bound(i)
-                .is_some_and(|b| b.name.ends_with("!RaiseException"));
+        } else if let Some(i) = stub {
+            let raise = self.shared.import_fast.get(i).is_some_and(|f| f.raise);
             self.spot.count(spot::Count::Import, 1);
             self.spot.enter(
                 spot::Kind::Import,
@@ -2152,6 +2198,42 @@ impl Exec {
             }
             r => r,
         }
+    }
+
+    /// Where a call to `addr` (no port's address) goes: the address after
+    /// its thunks, the port there and its number, or the import stub's
+    /// index. The first call of an address works it out
+    /// ([`Shared::resolve_call`], the table and the stubs); the later ones
+    /// read it back.
+    fn resolve(&mut self, addr: u32) -> (u32, Option<(Entry, u32)>, Option<usize>) {
+        #[cfg(test)]
+        let cached = !self.reference;
+        #[cfg(not(test))]
+        let cached = true;
+        if cached && let Some(&r) = self.resolved.get(&addr) {
+            return match r {
+                Resolved::Port { to, entry, id } => (to, Some((entry, id)), None),
+                Resolved::Import { to, i } => (to, None, Some(i)),
+            };
+        }
+        let to = self.shared.resolve_call(addr);
+        let port = self.shared.table.get_numbered(to).map(|(&e, id)| (e, id));
+        let stub = if port.is_some() {
+            None
+        } else {
+            self.shared.stubs.get(&to).copied()
+        };
+        // (only these two are fixed: a trap is placed later, a leaf is
+        // read from memory)
+        let found = match (port, stub) {
+            (Some((entry, id)), _) => Some(Resolved::Port { to, entry, id }),
+            (None, Some(i)) => Some(Resolved::Import { to, i }),
+            _ => None,
+        };
+        if cached && let Some(r) = found {
+            self.resolved.insert(addr, r);
+        }
+        (to, port, stub)
     }
 
     /// Calls the original a wrapping port replaced (`Table::wrap`): the
@@ -3151,18 +3233,42 @@ impl Exec {
     }
 
     fn run_import(&mut self, i: usize, args: &Args) -> Result<Ret> {
-        // (no clone of the binding and no new name string per call: the
-        // C runtime's memcpy alone is called millions of times; m5-perf1)
+        // (no clone of the binding, no name and no hash lookup per call:
+        // the C runtime's memcpy alone is called millions of times;
+        // m5-perf1)
+        #[cfg(test)]
+        if self.reference {
+            return self.run_import_reference(i, args);
+        }
+        let Some(fast) = self.shared.import_fast.get(i) else {
+            return Err(Error::Interrupt(3, 0));
+        };
+        let run = fast.run;
+        self.stats.imports.hit(i);
+        if self.shared.any_stop_at.load(Ordering::Acquire)
+            && let Some(b) = self.shared.imports.bound(i)
+            && self
+                .shared
+                .stop_at
+                .read()
+                .is_ok_and(|s| s.contains(&b.name))
+        {
+            let name = b.name.clone();
+            self.end(Stop::Milestone(name));
+            return Err(Error::Stopped);
+        }
+        self.run_bound(i, run, args)
+    }
+
+    /// [`Exec::run_import`] as it was before the call path's tables: the
+    /// binding from the hash map, the count by name.
+    #[cfg(test)]
+    fn run_import_reference(&mut self, i: usize, args: &Args) -> Result<Ret> {
         let Some(b) = self.shared.imports.bound(i) else {
             return Err(Error::Interrupt(3, 0));
         };
         let run = b.run;
-        match self.stats.imports.get_mut(b.name.as_str()) {
-            Some(n) => *n += 1,
-            None => {
-                self.stats.imports.insert(b.name.clone(), 1);
-            }
-        }
+        self.stats.imports.add(&b.name, 1);
         if self.shared.any_stop_at.load(Ordering::Acquire)
             && self
                 .shared
@@ -3174,6 +3280,11 @@ impl Exec {
             self.end(Stop::Milestone(name));
             return Err(Error::Stopped);
         }
+        self.run_bound(i, run, args)
+    }
+
+    /// Runs import `i`'s Rust side `run` (`None`: it has none).
+    fn run_bound(&mut self, i: usize, run: Option<ImportFn>, args: &Args) -> Result<Ret> {
         match run {
             Some(f) => {
                 let ret = f(self, args);

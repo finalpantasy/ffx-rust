@@ -485,6 +485,9 @@ mod diff {
     const LEAF_AT: u32 = TEXT + 0x500;
     const MEM_CASE: u32 = TEXT + 0x510;
     const SLOTS_NEST: u32 = TEXT + 0x520;
+    /// `jmp [IAT]` (an import thunk) and `jmp PLAIN`.
+    const THUNK_IMP: u32 = TEXT + 0x540;
+    const THUNK_JMP: u32 = TEXT + 0x550;
     /// Where the ports write (the data section).
     const OUT: u32 = DATA + 0x400;
     const TEXT_BUF: u32 = DATA + 0x800;
@@ -955,6 +958,12 @@ mod diff {
             // `mov eax, ecx; ret`: a one-instruction leaf
             e.arena().fill(LEAF_AT, &[0x8b, 0xc1, 0xc3]);
             e.arena().fill(FORMAT, b"%d %x %08X.\0");
+            let mut thunk = vec![0xff, 0x25];
+            thunk.extend_from_slice(&IAT.to_le_bytes());
+            e.arena().fill(THUNK_IMP, &thunk);
+            let mut jmp = vec![0xe9];
+            jmp.extend_from_slice(&PLAIN.wrapping_sub(THUNK_JMP + 5).to_le_bytes());
+            e.arena().fill(THUNK_JMP, &jmp);
             e
         };
         [make(false), make(true)]
@@ -1114,6 +1123,39 @@ mod diff {
         let text = &s.image[(TEXT_BUF - IMAGE) as usize..][..17];
         assert_eq!(text, b"42 beef 00001234.");
         assert_eq!(r.unwrap().eax, 17);
+    }
+
+    /// Calls through an import thunk and through a jump thunk, the first
+    /// time (resolved) and the later ones (read back from the executor's
+    /// cache), against the reference, which resolves every time.
+    #[test]
+    fn thunked_calls_match_the_reference() {
+        let mut pair = pair();
+        for round in 0..4u32 {
+            for n in [3u32, 0x8000_0001] {
+                let _ = same(&mut pair, "thunk to SetLastError", |e| {
+                    e.call(THUNK_IMP, Conv::Stdcall, &args(0, 0, vec![n ^ round]))
+                });
+                let (r, ..) = same(&mut pair, "GetLastError", |e| {
+                    let get = import_stub(e, 1);
+                    e.call(get, Conv::Stdcall, &args(0, 0, Vec::new()))
+                });
+                assert_eq!(r.unwrap().eax, n ^ round);
+                let (r, seen, _) = same(&mut pair, "thunk to plain", |e| {
+                    e.call(THUNK_JMP, Conv::Cdecl, &args(0, 0, vec![n, round]))
+                });
+                assert!(r.is_ok());
+                assert!(!seen.is_empty());
+            }
+        }
+        // the stub itself and the thunk's target, called directly
+        let _ = same(&mut pair, "plain", |e| {
+            e.call(PLAIN, Conv::Cdecl, &args(0, 0, vec![1, 2]))
+        });
+        // the fast pair cached the thunked ones
+        assert!(pair[0].resolved.contains_key(&THUNK_IMP));
+        assert!(pair[0].resolved.contains_key(&THUNK_JMP));
+        assert!(pair[1].resolved.is_empty());
     }
 
     #[test]
