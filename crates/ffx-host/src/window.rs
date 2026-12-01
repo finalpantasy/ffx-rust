@@ -405,7 +405,11 @@ fn get_window_long_a(_: &mut Exec, args: &Args) -> Ret {
 /// The platform asks Windows for the real window; the game gets a handle
 /// either way.
 pub(crate) fn register_device_notification(e: &mut Exec, args: &Args) -> Ret {
-    platform::get().register_device_notification(a(args, 0));
+    // not for a harness game in background mode or with `FFX_HOST_INPUT=0`:
+    // no real device reaches it, and no arrival may change a replay
+    if crate::input::real() {
+        platform::get().register_device_notification(a(args, 0));
+    }
     Ret::eax(e.new_handle())
 }
 
