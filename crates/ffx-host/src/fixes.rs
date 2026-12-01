@@ -39,7 +39,8 @@ pub struct Resolved {
 /// `bits` with the fixes `text` (a settings file) names set to its values.
 /// A value that is no boolean leaves the fix as it was (the default).
 fn apply_file(mut bits: u64, text: &str, what: &str, warnings: &mut Vec<String>) -> u64 {
-    let values = ffx_mod_settings::values(text);
+    // a byte order mark (Notepad's) would hide the first table's header
+    let values = ffx_mod_settings::values(text.trim_start_matches('\u{feff}'));
     for f in Fix::ALL {
         match values.get(&(TABLE.to_owned(), f.id().to_owned())) {
             Some(Value::Bool(true)) => bits |= f.bit(),
@@ -91,7 +92,7 @@ pub fn resolve(player_run: bool, file: Option<&str>, env: Option<&str>) -> Resol
             .map_or((false, t.as_str()), |i| (true, i));
         let mask = match (id, off) {
             ("all", false) => Some(fixes::bits_of(&Fix::ALL)),
-            ("none", false) => {
+            ("none", false) | ("all", true) => {
                 bits = 0;
                 continue;
             }
@@ -249,6 +250,28 @@ mod tests {
         let r = resolve(true, Some(&t), None);
         assert_eq!(r.bits, ALL & !Fix::FarplaneVideo.bit());
         assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_junk_do_not_stop_the_load() {
+        let t = format!("\u{feff}{}", file("dpi-aware = false"));
+        assert_eq!(
+            resolve(true, Some(&t), None).bits,
+            ALL & !Fix::DpiAware.bit()
+        );
+        let junk = "[fixes\n= = =\ndpi-aware = false = true\n\u{0}\u{1}[[";
+        assert_eq!(resolve(true, Some(junk), None).bits, ALL);
+        assert_eq!(resolve(true, None, Some("-all")).bits, 0);
+    }
+
+    #[test]
+    fn the_shipped_folder_is_a_mod_without_code() {
+        let root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../mods"));
+        let found = crate::mods::discover(&[root]);
+        let m = found.iter().find(|m| m.id == MOD_ID).expect("listed");
+        assert!(m.manifest.assembly.is_none());
+        assert!(m.manifest.enabled.unwrap_or(true));
+        assert!(m.has_manifest);
     }
 
     #[test]

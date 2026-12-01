@@ -36,7 +36,7 @@ An environment variable that wins over the file, in every kind of run:
 | `@path` | the list in the file (comma or line separated) |
 
 Entries are read in order: `id` turns a fix on, `-id` off, `none` all off,
-`all` all on (`all,-dpi-aware`). A list of only `-id` entries starts from
+`all` all on (`all,-dpi-aware`); `-all` is `none`. A list of only `-id` entries starts from
 the run's fixes, any other list from none. Case does not matter. An unknown
 id warns and is skipped. `all` includes fixes added later; scripts that
 must not change under a new version should list ids.
