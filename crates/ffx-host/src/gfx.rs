@@ -828,6 +828,9 @@ pub struct Gfx {
     /// Shaders, layouts, states, queries: their description bytes.
     descs: HashMap<u32, Vec<u8>>,
     maps: HashMap<(u32, u32), Mapping>,
+    /// Resources released to no reference whose arena copy is still to be
+    /// given back, and the `Present` count then ([`Gfx::free_released`]).
+    released: Vec<(u32, u32)>,
     bound: Bound,
     cmds: Vec<Cmd>,
     /// `Present` calls so far.
@@ -945,8 +948,8 @@ fn texture_subs(dims: u8, d: &[u32]) -> Vec<(u32, u32, u32)> {
     out
 }
 
-/// How often the game read an immutable buffer the layer keeps no copy of
-/// (`CopyResource` from it, `Map`): the harness's `heap` (`uncopied`).
+/// How often the game read an immutable buffer kept without an arena
+/// copy (`Map`, `CopyResource` from it): the harness's `heap` (`uncopied`).
 static UNCOPIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A buffer's description and its bytes now (its arena copy).
@@ -1066,6 +1069,7 @@ impl Gfx {
             views: HashMap::new(),
             descs: HashMap::new(),
             maps: HashMap::new(),
+            released: Vec::new(),
             bound: Bound::default(),
             cmds: Vec::new(),
             presents: 0,
@@ -1158,8 +1162,9 @@ impl Gfx {
     /// tables' sizes, the COM objects ever made and those still
     /// referenced, and the arena copies (count and bytes) of resources
     /// still referenced (`copies`) and released (`dead`), of both the
-    /// immutable buffers' (`imm`), and how often the game read an
-    /// immutable buffer kept without one (`uncopied`).
+    /// immutable buffers' (`imm`), how often the game read an immutable
+    /// buffer kept without one (`uncopied`), and the released resources
+    /// whose copy waits to be given back (`waiting`).
     #[must_use]
     pub fn held(&self) -> String {
         let (objects, live) = self.com.counts();
@@ -1182,7 +1187,7 @@ impl Gfx {
         }
         format!(
             "resources {} views {} descs {} objects {objects} live {live} copies {} copy_bytes {} \
-             dead {} dead_bytes {} imm {} imm_bytes {} seen_bytes {seen} uncopied {}",
+             dead {} dead_bytes {} imm {} imm_bytes {} seen_bytes {seen} uncopied {} waiting {}",
             self.resources.len(),
             self.views.len(),
             self.descs.len(),
@@ -1193,6 +1198,7 @@ impl Gfx {
             c[2].0,
             c[2].1,
             UNCOPIED.load(std::sync::atomic::Ordering::Relaxed),
+            self.released.len(),
         )
     }
 
@@ -1314,9 +1320,11 @@ impl Gfx {
         if h != 0 {
             // an immutable buffer (`D3D11_USAGE_IMMUTABLE`) can be neither
             // mapped nor updated: its bytes are the back end's, and the
-            // layer keeps its own only for the recording or a gate
+            // layer keeps an arena copy only for the recording or a gate
             // capture's snapshots (w4-heap: nothing gave these copies
-            // back, and every map change left its models' in the heap)
+            // back, and every map change left its models' in the heap).
+            // Its first bytes stay in `seen`: the game maps some of them
+            // all the same, and [`Gfx::map`] answers with a copy then
             let keep = desc[1] != 1 || !self.config.no_record || self.gate.is_some();
             let copy = if keep { e.alloc(desc[0].max(16)) } else { 0 };
             if keep && copy == 0 {
@@ -1335,7 +1343,7 @@ impl Gfx {
                     subs: vec![(0, desc[0], desc[0], desc[0])],
                     copy,
                     size: desc[0],
-                    seen: if cb || !keep {
+                    seen: if cb {
                         Vec::new()
                     } else {
                         init.clone().unwrap_or_default()
@@ -1763,10 +1771,17 @@ impl Gfx {
             if r.copy == 0 {
                 return E_OUTOFMEMORY;
             }
-            // D3D11 refuses to map an immutable buffer; counted, since
-            // the layer no longer has its bytes ([`Gfx::create_buffer`])
-            if r.dims == 0 {
-                UNCOPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // an immutable buffer kept without a copy
+            // ([`Gfx::create_buffer`]; D3D11 refuses this `Map`, the layer
+            // has always answered it): its first bytes, as its copy had
+            if r.dims == 0 && r.desc.get(1) == Some(&1) && !r.seen.is_empty() {
+                e.mem().write_bytes(r.copy, &r.seen);
+                if UNCOPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    crate::log::note(&format!(
+                        "gfx: Map (type {kind}) of immutable buffer {id:#x}, {:x?}",
+                        r.desc
+                    ));
+                }
             }
         }
         let Some(&(off, row, slice, size)) = r.subs.get(sub as usize) else {
@@ -1936,6 +1951,7 @@ impl Gfx {
         self.cmds.clear();
         self.region_copies.clear();
         self.presents += 1;
+        self.free_released(e);
         self.frame_sizes.push((0, 0, 0));
         if self
             .config
@@ -2051,6 +2067,62 @@ impl Gfx {
         Ok(())
     }
 
+    /// Gives the arena copies of released resources back to the heap
+    /// (w4-heap: nothing did, and a map change left 14 MB of them there;
+    /// the 512 MB heap lasted 33 map changes). Not for the recording or
+    /// a gate store, which read copies by id later. A copy goes two
+    /// `Present`s after its resource's last reference (with the first
+    /// bytes the layer keeps of an immutable buffer), and only while
+    /// the resource is neither bound (D3D11 keeps a bound resource alive,
+    /// and a game may go on using it) nor mapped (the game holds a
+    /// pointer into the copy); until then it waits here. The resource
+    /// forgets the address, so nothing reads the block afterwards: a later
+    /// `Map` of the stale object takes a new copy.
+    fn free_released(&mut self, e: &Exec) {
+        if self.released.is_empty() {
+            return;
+        }
+        if !self.config.no_record || self.gate.is_some() {
+            self.released.clear();
+            return;
+        }
+        let b = &self.bound;
+        let views = b.vs_srv.iter().chain(&b.ps_srv).chain(&b.rtv);
+        let mut bound: std::collections::HashSet<u32> = views
+            .chain([&b.dsv])
+            .filter_map(|v| self.views.get(v).map(|v| v.resource))
+            .collect();
+        bound.extend(b.vertex.iter().chain(&b.vs_cb).chain(&b.ps_cb).map(|s| s.0));
+        bound.insert(b.index.0);
+        let now = self.presents;
+        let mut waiting = Vec::new();
+        for (id, at) in std::mem::take(&mut self.released) {
+            // referenced again through a stale pointer: not released
+            if self.com.get(id).is_none_or(|o| o.refs != 0) {
+                continue;
+            }
+            let Some(r) = self
+                .resources
+                .get_mut(&id)
+                .filter(|r| r.copy != 0 || !r.seen.is_empty())
+            else {
+                continue;
+            };
+            if now.wrapping_sub(at) < 2
+                || bound.contains(&id)
+                || self.maps.keys().any(|k| k.0 == id)
+            {
+                waiting.push((id, at));
+                continue;
+            }
+            if r.copy != 0 {
+                e.release(std::mem::take(&mut r.copy));
+            }
+            r.seen = Vec::new();
+        }
+        self.released = waiting;
+    }
+
     /// `IUnknown::Release`: the new count; at 0 the back end's object goes,
     /// a view lets go of its resource, and the stream says so.
     fn release(&mut self, this: u32) -> u32 {
@@ -2058,9 +2130,12 @@ impl Gfx {
         if n == 0 {
             self.backend.release(this);
             crate::input::release(this);
+            self.released.push((this, self.presents));
             if let Some(v) = self.views.get(&this) {
                 let r = v.resource;
-                self.com.release(r);
+                if self.com.release(r) == 0 {
+                    self.released.push((r, self.presents));
+                }
             }
             if self.resources.contains_key(&this)
                 || self.views.contains_key(&this)
@@ -2708,21 +2783,12 @@ impl Gfx {
         if d.copy != 0 && s.copy != 0 {
             let data = bytes(&e.mem(), s.copy, s.size.min(d.size));
             e.mem().write_bytes(d.copy, &data);
-        } else if d.copy != 0 && s.dims == 0 {
-            // from an immutable buffer the layer keeps no copy of
-            // ([`Gfx::create_buffer`]): what the back end holds
-            let (to, n) = (d.copy, s.size.min(d.size));
-            let mut data = vec![0u8; n as usize];
-            let read = self.backend.read(src, 0, 0, &mut data);
-            if read {
-                e.mem().write_bytes(to, &data);
-            }
-            if UNCOPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                crate::log::note(&format!(
-                    "gfx: CopyResource from immutable buffer {src:#x}, kept without a copy \
-                     (read from the back end: {read})"
-                ));
-            }
+        } else if d.copy != 0 && s.dims == 0 && s.desc.get(1) == Some(&1) {
+            // from an immutable buffer kept without a copy
+            // ([`Gfx::create_buffer`]): its first bytes
+            let n = s.seen.len().min(d.size as usize);
+            e.mem().write_bytes(d.copy, &s.seen[..n]);
+            UNCOPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -3093,8 +3159,11 @@ mod tests {
     /// buffer from the game's heap and nothing gave it back, so each map
     /// change left its models' vertex and index buffers there. An
     /// immutable buffer now has no copy unless the recording or a gate
-    /// store reads it: creating and releasing one moves the heap by its
-    /// COM block alone. Other buffers keep theirs, with the first bytes.
+    /// store reads it: creating one moves the heap by its COM block
+    /// alone. Other buffers keep theirs, with the first bytes. The game
+    /// maps some immutable buffers all the same (D3D11 refuses; the layer
+    /// has always answered): such a one gets its copy then, with the
+    /// bytes it had, and gives it back when released.
     /// Needs `FFX_GAME_DIR` (the arena of a booted image).
     #[test]
     fn an_immutable_buffer_takes_no_heap_for_its_bytes() {
@@ -3132,7 +3201,7 @@ mod tests {
                 assert_eq!(bytes(&e.mem(), r.copy, SIZE), vec![7u8; SIZE as usize]);
                 continue;
             }
-            assert_eq!((r.copy, r.seen.len()), (0, 0));
+            assert_eq!((r.copy, r.seen.len()), (0, SIZE as usize));
             // its COM object's block at most
             assert!(used() - before <= 32, "{}", used() - before);
             // a default buffer: its copy, with the first bytes
@@ -3140,15 +3209,127 @@ mod tests {
             let copy = g.resources[&plain].copy;
             assert!(used() - before >= SIZE);
             assert_eq!(bytes(&e.mem(), copy, SIZE), vec![7u8; SIZE as usize]);
-            // copying from the immutable one leaves that copy alone here
-            // (the null device has nothing to read) and writes nowhere else
+            // copying from the immutable one gives its bytes
             let before = used();
             e.mem().write_bytes(copy, &[9u8; 16]);
             g.copy_contents(&e, plain, fixed);
-            assert_eq!(bytes(&e.mem(), copy, 16), vec![9u8; 16]);
-            assert_eq!(g.release(fixed), 0);
+            assert_eq!(bytes(&e.mem(), copy, SIZE), vec![7u8; SIZE as usize]);
             assert_eq!(used(), before);
+            // mapped: a copy from here on, with its bytes
+            assert_eq!(g.map(&e, &[g.context, fixed, 0, 1, 0, at + 44]), S_OK);
+            let p: u32 = e.mem().read(at + 44);
+            assert_eq!(bytes(&e.mem(), p, SIZE), vec![7u8; SIZE as usize]);
+            g.unmap(&e, &[g.context, fixed, 0]);
+            assert!(used() - before >= SIZE);
+            // released: the copy and the bytes go
+            assert_eq!(g.release(fixed), 0);
+            g.presents += 2;
+            g.free_released(&e);
+            let r = &g.resources[&fixed];
+            assert_eq!((r.copy, r.seen.len()), (0, 0));
+            assert_eq!(e.alloc(SIZE), p);
         }
+    }
+
+    /// w4-heap (2026-11-30): a released resource's copy goes back to the
+    /// heap, and nothing reads the block afterwards. It stays while the
+    /// resource is bound (the game may still map it and must find its
+    /// bytes), while it is mapped, and for two presents; then the block
+    /// is the heap's, and maps, updates and copies of the stale object
+    /// leave it alone. Needs `FFX_GAME_DIR` (the arena of a booted image).
+    #[test]
+    fn a_released_resources_copy_is_freed_and_never_read_again() {
+        const SIZE: u32 = 0x2_0030;
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+        let config = Config {
+            backend: Choice::Null,
+            no_record: true,
+            ..Config::default()
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+        let at = e.alloc(64);
+        let make = |g: &mut Gfx, bind: u32| -> u32 {
+            e.mem().write(at, [SIZE, 2, bind, 0x1_0000, 0, 0]);
+            assert_eq!(g.create_buffer(&e, &[g.device, at, 0, at + 32]), S_OK);
+            e.mem().read(at + 32)
+        };
+        // maps the buffer without overwriting: where its bytes are
+        let map = |g: &mut Gfx, id: u32| -> u32 {
+            assert_eq!(g.map(&e, &[g.context, id, 0, 5, 0, at + 48]), S_OK);
+            e.mem().read(at + 48)
+        };
+        // a `Present`, as far as the copies go
+        let present = |g: &mut Gfx| {
+            g.presents += 1;
+            g.free_released(&e);
+        };
+        let free = || e.shared().heap.lock().unwrap().stats().3;
+        let (ring, other, cb) = (make(&mut g, 1), make(&mut g, 1), make(&mut g, 4));
+        let old = map(&mut g, ring);
+        e.mem().write_bytes(old, &[5u8; 64]);
+        g.unmap(&e, &[g.context, ring, 0]);
+        let before = free();
+
+        // released while bound and after: the copy stays, with its bytes
+        g.bound.vertex[0] = (ring, 16, 0);
+        assert_eq!(g.release(ring), 0);
+        for _ in 0..4 {
+            present(&mut g);
+        }
+        assert_eq!(map(&mut g, ring), old);
+        assert_eq!(bytes(&e.mem(), old, 64), vec![5u8; 64]);
+        // unbound but still mapped: it stays
+        g.bound.vertex[0] = (0, 0, 0);
+        present(&mut g);
+        assert_eq!((g.resources[&ring].copy, free()), (old, before));
+        g.unmap(&e, &[g.context, ring, 0]);
+        present(&mut g);
+        // neither bound nor mapped: the block is the heap's
+        assert_eq!(g.resources[&ring].copy, 0);
+        assert_eq!(free() - before, u64::from(SIZE));
+        assert!(g.released.is_empty());
+
+        // the heap hands the block out again: nothing of the layer's
+        // touches it, whatever the game does with the stale object
+        assert_eq!(e.alloc(SIZE), old);
+        e.mem().write_bytes(old, &vec![0xeeu8; SIZE as usize]);
+        e.mem().write_bytes(at, &[3u8; 16]);
+        g.update(&e, &[g.context, ring, 0, 0, at, 0, 0]);
+        g.copy_contents(&e, ring, other);
+        g.copy_contents(&e, other, ring);
+        g.unmap(&e, &[g.context, ring, 0]);
+        g.bound.vertex[0] = (ring, 16, 0);
+        g.draw(&e, ffx_gfx::DrawKind::Plain, [3, 0, 0, 0, 0]);
+        let new = map(&mut g, ring);
+        assert_ne!(new, old);
+        e.mem().write_bytes(new, &[1u8; 64]);
+        g.unmap(&e, &[g.context, ring, 0]);
+        for _ in 0..3 {
+            present(&mut g);
+        }
+        assert_eq!(bytes(&e.mem(), old, SIZE), vec![0xeeu8; SIZE as usize]);
+
+        // a release within the last two presents waits; a constant buffer
+        // bound to a shader stage waits as a bound vertex buffer does
+        let copy = g.resources[&cb].copy;
+        g.bound.ps_cb[2] = (cb, 0, 0);
+        assert_eq!(g.release(cb), 0);
+        for _ in 0..3 {
+            present(&mut g);
+        }
+        assert_eq!(g.resources[&cb].copy, copy);
+        g.bound.ps_cb[2] = (0, 0, 0);
+        assert_eq!(g.release(other), 0);
+        present(&mut g);
+        assert_eq!(g.resources[&cb].copy, 0);
+        assert_ne!(g.resources[&other].copy, 0);
+        present(&mut g);
+        assert_eq!(g.resources[&other].copy, 0);
     }
 
     #[test]
