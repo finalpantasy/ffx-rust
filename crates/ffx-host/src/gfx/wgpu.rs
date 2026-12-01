@@ -3213,7 +3213,7 @@ impl Wgpu {
         let mut enc = device.create_command_encoder(&w::CommandEncoderDescriptor {
             label: Some("ffx frame"),
         });
-        let mut pass: Option<(w::RenderPass<'static>, TargetKey)> = None;
+        let mut pass: Option<(w::RenderPass<'static>, (Vec<u64>, u64))> = None;
         let mut cmds = cmds.into_iter().peekable();
         let mut color_clear = None;
         while let Some(cmd) = cmds.next() {
