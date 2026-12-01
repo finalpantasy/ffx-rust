@@ -1629,7 +1629,8 @@ Valve's 64-bit `steam_api64.dll`, loaded at run time: `FFX_STEAM_API`,
 else beside `ffx-rust.exe` (the Windows platform's `Platform::steam`,
 `src/platform/steam_api.rs`, since m6-seam; the native platform's too). The DLL is the Steamworks SDK's
 (`sdk/redistributable_bin/win64/steam_api64.dll`, SDK 1.65: FileVersion
-10.87.46.89, sha256 `e6d9bafb...e776d`). It is never in git; the
+10.87.46.89, SHA-256
+`e6d9bafb9a41e42fba7b21553db49f8719027af3f0deb23ff86cfc44d60e776d`). It is never in git; the
 release package carries it beside `ffx-rust.exe` under the Steamworks
 SDK's terms (Valve's licence, not MIT OR Apache-2.0: the package lists it with
 the other licences). The SDK's headers are used for facts only (struct
@@ -1660,8 +1661,10 @@ slots are the old versions' (the game's call offsets / 4) and the same
 on x64 (MSVC orders a vtable the same way on both widths). Whether
 Steam's current client serves the three old versions is checked by
 `SteamInternal_SteamAPI_Init` (it fails with a message when not) and
-by `steam-probe` below; not yet measured (Steam was not running on the
-development machine, 2026-11-12).
+by `steam-probe` below. In a Windows x64 check on 2026-12-01, the
+Valve-signed SDK 1.65 DLL resolved all 11 exports. The current Steam
+client served all three interfaces, returned App ID 359870 and a
+successful stats callback, and answered all 34 achievement reads.
 
 Callback structs. Steam packs them to 8 on Windows on both widths
 (`VALVE_CALLBACK_PACK_LARGE`); `CSteamID` is packed to 1, so
@@ -1713,10 +1716,15 @@ cd ~/ffx-work/steam-probe && FFX_STEAM_API="$(wslpath -w ~/tools/steamworks_sdk_
   <repo>/target/x86_64-pc-windows-msvc/release/examples/steam-probe.exe
 ```
 
-It prints whether each old interface version is served, the app id,
-`BLoggedOn`, the `UserStatsReceived_t` result and every achievement's
-state, name and description. `steam-probe.exe --exports` only loads the
-DLL and resolves the exports (no Steam needed).
+The live probe exits nonzero if a required interface, App ID, logon,
+stats callback, or achievement read fails. Set `FFX_GAME_DIR` to check
+all 34 achievement names from the original executable. It checks two
+known names when the variable is unset. The probe does not write game
+stats, but initialization can affect Steam session or presence metadata.
+
+Use `steam-probe.exe --exports [DLL]` to load and resolve exports
+without initializing Steam. The DLL path can appear before or after
+`--exports`.
 
 ## The C runtime DLLs
 
