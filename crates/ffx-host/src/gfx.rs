@@ -3413,7 +3413,9 @@ mod tests {
         let copy = g.resources[&id].copy;
         assert_ne!(copy, 0);
         let src = at + 0x100;
-        let pattern: Vec<u8> = (0..0x800u32).map(|i| u8::try_from((i * 7 + 3) & 0xFF).unwrap()).collect();
+        let pattern: Vec<u8> = (0..0x800u32)
+            .map(|i| u8::try_from((i * 7 + 3) & 0xFF).unwrap())
+            .collect();
         e.mem().write_bytes(src, &pattern);
         let copy_of = || {
             let mut v = vec![0u8; 1024];
