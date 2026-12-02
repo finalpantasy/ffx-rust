@@ -126,3 +126,75 @@ fn every_fev_parses() {
     assert_eq!(files, 1260);
     eprintln!("{files} projects, {events} events, {oneshot} play once");
 }
+
+/// A voice line runs as long as its project says (`docs/formats/sound.md`,
+/// "Replaced samples"): the game clears a voice once the event's length
+/// (the sound definition's wave length, `Event::getInfo` `lengthms`) has
+/// passed, and a script that waits for the voice's end waits for that. A
+/// line whose project length is shorter than its sample is cut off, a longer
+/// one holds the scene after the voice has gone quiet. Checked for every
+/// voice event of both voice languages (`docs/voice-language.md`): the JP
+/// projects must hold as well as the US ones, since `VoiceLanguage=jp`
+/// plays them under any text.
+#[test]
+fn every_voice_event_is_as_long_as_its_sample() {
+    let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+        eprintln!("FFX_GAME_DIR is not set; skipping");
+        return;
+    };
+    let archive = ffx_vbf::Archive::open(PathBuf::from(dir).join("data/FFX_Data.vbf")).unwrap();
+    // (tolerance in ms; the worst event of a language)
+    let mut report = Vec::new();
+    for lang in ["us", "jp"] {
+        let prefix = format!("/sound_pc/voice/{lang}/");
+        let (mut events, mut worst, mut off): (usize, (i64, String), Vec<String>) =
+            (0, (0, String::new()), Vec::new());
+        for e in archive
+            .entries()
+            .iter()
+            .filter(|e| e.path.contains(&prefix) && e.path.ends_with(".fev"))
+        {
+            let project = Project::parse(&archive.read(e).unwrap()).unwrap();
+            let bank_path = e.path.replace(".fev", "_bank00.fsb");
+            let bank_entry = archive
+                .find(&bank_path)
+                .unwrap_or_else(|| panic!("{bank_path}: no bank beside the project"));
+            let bank = Bank::parse(&archive.read(bank_entry).unwrap()).unwrap();
+            let mut stack: Vec<&Group> = project.groups.iter().collect();
+            while let Some(g) = stack.pop() {
+                stack.extend(g.groups.iter());
+                for ev in &g.events {
+                    let (wave, _) = project.wave(ev).unwrap();
+                    let sample = &bank.samples[wave.index as usize];
+                    let sample_ms = i64::from(sample.frames) * 1000 / i64::from(sample.rate.max(1));
+                    let diff = i64::from(wave.length_ms) - sample_ms;
+                    events += 1;
+                    if diff.abs() > worst.0.abs() {
+                        worst = (diff, format!("{} {}", e.path, ev.name));
+                    }
+                    // the project's length may not be shorter than the line
+                    // by more than a frame of the game's 30 Hz update (the
+                    // line is cut), nor longer by more than a second (the
+                    // scene holds)
+                    if !(-34..=1000).contains(&diff) {
+                        off.push(format!(
+                            "{} {}: project {} ms, sample {} ms",
+                            e.path, ev.name, wave.length_ms, sample_ms
+                        ));
+                    }
+                }
+            }
+        }
+        report.push(format!(
+            "{lang}: {events} voice events, worst {} ms ({}), {} out of bounds",
+            worst.0,
+            worst.1,
+            off.len()
+        ));
+        for line in off.iter().take(40) {
+            report.push(format!("  {line}"));
+        }
+        assert!(off.is_empty(), "{}", report.join("\n"));
+    }
+    eprintln!("{}", report.join("\n"));
+}

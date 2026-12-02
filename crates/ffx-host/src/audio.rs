@@ -171,6 +171,9 @@ use crate::table::{Args, Conv, Ret};
 const OK: u32 = 0;
 /// `FMOD_ERR_INVALID_PARAM`.
 const ERR_PARAM: u32 = 0x25;
+/// `FMOD_ERR_EVENT_NOTFOUND` (the game tests 0x59 for it: "voiceRead:
+/// mVoiceEvent not find!").
+const ERR_EVENT_NOT_FOUND: u32 = 0x59;
 /// `FMOD_ERR_FILE_NOTFOUND`.
 const ERR_FILE_NOT_FOUND: u32 = 0x17;
 /// Where the game's sound files are, as it names them to FMOD.
@@ -443,6 +446,11 @@ fn with_state<T>(shared: &Arc<Shared>, e: &mut Exec, f: impl FnOnce(&mut State) 
         // the device: FMOD's stereo speaker mode (pans, mono waves on both
         // sides); the capture and harness games keep the raw one
         engine.stereo = device;
+        // FFX_HOST_EVENT_TRACE=1: every FMOD Designer event the game starts,
+        // ends or asks for and does not find, as notes (docs/voice-language.md)
+        if std::env::var_os("FFX_HOST_EVENT_TRACE").is_some() {
+            engine.trace = Some(Vec::new());
+        }
         *guard = Some(State {
             engine,
             files,
@@ -676,12 +684,29 @@ fn object_method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
             let Some(name) = cstr(e, w(1)) else {
                 return Ret::eax(ERR_PARAM);
             };
-            let h = with(e, |s| {
-                let h = s.handle();
-                s.call("EventGroupI::getEvent", &[this], &[(3, h)], &[(1, name)]);
+            // FMOD answers a name the group does not hold with
+            // FMOD_ERR_EVENT_NOTFOUND and leaves the event pointer alone:
+            // the game prints "voiceRead: mVoiceEvent not find!", has no
+            // event, and a voice nobody can hear is not waited for
+            // (FmodVoice_start with no event: not playing). A handle for
+            // an event that was never there made it a playing voice with
+            // no length until its first update cleared it.
+            let found = with(e, |s| {
+                let missing = s.engine.has_event_named(this, &name) == Some(false);
+                let h = (!missing).then(|| s.handle());
+                s.call(
+                    "EventGroupI::getEvent",
+                    &[this],
+                    &[(3, h.unwrap_or(0))],
+                    &[(1, name)],
+                );
+                flush_trace(s);
                 h
             });
-            put(e, w(3), h.unwrap_or(0));
+            if found == Some(None) {
+                return Ret::eax(ERR_EVENT_NOT_FOUND);
+            }
+            put(e, w(3), found.flatten().unwrap_or(0));
             OK
         }
         (KIND_GROUP, 9) => {
@@ -711,6 +736,13 @@ fn ok(_: &mut Exec, _: &Args) -> Ret {
     Ret::eax(OK)
 }
 
+/// The engine's event log ([`ffx_sound::replay::Engine::trace`]) as notes.
+fn flush_trace(s: &mut State) {
+    for line in s.engine.take_trace() {
+        crate::log::note(&format!("fmod: {line}"));
+    }
+}
+
 /// `EventSystem::update`: one block, then the end callbacks (outside the
 /// state's lock: the game's callback may call FMOD again).
 /// With the feeder ([`feeder`]) it mixes nothing: the callbacks and movie
@@ -728,6 +760,7 @@ fn event_system_update(e: &mut Exec, _: &Args) -> Ret {
                 crate::platform::get().audio_push(&block);
             }
         }
+        flush_trace(s);
         std::mem::take(&mut s.due)
             .into_iter()
             .filter_map(|(ev, kind)| s.callbacks.get(&ev).map(|&(f, u)| (ev, kind, f, u)))

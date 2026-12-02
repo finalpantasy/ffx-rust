@@ -193,6 +193,7 @@ pub struct IndexedEventPlan {
     length_ms: u32,
     project: u32,
     source: IndexedWaveSource,
+    label: Option<String>,
 }
 
 /// The result of reading and decoding an indexed event's wave.
@@ -205,6 +206,7 @@ pub struct PreparedIndexedEvent {
     project: u32,
     wave: Option<Arc<Wave>>,
     bank_metadata: Option<Bank>,
+    label: Option<String>,
 }
 
 fn read_bank(files: &mut impl Files, path: &str) -> Option<Bank> {
@@ -237,6 +239,7 @@ impl IndexedEventPlan {
             project: self.project,
             wave: None,
             bank_metadata: None,
+            label: self.label,
         };
 
         let sample = match self.source {
@@ -320,6 +323,13 @@ pub struct Engine<F: Files> {
     free: std::collections::BTreeSet<u16>,
     /// `getChannel` handles whose index matched the allocator, and didn't.
     pub channel_checks: (u32, u32),
+    /// The event log, when on (`Some`): one line per event started, ended
+    /// or asked for and missing, with the update it happened in and the
+    /// event's `project/group/name`. The host turns it on for
+    /// `FFX_HOST_EVENT_TRACE` (docs/voice-language.md) and takes the lines.
+    pub trace: Option<Vec<String>>,
+    /// `project/group/name` of each instance, kept only while [`Engine::trace`] is on.
+    labels: HashMap<u32, String>,
     /// The mixed output, interleaved stereo.
     pub out: Vec<f32>,
     /// Updates mixed.
@@ -360,6 +370,8 @@ impl<F: Files> Engine<F> {
             slots: HashMap::new(),
             free: (0..128).collect(),
             channel_checks: (0, 0),
+            trace: None,
+            labels: HashMap::new(),
             out: Vec::new(),
             updates: 0,
             ignored: HashMap::new(),
@@ -447,9 +459,19 @@ impl<F: Files> Engine<F> {
         };
         let (bank, sample, base, length_ms) =
             (p.bank.clone(), wave.index, ev.volume, wave.length_ms);
+        let label = self
+            .trace
+            .is_some()
+            .then(|| format!("{}/{group}/{}", p.project.name, ev.name));
         let Some(wave) = self.wave(&bank, sample) else {
+            if let (Some(t), Some(label)) = (self.trace.as_mut(), label) {
+                t.push(format!("update {}: no wave for {label}", self.updates));
+            }
             return;
         };
+        if let Some(label) = label {
+            self.labels.insert(handle, label);
+        }
         self.install_instance(project, handle, wave, oneshot, base, length_ms);
     }
 
@@ -491,6 +513,10 @@ impl<F: Files> Engine<F> {
             length_ms,
             project: *project,
             source,
+            label: self
+                .trace
+                .is_some()
+                .then(|| format!("{}/{group}/{}", loaded.project.name, event.name)),
         })
     }
 
@@ -502,8 +528,14 @@ impl<F: Files> Engine<F> {
             self.banks.entry(prepared.bank.clone()).or_insert(bank);
         }
         let Some(wave) = prepared.wave else {
+            if let (Some(t), Some(label)) = (self.trace.as_mut(), prepared.label) {
+                t.push(format!("update {}: no wave for {label}", self.updates));
+            }
             return;
         };
+        if let Some(label) = prepared.label {
+            self.labels.insert(handle, label);
+        }
         let wave = if let Some(cached) = self.waves.get(&key) {
             cached.clone()
         } else {
@@ -623,6 +655,15 @@ impl<F: Files> Engine<F> {
                     .and_then(|gr| gr.events.iter().position(|e| e.name == name));
                 if let Some(i) = index {
                     self.new_instance(p, &g, u32::try_from(i).unwrap_or(0), h);
+                } else if let Some(t) = self.trace.as_mut() {
+                    let project = self
+                        .projects
+                        .get(&p)
+                        .map_or("?", |lp| lp.project.name.as_str());
+                    t.push(format!(
+                        "update {}: not found {project}/{g}/{name}",
+                        self.updates
+                    ));
                 }
             }
             "Event::start" => {
@@ -632,6 +673,15 @@ impl<F: Files> Engine<F> {
                 };
                 if let Some(old) = i.voice {
                     self.remove_voice(old);
+                }
+                if let Some(t) = self.trace.as_mut() {
+                    let label = self.labels.get(&h).map_or("?", String::as_str);
+                    t.push(format!(
+                        "update {}: start {label} (project {} ms, sample {} ms)",
+                        self.updates,
+                        i.length_ms,
+                        u64::from(i.wave.frames) * 1000 / u64::from(i.wave.rate.max(1))
+                    ));
                 }
                 let v = self.add_voice(Voice::new(i.wave.clone(), !i.oneshot));
                 self.owners.insert(v, h);
@@ -790,6 +840,10 @@ impl<F: Files> Engine<F> {
         self.ending = still;
         for id in ended {
             if let Some(h) = self.owners.get(&id).copied() {
+                if let Some(t) = self.trace.as_mut() {
+                    let label = self.labels.get(&h).map_or("?", String::as_str);
+                    t.push(format!("update {n}: end {label}"));
+                }
                 if let Some(e) = self.events.get_mut(&h) {
                     e.voice = None;
                 }
@@ -798,6 +852,22 @@ impl<F: Files> Engine<F> {
             self.remove_voice(id);
         }
         self.updates += 1;
+    }
+
+    /// Whether the group (an `EventProjectI::getGroup` handle) holds an
+    /// event of this name: `Some(false)` is what FMOD answers with
+    /// `FMOD_ERR_EVENT_NOTFOUND` (0x59), `None` a group or project this
+    /// engine does not know (it follows no loaded project).
+    #[must_use]
+    pub fn has_event_named(&self, group_handle: u32, name: &str) -> Option<bool> {
+        let (project, group) = self.groups.get(&group_handle)?;
+        let g = self.projects.get(project)?.project.group(group)?;
+        Some(g.events.iter().any(|e| e.name == name))
+    }
+
+    /// The event log's lines since the last call ([`Engine::trace`]).
+    pub fn take_trace(&mut self) -> Vec<String> {
+        self.trace.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// A project loaded under this handle.
@@ -1140,5 +1210,64 @@ mod tests {
             reads_after_failure + 1,
             "the second request should reuse parsed bank metadata"
         );
+    }
+    fn named_event_call(name: &str) -> Call {
+        Call {
+            function: "EventGroupI::getEvent".to_owned(),
+            args: vec![7],
+            outs: vec![(3, HANDLE)],
+            strings: vec![(1, name.to_owned())],
+            ..Call::default()
+        }
+    }
+
+    #[test]
+    fn a_group_knows_which_events_it_holds() {
+        let engine = fixture_engine(FixtureFiles::new(false, None));
+        assert_eq!(engine.has_event_named(7, "fixture"), Some(true));
+        // what FMOD answers `FMOD_ERR_EVENT_NOTFOUND` (0x59) to
+        assert_eq!(engine.has_event_named(7, "010203ga"), Some(false));
+        // a group the engine never saw is not a missing event
+        assert_eq!(engine.has_event_named(99, "fixture"), None);
+    }
+
+    #[test]
+    fn a_planned_event_keeps_its_name_for_the_trace() {
+        let files = FixtureFiles::new(false, None);
+        let mut engine = fixture_engine(files.clone());
+        engine.trace = Some(Vec::new());
+        let plan = engine
+            .plan_indexed_event(7, 0)
+            .expect("fixture event plans");
+        let prepared = plan.prepare(&mut files.clone());
+        engine.install_indexed_event(prepared, HANDLE);
+        assert_eq!(
+            engine.labels.get(&HANDLE).map(String::as_str),
+            Some("fixture/loop/fixture")
+        );
+    }
+
+    #[test]
+    fn the_event_trace_names_what_starts_ends_and_is_missing() {
+        let mut engine = fixture_engine(FixtureFiles::new(false, None));
+        assert!(engine.take_trace().is_empty(), "off by default");
+        engine.trace = Some(Vec::new());
+        engine.call(&named_event_call("nothing"));
+        engine.call(&named_event_call("fixture"));
+        engine.call(&start_call());
+        for _ in 0..3 {
+            engine.update();
+        }
+        let lines = engine.take_trace();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], "update 0: not found fixture/loop/nothing");
+        assert!(
+            lines[1]
+                .starts_with("update 0: start fixture/loop/fixture (project 1 ms, sample 1 ms)"),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(lines[2], "update 0: end fixture/loop/fixture");
+        assert!(engine.take_trace().is_empty(), "taken once");
     }
 }
