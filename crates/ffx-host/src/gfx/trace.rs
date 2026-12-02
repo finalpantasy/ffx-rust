@@ -11,6 +11,12 @@
 //!   `FFX_HOST_GFX_SHOT_EVERY`-th `Present` (default 100) as
 //!   `<dir>/present-NNNNN.png`, taken before the `Present` as the harness's
 //!   shots are.
+//! - `FFX_HOST_GFX_FRAMEHASH=<file>`: a line per `Present` (its number, the
+//!   milliseconds since the first, a hash of the back buffer and how many
+//!   pixels differ from the `Present` before): how often the picture really
+//!   changes, for measuring motion that steps at the game's 30 Hz
+//!   (docs/fps-unlock.md, "Smoothness"). A test switch; the back buffer is
+//!   read back on every `Present`.
 //!
 //! The file is the magic, then one record per call: a tag byte and the
 //! call's fields, numbers little-endian, byte strings with a 32-bit length.
@@ -833,6 +839,58 @@ pub fn shots_from_env() -> Option<(PathBuf, u32)> {
         .filter(|&n: &u32| n > 0)
         .unwrap_or(100);
     Some((PathBuf::from(dir), every))
+}
+
+/// `FFX_HOST_GFX_FRAMEHASH`: one line per `Present` with the picture's hash
+/// and how many pixels changed since the one before.
+#[derive(Debug)]
+pub struct FrameHash {
+    out: BufWriter<std::fs::File>,
+    start: std::time::Instant,
+    n: u64,
+    prev: Vec<u8>,
+}
+
+impl FrameHash {
+    /// The file named by `FFX_HOST_GFX_FRAMEHASH`, if set and creatable.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        let path = std::env::var_os("FFX_HOST_GFX_FRAMEHASH").filter(|v| !v.is_empty())?;
+        let mut out = BufWriter::new(std::fs::File::create(path).ok()?);
+        writeln!(out, "present	ms	hash	diff_pixels").ok()?;
+        Some(Self {
+            out,
+            start: std::time::Instant::now(),
+            n: 0,
+            prev: Vec::new(),
+        })
+    }
+
+    /// Records one back buffer.
+    pub fn record(&mut self, bgra: &[u8]) {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for c in bgra.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            hash = (hash ^ u64::from_le_bytes(w)).wrapping_mul(0x0100_0000_01b3_u64);
+            hash ^= hash >> 29;
+        }
+        let diff = if self.prev.len() == bgra.len() {
+            self.prev
+                .chunks_exact(4)
+                .zip(bgra.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count()
+        } else {
+            bgra.len() / 4
+        };
+        self.prev.clear();
+        self.prev.extend_from_slice(bgra);
+        self.n += 1;
+        let ms = self.start.elapsed().as_secs_f64() * 1000.0;
+        let _ = writeln!(self.out, "{}	{ms:.3}	{hash:016x}	{diff}", self.n);
+        let _ = self.out.flush();
+    }
 }
 
 /// Writes `w` x `h` BGRA rows as an RGB PNG (stored, uncompressed blocks

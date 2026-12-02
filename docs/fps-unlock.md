@@ -139,9 +139,11 @@ drawing faster ran the game faster. The mod changes that:
 - **Characters drawn by other paths** (a magic file's situation pass, the effects' character
   draws) stay at 30 Hz.
 - **Map surfaces animated other ways** stay at 30 Hz: the swaying morph meshes (trees, grass; their
-  weights come from the field code per tick), UV offsets the field's key frame tracks set
-  (`graphicSetMaterialUV`), and objects moved by anything but `graphicObjectSetTranslation`/`Rotation`.
-  Map objects themselves are drawn between ticks ("Moving map objects between ticks").
+  weights come from the field code per tick, and the game reads a weight back, so a weight written
+  only for the drawing changes the game's own next values; "Smoothness at 144 fps"), UV offsets that
+  are not a steady scroll (a flip-book), and objects moved by anything but
+  `graphicObjectSetTranslation`/`Rotation`. Map objects themselves are drawn between ticks ("Moving
+  map objects between ticks"), and steady UV scrolls (water, lava, sky) too ("Smoothness at 144 fps").
 - **Fast-forward costs CPU.** Every tick is simulated. ×100 is 3,000 ticks a second, which may
   be more than one core can do (in a heavy scene a tick can take 2 to 3 ms, so about ×12 to ×15).
   The game then runs slower than asked, at about 25 fps, and the overlay shows the speed reached. A
@@ -937,6 +939,62 @@ Off, the value holds for four or five frames and steps at each tick; on, it move
 between the same tick values. The world stayed at 29.4 to 30.0 ticks a second either way. Objects
 that stood still over a tick (two equal samples) are left as the game set them. Nothing in the
 logs; no crash in 5 runs (and a scan of 37 developer saves).
+
+### Smoothness at 144 fps
+
+Measured at a 144 fps target on copies of saves, 1280x720, the wgpu back end on a hidden desktop,
+`FFX_HOST_CLOCK=virtual` (the frame limiter steps game time exactly, so 144 frames are 30 ticks on any
+machine load; the runs came out at 142.5 to 144.8 frames per 30 ticks). The mod's smooth trace
+(`YUTA_FPS_UNLOCK_SMOOTH_TRACE=<file>`) writes, per drawn frame, what the renderer was handed: the camera
+matrix, a root matrix and a sum over one instance's bone matrices for up to eight characters, the sum of the
+UV offsets drawn, and (in `<file>.side.tsv`) the first 6000 frames' calls of `graphicSetMaterialUV` and
+`MorphManager_setMorphWeight`. `FFX_HOST_GFX_FRAMEHASH=<file>` makes the host hash every presented picture.
+`tools/smooth-count.py OUT_DIR` cuts the frames into windows at the tick frames. In a window where a value
+changed at all, a value that steps at 30 Hz changes once (1 frame in 4.8), a smooth one on every frame; the
+table is the share of frames that advanced (100 is smooth; the tolerance is 1e-3 units or degrees, and 1e-6
+for a UV sum or a weight sum).
+
+| Motion | Value | Advanced |
+| --- | --- | --- |
+| Field, standing | bones of the party | 98.6 to 100% |
+| Field, walking | camera, party root, bones | 99.4%, 99.3%, 98.0 to 99.7% |
+| Event camera and walk (Besaid arrival) | camera, root, bones | 99.0%, 82.9%, 98.2% |
+| Battle, intro | camera, roots, bones | 97.3%, 100%, 99.9% |
+| Battle, a character's action | camera, roots, bones | 97.9%, 99.8%, 99.7% |
+| Scrolling surfaces (Zanarkand, Besaid beach), before | summed UV offsets | 20.8% |
+| Scrolling surfaces, after | summed UV offsets | 100% |
+| Swaying morph meshes (Besaid beach), UV change off / on | summed weights | 20.8% / 60.8 to 67.2% |
+| In-game menu | whole picture | the picture changes on 41.7% of presents |
+
+What the numbers mean:
+
+- Cameras, characters and bones are interpolated already. The last few percent under 100 are windows
+  in which the value drifts by less than the tolerance, or a script's warp (a set position, drawn as the
+  game set it; the 82.9% of the arrival event's root is its single-tick jumps).
+- **The scrolling surfaces stepped.** A key frame track sets a material's UV offset with
+  `graphicSetMaterialUV` (`0x006436e0`) once per tick (2.3 calls a frame in Zanarkand, 4 on the beach), and the
+  frames between ticks reuse it. `FrameHooks.Uv.cs` notes the last three values per object; a frame drawn
+  between ticks sets the value between the last two for an object whose last two steps were equal and
+  under 8 (a scroll), through the game's own setter, and the next update starts by putting the tick's own value
+  back. A flip-book (steps that differ) is not slid. The game's own calls are the same with the change on
+  and off: 188 ticks of every object compared, largest difference 0. The setting is "interpolate objects"
+  (`frames.interpolate.objects`). `YUTA_FPS_UNLOCK_NO_UV=1` turns the UV change off for a comparison.
+- **The swaying meshes**: `graphicSetMaterialUV` hands the pair to `MorphManager_setWeights_006abfc0`, which also
+  writes the x into the weight of the object's morph entries, and `MorphManager::update` (`0x006acd20`) feeds
+  `MorphManager_setMorphWeight` from them (16 calls a frame on the beach). With the UV change off the summed
+  weights advance on 20.8% of the frames (the tick's weight held for the 4 frames between ticks); with it on,
+  on 60.8% and 67.2% (two 360-frame runs), so the sway is smoother but not fully. It is not exact either: the
+  weights the game computes on tick frames (raw, as it handed them to the setter) were the same in 166 of 187
+  ticks and differed in 21, in bursts of 3 or 4 ticks (the largest difference 0.012, about one tick's step of the
+  sway), each burst back to equal afterward. The UV values the game sets are the same on every tick in
+  both runs (19 objects on the beach, 11 in Zanarkand, 188 and 189 ticks, largest difference 0). Only the
+  drawn sway differs; a weight written by the mod alone (interpolating `MorphManager_setMorphWeight`'s argument) was tried
+  and made the game's own next weights drift, so it was taken out. Smoothing the sway fully needs the
+  morph update's state kept apart from the drawn one.
+- **Menus** run their logic at 60 Hz (`g_FrameVsyncs` 1), so the picture changes 60 times a second (41.7% of 144
+  presents) and the frames between are repeats. That is the game's own rate, not a 30 Hz step.
+- **Not measured**: a movie (the scenes that were to reach one never started it; a movie is 29.97 fps content
+  either way), scrolling text, and the magic situation pass and effect draws (documented under "Limits").
 
 ### Testing
 

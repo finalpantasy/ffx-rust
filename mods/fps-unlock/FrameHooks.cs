@@ -31,7 +31,7 @@ namespace Yuta.FfxMods.FpsUnlock;
 ///         exception in a hook switches the mod to pass-through for the rest of the session, logged once.
 ///     </para>
 /// </remarks>
-internal sealed unsafe class FrameHooks {
+internal sealed unsafe partial class FrameHooks {
     // Hooked.
     private const uint UpdateFfx = 0x00822840, UpdateScan = 0x00889a80, MainLoop = 0x00820ae0, FrameSync = 0x00821e80;
     private const uint ControlMain = 0x0082d070, EffectProcess = 0x00787e00, CameraProcess = 0x007be110, CameraSetPlayer = 0x0083f2e0;
@@ -47,6 +47,8 @@ internal sealed unsafe class FrameHooks {
     private const uint UpdateGlobalTime = 0x0042fa00, TextureAnimate = 0x00672000, LightFlash = 0x006ab630, RadialBlur = 0x006c3d40, ChrFogFade = 0x006e3f40;
     // The map's moving objects (ObjectHistory).
     private const uint ObjectTranslation = 0x006426c0, ObjectRotation = 0x006426a0;
+    // Counted for the smooth trace only (FrameHooks.SmoothTrace.cs): what the field code sets per tick without the mod's interpolation.
+    private const uint MorphWeight = 0x006ac900, MaterialUv = 0x006436e0;
     // Called.
     private const uint CanSpeedUp = 0x0081fd30, SetMuteSound = 0x00821c60, IsMapExcluded = 0x006f6fa0, IsMagicExcluded = 0x006f6ff0;
     private const uint BattleStatus = 0x007816f0, SphereGrid = 0x00641060, SegmentBuffer = 0x0063fdb0;
@@ -224,6 +226,8 @@ internal sealed unsafe class FrameHooks {
         Hook(ctx.Hook(ChrFogFade, h_chr_fog_fade), "FogEffectManager_updateChrFogFade");
         Hook(ctx.Hook(ObjectTranslation, h_object_translation), "graphicObjectSetTranslation");
         Hook(ctx.Hook(ObjectRotation, h_object_rotation), "graphicObjectSetRotation");
+        Hook(ctx.Hook(MaterialUv, h_material_uv), "graphicSetMaterialUV");
+        if (_smooth is not null) Hook(ctx.Hook(MorphWeight, h_smooth_morph), "MorphManager_setMorphWeight (smooth trace)");
         return ok;
     }
 
@@ -290,6 +294,7 @@ internal sealed unsafe class FrameHooks {
             catch (Exception ex) {
                 Fail("the camera on a repeated frame", ex);
             }
+            if (_smooth is not null) SmoothFrame();
             _inFrame = false;
             call.Eax = 0;
             return;
@@ -301,10 +306,12 @@ internal sealed unsafe class FrameHooks {
         _worldSeen = false;
         try {
             RestoreObjects();
+            RestoreUv();
         }
         catch (Exception ex) {
             Fail("the map objects (put back)", ex);
         }
+        if (_frame.Kind == FrameKind.Tick) _uvTick++;
         _inFrame = true;
         long start = Stopwatch.GetTimestamp();
         try {
@@ -313,11 +320,13 @@ internal sealed unsafe class FrameHooks {
         finally {
             try {
                 if (!Failed) PlaceObjects(s);
+                if (!Failed) PlaceUv(s);
             }
             catch (Exception ex) {
                 Fail("the map objects between ticks", ex);
             }
             if (_trace is not null) TraceFrame();
+            if (_smooth is not null) SmoothFrame();
             _inFrame = false;
             if (_frame.Kind != FrameKind.Vanilla) {
                 Ffx.ExecFrames = _execSaved;
