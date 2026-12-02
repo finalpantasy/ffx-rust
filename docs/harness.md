@@ -1524,27 +1524,46 @@ things:
   `animate`, so the hold is the first boundary entered after the command;
   18 of 18 runs matched after that.
 
-Where the original's mixer starts (2026-12-02, parity2). The original is
-bimodal at the start of a `load direct` capture. In one mode FMOD's first
-`EventSystem::update` comes at the boundary of the load: the boot and the
-title ran without one, and `audiomark start` says `updates 1`, sample 1,600
-(menu-browse, battle-attack, battle-shout in the references; the harness
-issues the `loadsave` at about frame 188 to 192 then). In the other FMOD updates
-every frame from the boot on, and the start mark says `updates` equal to
-its frame (158 to 163 in menu-browse; the `loadsave` comes at frame 158 to
-163). Back to back runs of the original gave both (menu-browse: mode one,
-then mode two), and `FFX_FMOD_LOG` gave mode two twice. In mode two the
-title's sounds and the load's fade-in are as many blocks into their mix at
-the mark as the boot took frames, so two runs differ from the first sample
-(menu-browse, 96,064 of 658,743 frames, largest difference 0.0055); only
-mode one repeats, so it is the one `--record` stores. The Rust mixer
-updated every frame from frame 2 (153 updates at menu-browse's mark) and so
-differed from those references (97,591 of 658,871 frames, first difference
-0.00144 at the mark's first frame). With `--audio-wav` under a harness the
-Rust mixer is now held until the harness loads a save (`loadsave`,
-`devsave`: `Audio::release`), so its first update comes at that boundary's
-turn, as in mode one. Without a harness, and without the capture, it runs
-from the start.
+Where the original's mixer starts (2026-12-02, parity2; an observation,
+not an explained cause). The original showed two modes at the start of a
+`load direct` capture. In one, FMOD's first `EventSystem::update` came at
+the boundary of the load: the boot and the title ran without one, and
+`audiomark start` says `updates 1`, sample 1,600. One run of this
+investigation was in that mode (menu-browse, `loadsave` at frame 193); the
+older references (menu-browse, battle-attack, battle-shout) have the same
+start mark, which is the only other evidence for it. In the other mode
+FMOD updated every frame from the boot on, and the start mark says
+`updates` equal to its frame (158 to 163 in six menu-browse runs; the
+`loadsave` came at frame 158 to 163). Two back to back runs gave one of
+each, and the two runs with `FFX_FMOD_LOG` on both gave the every-frame
+mode. In that mode the title's sounds and the load's fade-in are as many
+blocks into their mix at the mark as the boot took frames, so two runs
+differ from the first sample (menu-browse, 96,064 of 658,743 frames,
+largest difference 0.0055). Only the first mode was ever recorded as a
+reference. Which FFX.exe code path decides when the first update comes is
+not identified, and the claim that the first mode is the repeatable one
+rests on those few runs: it needs more original runs with the log off
+(a second mode-one run that matches the first sample for sample) before it
+is settled. The Rust mixer updated every frame from frame 2 (153 updates
+at menu-browse's mark) and so differed from those references (97,591 of
+658,871 frames, first difference 0.00144 at the mark's first frame).
+
+With `FFX_AUDIO_HOLD=1` and `--audio-wav` under a harness, the Rust mixer
+is held: `EventSystem::update` mixes and counts nothing (its callbacks and
+movie reads still come) until the harness loads a save (`loadsave` or
+`devsave`, after the load took) or marks `audiomark start`
+(`Audio::release`), so its first update comes at that boundary's turn.
+`tools/replays/run-all.sh --audio` sets it. Without the variable, or
+without a harness, the mixer runs from the start, so a capture that never
+loads a save (a boot or title capture) is not silent. Held, the Rust
+mixer's cadence is fitted to that one mode of the original: it can hide an
+update-cadence bug that the original's other mode would show.
+
+menu-browse stays failing. With the hold both windows start together
+(sample 1,600 on both sides) and then differ from 0.58 s on (sample
+27,786, not block aligned): 69,735 frames, largest difference 0.0012. That
+residual is untraced. event-besaid, movie-fmv and battle-shout stay
+identical. A pass on the other three says nothing about menu-browse.
 
 Under Fahrenheit (ffx-remix's test installs, `fhstage0.exe`, 2026-11-07),
 after `lockstep on` FMOD stopped ticking: the marks' sample and update

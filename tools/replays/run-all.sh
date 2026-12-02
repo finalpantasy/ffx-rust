@@ -240,7 +240,7 @@ replay_timeout="${replay_timeout:-900}"
 run() { # replay, tag, [original]
     local dir="$runs/$2"
     mkdir -p "$dir"
-    ${audio:+env FFX_AUDIO_WAV="$dir/$1-$2.wav"} \
+    ${audio:+env FFX_AUDIO_WAV="$dir/$1-$2.wav" FFX_AUDIO_HOLD=1} \
     ${hits:+env FFX_HOOK_HITS="$hits/$1-$2.hits"} \
     ${iggy:+env FFX_IGGY_LOG="$iggy/$1-$2.iggy"} \
         env FFX_REPLAY_TIMEOUT="$replay_timeout" timeout 14400 "$replay" "tools/replays/$1.txt" "$win\\runs\\$id\\$2\\$1-$2.trace" ${3:-} \
