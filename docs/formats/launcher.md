@@ -302,15 +302,35 @@ desktop entry or bundle, not from the window.
   425 × 570): "Same as text" or "日本語 (Japanese)", saved as
   `VoiceLanguage=` only when it is not the default or the file already has
   the key (`src/settings.rs`; `docs/voice-language.md`);
-- SETTING has a "Mods" section below Video (the window is 60 px taller:
-  425 × 540): the mods that run and a "Mod settings…" button, which opens
-  a window of its own listing every mod (`mods/` beside the launcher
-  first, then the game folder's) with its on/off switch (`mods.toml`) and
-  its settings as its `settings.default.toml` describes them
-  (`src/mods.rs`, `src/mods_window.rs`, the `ffx-mod-settings` crate;
-  docs/mods.md). OK and Apply write `mods.toml` and the mod's
-  `settings.toml` beside `GameSetting.ini`; the game reads them at its
-  next start;
+- SETTING has an "ffx-rust" section below Video (the window is 60 px
+  taller: 425 × 540): the mods that run and a "More settings…" button,
+  which opens the ffx-rust settings screen (`src/settings_window.rs`), one
+  page of its own with a section each for
+  - Graphics: the graphics API (`GraphicsBackend=`: `auto`, `d3d11`,
+    `dx12`, `vulkan`, `metal`, the ones this system can run; read by
+    `ffx_host::graphics_api` in a player's run, and `FFX_HOST_GFX` and
+    `FFX_HOST_WGPU_BACKEND` win over it), the resolution and the window
+    mode (`Resolution=`, `ScreenMode=`, the SETTING window's own keys),
+    and the frame rate (the FPS unlock mod's `frames.target` and, for
+    "fixed", `frames.fixed_fps`);
+  - Sound: the voice language (`VoiceLanguage=`), the volume and mute
+    (`MasterVolume=`, `Mute=`);
+  - Game fixes: the `ffx-rust.fixes` mod's switch and, per fix, its name,
+    one-line description and ON or OFF, all from the mod's
+    `settings.default.toml` (docs/fixes.md);
+  - Mods: every other mod (`mods/` beside the launcher first, then the
+    game folder's) with its on/off switch (`mods.toml`) and its settings
+    as its `settings.default.toml` describes them (`src/mods.rs`,
+    `src/mods_window.rs`, the `ffx-mod-settings` crate; docs/mods.md).
+
+  The screen works on copies of the SETTING window's choices and of the
+  mods' state; Cancel drops them. OK and Apply write `GameSetting.ini`,
+  `mods.toml` and each changed mod's `settings.toml` beside it, and keep
+  every key the launcher does not know (only the changed lines of a mod's
+  file are rewritten). A value a setting cannot have (an unknown API, a
+  fix set to a string, a rate outside its range) shows as the default and
+  is written over at the next save. The game reads all of it at its next
+  start;
 - the version shown is ffx-rust's (`Version 0.1.0`);
 - fonts are the system's look-alikes (Microsoft Sans Serif, Arial and
   Arial Bold on Windows; Liberation Sans or DejaVu on Linux; Arial on a

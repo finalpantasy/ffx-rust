@@ -265,6 +265,9 @@ fn run() -> ExitCode {
     // the voice language (docs/voice-language.md): GameSetting.ini in a
     // player's run, FFX_VOICE_LANGUAGE in any; else the text's, as the original
     ffx_host::voice::load(settings.as_deref(), player_run);
+    // the graphics API (docs/host.md): GameSetting.ini in a player's run,
+    // FFX_HOST_GFX and FFX_HOST_WGPU_BACKEND in any
+    ffx_host::graphics_api::load(settings.as_deref(), player_run, &mut opts.gfx.backend);
     let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
     // VR's world/UI split (crate::gfx::split): its hooks when a mod asked
     // for VR in its Load or FFX_XR=split

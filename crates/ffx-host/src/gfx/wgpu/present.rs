@@ -54,8 +54,18 @@ fn parse_backends(name: &str) -> Option<w::Backends> {
     }
 }
 
+/// The API the settings file asked for (`crate::graphics_api`).
+static PREFERRED: std::sync::OnceLock<w::Backends> = std::sync::OnceLock::new();
+
+/// Asks for the API `name` names when `FFX_HOST_WGPU_BACKEND` names none.
+pub(super) fn prefer(name: &str) {
+    if let Some(b) = parse_backends(name) {
+        let _ = PREFERRED.set(b);
+    }
+}
+
 /// The APIs the device may be on: `FFX_HOST_WGPU_BACKEND`'s, else the
-/// system's primary ones.
+/// settings file's, else the system's primary ones.
 pub(super) fn backends() -> w::Backends {
     #[cfg(test)]
     if let Some(b) = BACKENDS.get() {
@@ -64,6 +74,7 @@ pub(super) fn backends() -> w::Backends {
     std::env::var("FFX_HOST_WGPU_BACKEND")
         .ok()
         .and_then(|v| parse_backends(&v))
+        .or_else(|| PREFERRED.get().copied())
         .unwrap_or(w::Backends::PRIMARY)
 }
 

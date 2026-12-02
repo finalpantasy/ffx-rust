@@ -1,148 +1,55 @@
-//! The mod settings window (an ffx-rust addition; the original launcher has
-//! no mods): opened from the SETTING window's "Mods" section, every mod
-//! with its on/off switch and its settings as its `settings.default.toml`
-//! describes them (docs/mods.md, "Settings for players to change"). OK and
-//! Apply write them; they take effect at the game's next start.
+//! The mods list of the settings screen (`crate::settings_window`): every
+//! mod with its on/off switch and its settings as its
+//! `settings.default.toml` describes them (docs/mods.md, "Settings for
+//! players to change"). The screen's OK and Apply write them; they take
+//! effect at the game's next start.
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
+use eframe::egui::{self, Color32, RichText, Vec2};
 use ffx_mod_settings::{Group, Kind, Setting, Value};
 
 use crate::mods::{Key, State};
 
-/// The window's first size.
-const SIZE: Vec2 = Vec2::new(560.0, 640.0);
-
-/// What the player did this frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    /// Still open.
-    Open,
-    /// OK: save and close.
-    Ok,
-    /// Apply: save, stay open.
-    Apply,
-    /// Cancel or the close button.
-    Cancel,
-}
-
-/// The open window.
-pub struct ModsWindow {
-    /// The mods and the player's edits.
-    pub state: State,
-    icon: std::sync::Arc<egui::IconData>,
-}
-
-impl ModsWindow {
-    /// The window over `state`.
-    #[must_use]
-    pub fn new(state: State, icon: std::sync::Arc<egui::IconData>) -> Self {
-        Self { state, icon }
+/// The mods of `state` but those in `skip` (the screen shows them in
+/// sections of their own), each with its switch and settings.
+pub fn mods(ui: &mut egui::Ui, state: &mut State, skip: &[&str]) {
+    let shown: Vec<usize> = (0..state.mods.len())
+        .filter(|&i| !skip.contains(&state.mods[i].id.as_str()))
+        .collect();
+    if shown.is_empty() {
+        ui.label("No mods are installed. Mods go into the mods folder beside ffx-rust.");
+        return;
     }
-
-    /// Shows the window in its own viewport, centred on `over`.
-    pub fn show(&mut self, ctx: &egui::Context, over: Option<Rect>) -> Outcome {
-        let mut builder = egui::ViewportBuilder::default()
-            .with_title("Mods")
-            .with_icon(self.icon.clone())
-            .with_inner_size(SIZE)
-            .with_min_inner_size(Vec2::new(420.0, 360.0));
-        if let Some(r) = over {
-            builder = builder.with_position(Pos2::new(
-                r.center().x - SIZE.x / 2.0,
-                (r.center().y - SIZE.y / 2.0).max(0.0),
-            ));
-        }
-        let mut outcome = Outcome::Open;
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("ffx-launcher-mods"),
-            builder,
-            |ui, _| {
-                egui::Panel::bottom("mods-buttons")
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(Color32::from_gray(240))
-                            .inner_margin(10.0),
-                    )
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let size = Vec2::new(90.0, 26.0);
-                                    if ui.add_sized(size, egui::Button::new("Apply")).clicked() {
-                                        outcome = Outcome::Apply;
-                                    }
-                                    if ui.add_sized(size, egui::Button::new("Cancel")).clicked() {
-                                        outcome = Outcome::Cancel;
-                                    }
-                                    if ui.add_sized(size, egui::Button::new("OK")).clicked() {
-                                        outcome = Outcome::Ok;
-                                    }
-                                },
-                            );
-                        });
-                    });
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(Color32::WHITE).inner_margin(14.0))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink(false)
-                            .show(ui, |ui| self.mods(ui));
-                    });
-                let (close, esc) = ui.ctx().input(|i| {
-                    (
-                        i.viewport().close_requested(),
-                        i.key_pressed(egui::Key::Escape),
-                    )
-                });
-                if close || esc {
-                    outcome = Outcome::Cancel;
-                }
-            },
-        );
-        outcome
-    }
-
-    fn mods(&mut self, ui: &mut egui::Ui) {
-        if self.state.mods.is_empty() {
-            ui.label("No mods are installed. Mods go into the mods folder beside ffx-rust.");
-            return;
-        }
-        ui.label(
-            RichText::new("Changes take effect when the game starts next.")
-                .color(Color32::from_gray(90)),
-        );
+    // the first mod with settings starts unfolded
+    let first = shown
+        .iter()
+        .copied()
+        .find(|&i| !state.mods[i].groups.is_empty());
+    for i in shown {
+        let m = &state.mods[i];
         ui.add_space(4.0);
-        let s = &mut self.state;
-        // the first mod with settings starts unfolded
-        let first = s.mods.iter().position(|m| !m.groups.is_empty());
-        for i in 0..s.mods.len() {
-            let m = &s.mods[i];
-            ui.add_space(4.0);
-            ui.checkbox(
-                &mut s.enabled[i],
-                RichText::new(&m.name).size(17.0).strong(),
-            )
-            .on_hover_text(&m.id);
-            if !m.description.is_empty() {
-                ui.label(RichText::new(&m.description).color(Color32::from_gray(70)));
-            }
-            if !m.groups.is_empty() {
-                let enabled = s.enabled[i];
-                egui::CollapsingHeader::new("Settings")
-                    .id_salt(("mod-settings", &m.id))
-                    .default_open(Some(i) == first)
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(enabled, |ui| {
-                            groups(ui, &m.id, &m.groups, &mut s.values[i]);
-                        });
-                    });
-            }
-            ui.add_space(6.0);
-            ui.separator();
+        ui.checkbox(
+            &mut state.enabled[i],
+            RichText::new(&m.name).size(16.0).strong(),
+        )
+        .on_hover_text(&m.id);
+        if !m.description.is_empty() {
+            ui.label(RichText::new(&m.description).color(Color32::from_gray(70)));
         }
+        if !m.groups.is_empty() {
+            let enabled = state.enabled[i];
+            egui::CollapsingHeader::new("Settings")
+                .id_salt(("mod-settings", &m.id))
+                .default_open(Some(i) == first)
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        groups(ui, &m.id, &m.groups, &mut state.values[i]);
+                    });
+                });
+        }
+        ui.add_space(6.0);
+        ui.separator();
     }
 }
 
@@ -205,7 +112,7 @@ fn group(
 }
 
 /// The control for one setting.
-fn control(ui: &mut egui::Ui, id: &str, s: &Setting, value: &mut Value) {
+pub fn control(ui: &mut egui::Ui, id: &str, s: &Setting, value: &mut Value) {
     let r = match (&s.kind, &mut *value) {
         (Kind::Bool, Value::Bool(b)) => ui.checkbox(b, ""),
         (Kind::Choice(choices), Value::Str(cur)) => {

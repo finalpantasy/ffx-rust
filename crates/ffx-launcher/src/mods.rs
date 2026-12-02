@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ffx_mod_settings::{Group, ModsFile, Value, schema, values, write_changes};
+use ffx_mod_settings::{Group, Kind, ModsFile, Setting, Value, schema, values, write_changes};
 
 /// A setting's place: its table and key.
 pub type Key = (String, String);
@@ -107,6 +107,22 @@ pub fn roots(game: Option<&Path>) -> Vec<PathBuf> {
     roots
 }
 
+/// Whether `v` is a value `s` can have: the kind's type, a listed choice, a
+/// number inside its range.
+#[must_use]
+pub fn fits(s: &Setting, v: &Value) -> bool {
+    match (&s.kind, v) {
+        (Kind::Bool, Value::Bool(_)) | (Kind::Text, Value::Str(_)) => true,
+        (Kind::Choice(choices), Value::Str(x)) => choices.iter().any(|(c, _)| c == x),
+        (Kind::Number { range, integer, .. }, v) => v.as_f64().is_some_and(|x| {
+            x.is_finite()
+                && range.is_none_or(|(lo, hi)| (lo..=hi).contains(&x))
+                && (!*integer || x.fract() == 0.0)
+        }),
+        _ => false,
+    }
+}
+
 /// The mods with the player's choices, as edited in the mod window.
 #[derive(Debug, Clone)]
 pub struct State {
@@ -148,15 +164,50 @@ impl State {
                 v
             })
             .collect();
+        // a value the setting cannot have (a typo, an old file) is its
+        // default; the saved copy keeps what the file says, so the next
+        // save writes the default over it
+        let saved_values = values.clone();
+        let values: Vec<BTreeMap<Key, Value>> = mods
+            .iter()
+            .zip(values)
+            .map(|(m, mut v)| {
+                for s in m.groups.iter().flat_map(|g| &g.settings) {
+                    let key = (s.table.clone(), s.key.clone());
+                    if v.get(&key).is_some_and(|x| !fits(s, x)) {
+                        v.insert(key, s.default.clone());
+                    }
+                }
+                v
+            })
+            .collect();
         Self {
             saved_enabled: enabled.clone(),
-            saved_values: values.clone(),
+            saved_values,
             mods,
             enabled,
             values,
             file,
             settings_dir: settings_dir.map(Path::to_path_buf),
         }
+    }
+
+    /// The place of the mod `id` in [`Self::mods`].
+    #[must_use]
+    pub fn index(&self, id: &str) -> Option<usize> {
+        self.mods.iter().position(|m| m.id == id)
+    }
+
+    /// The setting `table.key` of the mod `id`, with the mod's place.
+    #[must_use]
+    pub fn setting(&self, id: &str, table: &str, key: &str) -> Option<(usize, &Setting)> {
+        let i = self.index(id)?;
+        self.mods[i]
+            .groups
+            .iter()
+            .flat_map(|g| &g.settings)
+            .find(|s| s.table == table && s.key == key)
+            .map(|s| (i, s))
     }
 
     /// Whether anything changed since the last save.

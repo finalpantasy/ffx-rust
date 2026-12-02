@@ -47,7 +47,33 @@ shows the menu's pictures and music from your copy of the game.
    picture quality, then **OK**. The launcher writes them where ffx-rust
    and the normal game read them, in the same format as the normal
    launcher.
-2. Click **FINAL FANTASY X**. ffx-rust starts and the launcher closes.
+2. For everything ffx-rust adds, click **More settings...** in SETTING
+   (see "ffx-rust's settings page" below).
+3. Click **FINAL FANTASY X**. ffx-rust starts and the launcher closes.
+
+### ffx-rust's settings page
+
+SETTING, then **More settings...**, opens one page with what ffx-rust
+adds to the normal game's settings. Nothing needs a text editor. **OK**
+or **Apply** saves, **Cancel** drops what you changed, and the game picks
+it all up the next time it starts.
+
+- **Graphics.** The graphics API: Automatic (Direct3D 11 on Windows, as the
+  normal game), Direct3D 12 or Vulkan (see below). The resolution and the
+  window mode, as in SETTING. The frame rate: the game's 30 frames a
+  second, your monitor's rate (the default), a fixed rate, or no limit
+  (this is the FPS unlock mod's setting; it needs the mod on).
+- **Sound.** The voice language, the volume and mute.
+- **Game fixes.** One switch per fix, with its name, what it corrects, and
+  ON or OFF. Every fix is on by default. **Restore the defaults** turns
+  them all on again; the **Use the game fixes** switch turns all of them
+  off, which gives you the original game's behavior.
+- **Mods.** Every mod with its switch and its own settings.
+
+A value that does not make sense (for example a frame rate outside its
+range, typed into a settings file by hand) shows as its default and is
+replaced by that default when you save. Entries the launcher does not
+know stay in your files.
 
 If you never saved a setting, the launcher saves your system's language
 the first time you start the game, so the game doesn't start in Japanese
@@ -101,9 +127,12 @@ above.
 ffx-rust draws with Direct3D 11 on Windows. It can also draw the same
 picture with Direct3D 12 or Vulkan. This is a test option: the project's
 automatic checks pass on both, but nobody has compared the picture on a
-monitor yet, so there is no switch for it in the launcher. To try it,
-make a text file `play-dx12.cmd` next to `ffx-rust.exe` with these lines
-and double-click it (write `vulkan` in place of `dx12` for Vulkan):
+monitor yet. Choose it in the launcher: SETTING, More settings, Graphics
+API. The launcher writes `GraphicsBackend=dx12` or `GraphicsBackend=vulkan`
+into `GameSetting.ini` (`auto`, the default, leaves the key out). Without
+the launcher, add that line yourself, or make a text file `play-dx12.cmd`
+next to `ffx-rust.exe` with these lines and double-click it (write
+`vulkan` in place of `dx12` for Vulkan). The variables win over the file:
 
 ```text
 set FFX_HOST_GFX=wgpu
@@ -177,7 +206,7 @@ package) and works with any OpenXR runtime that has Vulkan (SteamVR,
 Monado).
 
 - **Turning it on.** Spira VR comes with ffx-rust, off. Turn it on in the
-  launcher (SETTING, Mod settings) and start the game with the headset on
+  launcher (SETTING, More settings, Mods) and start the game with the headset on
   and its runtime running (on the Steam Frame, SteamVR). Without a
   headset the game starts on the monitor as usual.
 - **Windows:** with Spira VR on, ffx-rust draws with its portable

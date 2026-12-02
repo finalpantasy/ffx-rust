@@ -49,6 +49,12 @@
 
 mod formats;
 mod present;
+
+/// Draws on the API `name` (`dx12`, `vulkan`, `metal`) unless
+/// `FFX_HOST_WGPU_BACKEND` names one (`crate::graphics_api`).
+pub fn prefer_api(name: &str) {
+    present::prefer(name);
+}
 #[cfg(test)]
 mod regress;
 #[cfg(feature = "xr")]

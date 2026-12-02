@@ -1,9 +1,9 @@
 //! The SETTING dialog (`ConfigWindow` holding `ConfigForm`): its own
 //! window, 425 × 480, centred on the menu, with the original's controls
 //! where the original puts them (`ConfigForm.InitializeComponent`) and
-//! their texts from `SettingsLoc.xml`. ffx-rust adds a "Mods" section
-//! under them (the mods that run, and a button for the mod settings
-//! window, `crate::mods_window`), so the window is 60 px taller.
+//! their texts from `SettingsLoc.xml`. ffx-rust adds an "ffx-rust" section
+//! under them (the mods that run, and a button for the settings screen,
+//! `crate::settings_window`), so the window is 60 px taller.
 
 use crate::app::{Assets, SANS};
 use crate::ini::Settings;
@@ -34,7 +34,7 @@ pub enum Outcome {
     Apply,
     /// Cancel, Esc or the window's close button (`button2_Click`).
     Cancel,
-    /// The mod settings button (ffx-rust's).
+    /// The "More settings" button (ffx-rust's).
     Mods,
 }
 
@@ -50,7 +50,7 @@ pub struct Out {
 /// The open dialog.
 pub struct DialogWindow {
     pub dialog: Dialog,
-    /// The mods that run, for the "Mods" section.
+    /// The mods that run, for the "ffx-rust" section.
     pub mods_summary: String,
     texts: Texts,
     icon: std::sync::Arc<egui::IconData>,
@@ -331,7 +331,7 @@ impl DialogWindow {
             Color32::BLACK,
         );
         // the mods (ffx-rust's): which run, and the button for their settings
-        label(20.0, 396.0, "Mods", big, HEADING);
+        label(20.0, 396.0, "ffx-rust", big, HEADING);
         let summary = egui::RichText::new(&self.mods_summary)
             .font(sans(small))
             .color(Color32::BLACK);
@@ -344,7 +344,7 @@ impl DialogWindow {
         if ui
             .put(
                 at(275.0, 427.0, 120.0, 26.0),
-                egui::Button::new("Mod settings…"),
+                egui::Button::new("More settings…"),
             )
             .clicked()
         {

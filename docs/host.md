@@ -1128,6 +1128,14 @@ and maps pointer input through the fitted viewport. This option applies
 to the standalone game's captioned window. The in-game Video menu can
 change the internal render resolution while keeping the client size.
 
+In a player's run, `GraphicsBackend=` in `GameSetting.ini` (`auto`,
+`d3d11`, `dx12`, `vulkan`, `metal`; the launcher's settings screen writes
+it, `src/graphics_api.rs`) picks the API the same way: `dx12`, `vulkan` and
+`metal` turn on this back end on that API, `auto` and `d3d11` leave the
+platform's own. `FFX_HOST_GFX` or `FFX_HOST_WGPU_BACKEND`, when set, win
+and the file is not read; a value the system cannot run or does not know is
+`auto` with a note in the log (`graphics: ...`).
+
 `FFX_HOST_WGPU_BACKEND` (`vulkan`, `dx12`, `metal`, `gl`) and
 `FFX_HOST_WGPU_ADAPTER` (a part of the adapter's name, e.g. `llvmpipe`)
 choose the API and the GPU; with a window the named adapter must be able

@@ -146,8 +146,8 @@ pub struct Launcher {
     music_volume: f32,
     effect_volume: f32,
     dialog: Option<DialogWindow>,
-    /// the mod settings window (ffx-rust's), opened from SETTING
-    mods_window: Option<crate::mods_window::ModsWindow>,
+    /// the ffx-rust settings screen, opened from SETTING
+    settings_window: Option<crate::settings_window::SettingsWindow>,
     /// the SETTING window's icon (`ConfigWindow`'s, icon.rs)
     setting_icon: Arc<egui::IconData>,
     /// the settings' language when the dialog opened (`OnConfigClicked`)
@@ -202,7 +202,7 @@ impl Launcher {
             music_volume: 1.0,
             effect_volume: 1.0,
             dialog: None,
-            mods_window: None,
+            settings_window: None,
             setting_icon: icon_data(&icons.setting),
             language_before: String::new(),
             credits: None,
@@ -388,7 +388,7 @@ impl Launcher {
 
     fn modal(&self) -> bool {
         self.dialog.is_some()
-            || self.mods_window.is_some()
+            || self.settings_window.is_some()
             || self.credits.is_some()
             || self.message.is_some()
             || self.closing
@@ -500,7 +500,7 @@ impl Launcher {
 
     fn after_dialog(&mut self, ctx: &egui::Context, language_before: &str) {
         self.dialog = None;
-        self.mods_window = None;
+        self.settings_window = None;
         if crate::ini::get_or(self.ini.as_ref(), "Language", "en") != language_before {
             self.load_language(ctx);
         }
@@ -646,6 +646,7 @@ impl eframe::App for Launcher {
             let before = self.language_before.clone();
             let main = ctx.input(|i| i.viewport().outer_rect);
             let out = d.show(&ctx, &mut self.assets, main);
+            let snapshot = d.dialog.clone();
             if let Some(v) = out.volume {
                 self.set_master(v);
             }
@@ -666,8 +667,9 @@ impl eframe::App for Launcher {
                 }
                 Outcome::Cancel => self.after_dialog(&ctx, &before),
                 Outcome::Mods => {
-                    if self.mods_window.is_none() {
-                        self.mods_window = Some(crate::mods_window::ModsWindow::new(
+                    if self.settings_window.is_none() {
+                        self.settings_window = Some(crate::settings_window::SettingsWindow::new(
+                            snapshot,
                             self.mods_state(),
                             self.setting_icon.clone(),
                         ));
@@ -676,22 +678,28 @@ impl eframe::App for Launcher {
             }
         }
 
-        if let Some(w) = &mut self.mods_window {
-            use crate::mods_window::Outcome as M;
+        if let Some(w) = &mut self.settings_window {
+            use crate::settings_window::Outcome as S;
             let over = ctx.input(|i| i.viewport().outer_rect);
             let outcome = w.show(&ctx, over);
-            if matches!(outcome, M::Ok | M::Apply)
-                && let Err(e) = w.state.save()
-            {
-                self.message = Some(e);
+            if matches!(outcome, S::Ok | S::Apply) {
+                // the SETTING window follows what was chosen here
+                if let Some(d) = &mut self.dialog {
+                    d.dialog = w.dialog.clone();
+                    d.dialog.save_into(&mut self.ini);
+                    d.mods_summary = w.state.summary();
+                }
+                let volume = if w.dialog.mute { 0 } else { w.dialog.volume };
+                if let Err(e) = w.state.save() {
+                    self.message = Some(e);
+                }
+                if let Err(e) = self.save_ini() {
+                    self.message = Some(e);
+                }
+                self.set_master(volume);
             }
-            if matches!(outcome, M::Ok | M::Apply)
-                && let Some(d) = &mut self.dialog
-            {
-                d.mods_summary = w.state.summary();
-            }
-            if matches!(outcome, M::Ok | M::Cancel) {
-                self.mods_window = None;
+            if matches!(outcome, S::Ok | S::Cancel) {
+                self.settings_window = None;
             }
         }
 

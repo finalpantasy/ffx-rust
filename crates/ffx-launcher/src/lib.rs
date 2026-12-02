@@ -18,6 +18,7 @@ pub mod menu;
 pub mod mods;
 pub mod mods_window;
 pub mod settings;
+pub mod settings_window;
 pub mod system;
 
 /// The game folder and the documents folder as ffx-rust finds them: the
