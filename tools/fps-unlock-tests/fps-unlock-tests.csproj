@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="../../mods/fps-unlock/FrameDirector.cs" Link="FrameDirector.cs" />
+    <Compile Include="../../mods/fps-unlock/FrameSettings.cs" Link="FrameSettings.cs" />
+    <Compile Include="../../mods/fps-unlock/FramePacing.cs" Link="FramePacing.cs" />
+    <Compile Include="../../mods/fps-unlock/TickAccumulator.cs" Link="TickAccumulator.cs" />
+    <Compile Include="../../mods/fps-unlock/TickBudget.cs" Link="TickBudget.cs" />
+    <Compile Include="../../mods/fps-unlock/TickPlan.cs" Link="TickPlan.cs" />
+    <Compile Include="../../mods/fps-unlock/SceneClock.cs" Link="SceneClock.cs" />
+    <Compile Include="../../mods/fps-unlock/EffectReplay.cs" Link="EffectReplay.cs" />
+  </ItemGroup>
+</Project>
