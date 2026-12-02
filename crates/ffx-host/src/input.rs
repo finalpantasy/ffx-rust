@@ -84,19 +84,19 @@ fn harness() -> bool {
 
 /// What the keyboard's `GetDeviceState` answers: `real` is the host
 /// device's state or its failure (`None`: no real device), `held` the
-/// harness test's keys (`crate::harness::keyboard_state`, 0x80 per held
-/// key). Returns the `HRESULT` and the state to write (`None`: write
-/// nothing, the failure stands so the game acquires again, as outside
-/// the harness in `FFX.exe`).
+/// socket harness or replay's injected keys (0x80 per held key), and
+/// `allow_injected_on_failure` whether those keys should be returned even
+/// when the host device failed. Returns the `HRESULT` and the state to write
+/// (`None`: write nothing, the failure stands so the game acquires again).
 #[must_use]
 pub fn keyboard(
     real: Option<Result<&[u8], i32>>,
     held: &[u8],
-    harness: bool,
+    allow_injected_on_failure: bool,
 ) -> (i32, Option<Vec<u8>>) {
     let mut state = match real {
         Some(Ok(s)) => s.to_vec(),
-        Some(Err(hr)) if !harness => return (hr, None),
+        Some(Err(hr)) if !allow_injected_on_failure => return (hr, None),
         _ => vec![0; held.len()],
     };
     state.resize(held.len(), 0);
@@ -106,6 +106,14 @@ pub fn keyboard(
         }
     }
     (0, Some(state))
+}
+
+/// The fake and real keyboard paths both start with the socket harness's
+/// state and add the running replay's scan codes. Returns whether the replay
+/// has used keys, so a lost real device can still report their release.
+pub(crate) fn synthetic_keyboard_state(e: &Exec, out: &mut [u8]) -> bool {
+    crate::harness::keyboard_state(out);
+    crate::replay::merge_keyboard_state(e, out)
 }
 
 /// What the input path tells the player's log (`log::note_always`): each
@@ -450,7 +458,7 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
             let state = host.input_state(dev, size)?;
             if size == 256 {
                 let mut held = [0u8; 256];
-                crate::harness::keyboard_state(&mut held);
+                let replay_has_keys = synthetic_keyboard_state(e, &mut held);
                 match &state {
                     Ok(s) => {
                         trace::changed(&format!("kb{dev}"), 0, || {
@@ -471,7 +479,11 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
                     }
                 }
                 let (r, mut out) =
-                    keyboard(Some(state.as_deref().map_err(|&r| r)), &held, harness());
+                    keyboard(
+                        Some(state.as_deref().map_err(|&r| r)),
+                        &held,
+                        harness() || replay_has_keys,
+                    );
                 // the mods' window types into a text field: the game reads
                 // no key held (crate::overlay)
                 if crate::overlay::keyboard_taken()
@@ -1227,6 +1239,26 @@ mod tests {
         // the same outside the harness (no keys held then)
         let (_, out) = keyboard(Some(Ok(&real)), &[0u8; 256], false);
         assert_eq!(out.unwrap(), real.to_vec());
+    }
+
+    #[test]
+    fn replay_raw_keys_merge_with_real_keys_without_the_harness() {
+        let mut real = [0u8; 256];
+        real[0x1c] = 0x80; // Enter, pressed by the player
+        real[0x01] = 0x01; // preserve non-down bits from the device
+        let mut replay = [0u8; 256];
+        replay[0x39] = 0x80; // Space, held by the replay
+        let (hr, out) = keyboard(Some(Ok(&real)), &replay, false);
+        let out = out.unwrap();
+        assert_eq!(hr, 0);
+        assert_eq!((out[0x1c], out[0x39], out[0x01]), (0x80, 0x80, 0x01));
+
+        const INPUT_LOST: i32 = i32::from_ne_bytes(0x8007_001e_u32.to_ne_bytes());
+        let released = [0u8; 256];
+        // A replay whose raw-key mode is still active after release gets an
+        // all-up packet from a lost real device as well.
+        let (hr, out) = keyboard(Some(Err(INPUT_LOST)), &released, true);
+        assert_eq!((hr, out.unwrap()), (0, released.to_vec()));
     }
 
     #[test]

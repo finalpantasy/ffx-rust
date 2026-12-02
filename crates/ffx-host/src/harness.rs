@@ -879,6 +879,15 @@ fn set_keys(codes: &[u8]) {
     }
 }
 
+/// Parses the socket harness's `key` scan-code list, shared with in-process
+/// replays so both command forms accept the same comma-separated hex codes.
+pub(crate) fn parse_key_codes(s: &str) -> Result<Vec<u8>, &'static str> {
+    s.split(',')
+        .map(|w| u8::from_str_radix(w.trim_start_matches("0x"), 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "bad key")
+}
+
 // ---- memory ranges and the trace ---------------------------------------------
 
 fn parse_range(spec: &str) -> Result<Range, String> {
@@ -1372,11 +1381,7 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             Ok("ok".into())
         }
         "key" => {
-            let codes = arg(1)?
-                .split(',')
-                .map(|w| u8::from_str_radix(w.trim_start_matches("0x"), 16))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| "bad key")?;
+            let codes = parse_key_codes(arg(1)?)?;
             let hold = parse(arg(2)?)?;
             let gap = words.get(3).map_or(Ok(hold), |w| parse(w))?;
             set_keys(&codes);
