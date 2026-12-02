@@ -76,6 +76,60 @@ release has both `US` and `JP` folders). Subtitles are the chosen text
 language, and their timing is the movie's, so a Japanese movie shows the
 English subtitles the US movie would (the same text files).
 
+## Scenes
+
+What the game voices, and where the Japanese data lives (read from
+`FFX_Data.vbf`, 2026-12-02; nothing extracted is kept).
+
+| Voice type | Data (Japanese, same shape under `US`) | Chosen by |
+| --- | --- | --- |
+| Story events and field scenes | `Sound_PC/Voice/JP/ffx_jp_voiceNN.fev` + `.fsb`: `voice01` to `voice20` (the first two digits of an event name, one per stretch of the story: 01 Zanarkand, 03 Besaid, 04 Kilika, 07 Luca, 08 Mi'ihen, 12 Guadosalam, 14 and 15 Macalania, 19 Home, 20 Sin), `205`, `270` and `nagisetsu`; about 18,000 event names (`NNNNNNxx`: scene, line, speaker) | `FmodVoice_read` 0x0070add0: the id, then `Voice/VoiceIDMapper.txt` (8,730 names, one table for both languages), then the project by the name's first two digits |
+| Battle voices (attacks, Shout, damage lines) | `ffx_jp_voice_btl.fev`, `ffx_jp_voice_btl_iop.fev` (its bank is streamed) | the battle code, by character and action |
+| Voice to project map | `Voice/JP/VoiceFevMapper.txt` | `FmodVoice_dataChange` 0x0070a630 |
+| FMV audio | inside the movie: `Video/<name>_jp.webm` or `_us.webm`; per-language list `Video/<lang>/FFX_VideoList.txt` (61 movies) | `createVideoIndexMap` 0x006d82f0 |
+| Blitzball, menus, sphere grid | no voice project of their own: only three voice ids reach a `bltz*` script, and the menus play effects (`SFX/JP/NNNN.fev`, 604 projects, the same count as `US`) | `soundInit` 0x00707080 |
+
+The event scripts (`.ebp`, `.bin`) are the same files under either voice
+language and name voice ids, not files, so a scene's flow (it advances on
+its voice's end) depends only on the length of the line in the chosen
+language.
+
+Of the 61 movies in the list, 33 have an `_us` and a `_jp` file (the
+English and Japanese dub); the other 28 are listed under the same `_jp` file
+in both lists, so they play Japanese audio under the English voice too.
+Both lists point at files that exist.
+
+Data differences that matter to the port:
+
+- Eight names in `VoiceIDMapper.txt` exist in a `US` project but in no `JP`
+  project (`020201td`, `035154gb`, `042034td`, `042035yn`, `050601td`,
+  `050602td`, `070204ga`, `100819wk`); twenty exist in `JP` but not in `US`
+  (`094113gb` to `094118ga`, `153202yn`, `163902wk`, `165474yn`,
+  `165481yn`, `182061yn`, `203402yn` to `203409yn`, `271208td`). Only
+  `070204ga` (the test map `testpub2`) and `163902wk` (`bvyt1000`) are named
+  by an event script; the rest are unused. FMOD answers a name a group does
+  not hold with `FMOD_ERR_EVENT_NOT_FOUND` (0x59) and the game prints
+  `voiceRead: mVoiceEvent not find!` and goes on without the voice. The
+  host's `EventGroupI::getEvent` always returned a handle; it now answers
+  0x59 when the engine's project has no event of that name
+  (`Engine::has_event_named`), as FMOD does.
+- Event length. The game ends a voice at the project's `length_ms`
+  (`Event::getInfo`, `FmodVoice+0x6c`); the mixer ends it at the end of the
+  wave data. The game-data test
+  `every_voice_event_is_as_long_as_its_sample` (`cargo test --release -p
+  ffx-sound --test game_data`) checks every voice event in `Voice/US` and
+  `Voice/JP` against its sample: a line must not be cut early by more than
+  one 30 Hz update, nor held longer than a second.
+
+Seeing what a scene does: `FFX_HOST_EVENT_TRACE=1` makes the host log
+`fmod: update N: start project/group/name (project X ms, sample Y ms)`,
+`end ...`, `not found project/group/name` and `no wave for ...` for every
+sound event (lines starting `fmod:` in the run's log). `FFX_HOST_OPEN_LOG`
+lists the files. `tools/replays/jpvoice-gen.sh n...` writes
+`tools/replays/jpvoice-<n>.txt`: developer save `n` loaded in lockstep, its
+scene left to run alone for 3,000 updates with the event count read every
+150 updates, so a scene that stalls shows as a count that stops.
+
 ## Proof
 
 - Unit tests: `ffx_bridge::voice` (the mapping touches only kinds 1 and 2,

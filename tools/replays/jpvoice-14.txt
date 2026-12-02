@@ -1,0 +1,69 @@
+# Developer save 14 for the voice language check (tools/replays/jpvoice-gen.sh).
+load devsave 14 lockstep
+lockstep on
+pin
+read 0x0112ca90 4
+audiomark start
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+wait 150
+read 0x01325d94 4
+read 0x0112d67c 2
+audiomark end
+read 0x0112ca90 4
+read 0x00ccb9a8 12
