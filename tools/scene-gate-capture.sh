@@ -68,7 +68,7 @@ else
     limit=1800
 fi
 cargo build -q --release -p ffx-harness --example replay || exit 1
-FFX_GFX=1 FFX_TEST_VOLUME=0 FFX_GAME_DIR="${FFX_GAME_DIR:-$HOME/steam-games/FFX-X2-HD}" timeout "$limit" \
+FFX_FIXES="${FFX_REPLAY_FIXES:-none}" FFX_GFX=1 FFX_TEST_VOLUME=0 FFX_GAME_DIR="${FFX_GAME_DIR:-$HOME/steam-games/FFX-X2-HD}" timeout "$limit" \
     target/release/examples/replay "$script" "$win\\draw.trace" $arg > "$lin/replay.out" 2>&1
 status=$?
 rm -rf "$dst"; mkdir -p "$dst"

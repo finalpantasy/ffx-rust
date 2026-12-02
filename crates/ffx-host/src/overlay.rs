@@ -3,7 +3,8 @@
 //!
 //! - **On when** mods run in a run that shows a window to a player: not
 //!   under the harness (`FFX_HARNESS`), not in replays, not without mods
-//!   ([`init`]). `FFX_OVERLAY=0` turns it off, `FFX_OVERLAY=1` on under the
+//!   (the game fixes mod alone is no mod here, `Loaded::runs_other_mods`;
+//!   [`init`]). `FFX_OVERLAY=0` turns it off, `FFX_OVERLAY=1` on under the
 //!   harness too, `FFX_OVERLAY=open` with the window open from the start.
 //!   Off, every entry point returns at once and nothing of
 //!   the game changes.

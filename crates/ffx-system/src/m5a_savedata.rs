@@ -638,8 +638,31 @@ pub mod bridge {
     /// is full); row 0 of a list with room takes the first free number
     /// 1..199 (0 when none). State 5, timer 30; returns `fclose`'s `eax`.
     /// A file that doesn't open stores to address 0 (the original's
-    /// deliberate crash).
+    /// deliberate crash; the `save-write-failure` fix replaces it,
+    /// [`write_file_with`]).
     pub fn write_file(h: &mut impl Host, ebp: u32, slot: u32) -> u32 {
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::SaveWriteFailure);
+        write_file_with(h, ebp, slot, fix)
+    }
+
+    /// How many frames (calls of state 4) a file that will not open is
+    /// retried with the `save-write-failure` fix: about 2 s at 30 fps,
+    /// long enough for a virus scanner or a cloud sync to let go.
+    pub const WRITE_OPEN_TRIES: u32 = 60;
+
+    thread_local! {
+        /// The failed opens of the save in progress (the fix only; the
+        /// game thread runs the machine).
+        static OPEN_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// [`write_file`] with the `save-write-failure` fix given. Without it
+    /// the original, byte for byte. With it a file that does not open is
+    /// tried again on the next frames (state stays 4, [`WRITE_OPEN_TRIES`]
+    /// in all); after that, or when the write comes up short or `fclose`
+    /// fails (a full disk shows there, the CRT buffers), the save is
+    /// given up as a cancel does (click, state 6) and 0 is returned.
+    pub fn write_file_with(h: &mut impl Host, ebp: u32, slot: u32, fix: bool) -> u32 {
         let path = ebp.wrapping_sub(0x404);
         let mut row = slot;
         if rd(h, FULL) == 1 {
@@ -657,15 +680,37 @@ pub mod bridge {
         let mode = h.rebase(MODE_WRITE);
         let f = import(h, WFOPEN_IAT, Conv::Cdecl, &[path, mode]);
         if f == 0 {
-            h.write(0, 1u8);
+            if !fix {
+                h.write(0, 1u8);
+                return 0;
+            }
+            let fails = OPEN_FAILS.get() + 1;
+            if fails < WRITE_OPEN_TRIES {
+                OPEN_FAILS.set(fails);
+            } else {
+                give_up_write(h);
+            }
             return 0;
         }
+        OPEN_FAILS.set(0);
         let (size, buf) = (rd(h, SIZE), rd(h, BUFFER));
-        import(h, FWRITE_IAT, Conv::Cdecl, &[buf, 1, size, f]);
+        let written = import(h, FWRITE_IAT, Conv::Cdecl, &[buf, 1, size, f]);
         let r = import(h, FCLOSE_IAT, Conv::Cdecl, &[f]);
+        if fix && (written != size || r != 0) {
+            give_up_write(h);
+            return 0;
+        }
         wr(h, STATE, 5);
         wr(h, TIMER, 0x1e);
         r
+    }
+
+    /// The `save-write-failure` fix's exit: the save is cancelled (the
+    /// cancel click, state 6 frees the buffer and closes the menu).
+    fn give_up_write(h: &mut impl Host) {
+        OPEN_FAILS.set(0);
+        cdecl(h, CLICK, &[4]);
+        wr(h, STATE, 6);
     }
 
     /// The list focus on row `TOP + CURSOR` (`0x00702cd0`).
@@ -981,5 +1026,176 @@ pub mod bridge {
         let t = cdecl(h, TROPHY_MANAGER, &[]);
         h.call_sym(TROPHY_POST_UPDATE, Conv::Thiscall(t), &[]);
         t
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    use ffx_bridge::{IMAGE_BASE, Mem};
+    use std::collections::HashMap;
+
+    const F_WSPRINTF: u32 = 0x7000_0001;
+    const F_WFOPEN: u32 = 0x7000_0002;
+    const F_FWRITE: u32 = 0x7000_0003;
+    const F_FCLOSE: u32 = 0x7000_0004;
+    const F_CLICK: u32 = CLICK;
+    const FRAME: u32 = 0x2000_0000;
+    const FILE: u32 = 0x1234;
+
+    /// Game memory as a byte map (the image at its own base, so symbols
+    /// rebase to themselves) and the five callees the writer reaches.
+    struct Mock {
+        mem: HashMap<u32, u8>,
+        /// The `_wfopen` call that first opens (1 = the first); 0 never.
+        opens_at: u32,
+        opens: u32,
+        /// What `fwrite` returns instead of `size`, when set.
+        short: Option<u32>,
+        fclose_result: u32,
+        writes: u32,
+        clicks: Vec<u32>,
+    }
+
+    impl Mem for Mock {
+        fn read_bytes(&self, addr: u32, out: &mut [u8]) {
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = self
+                    .mem
+                    .get(&(addr + u32::try_from(i).unwrap()))
+                    .copied()
+                    .unwrap_or(0);
+            }
+        }
+        fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+            for (i, b) in data.iter().enumerate() {
+                self.mem.insert(addr + u32::try_from(i).unwrap(), *b);
+            }
+        }
+        fn image_base(&self) -> u32 {
+            IMAGE_BASE
+        }
+    }
+
+    impl Host for Mock {
+        fn call(&mut self, addr: u32, _conv: Conv, args: &[u32]) -> u32 {
+            match addr {
+                F_WSPRINTF => 0,
+                F_WFOPEN => {
+                    self.opens += 1;
+                    u32::from(self.opens_at != 0 && self.opens >= self.opens_at) * 0x5000
+                }
+                F_FWRITE => {
+                    self.writes += 1;
+                    self.short.unwrap_or(args[2])
+                }
+                F_FCLOSE => self.fclose_result,
+                F_CLICK => {
+                    self.clicks.push(args[0]);
+                    0
+                }
+                _ => panic!("unexpected call {addr:#x}"),
+            }
+        }
+        fn scratch(&mut self) -> u32 {
+            0x3000_0000
+        }
+    }
+
+    /// A machine in state 4 on a list row with a file number, a 0x40
+    /// byte save buffer, and the imports wired to the mock.
+    fn machine(opens_at: u32) -> Mock {
+        let mut m = Mock {
+            mem: HashMap::new(),
+            opens_at,
+            opens: 0,
+            short: None,
+            fclose_result: 0,
+            writes: 0,
+            clicks: Vec::new(),
+        };
+        for (slot, f) in [
+            (WSPRINTFW_IAT, F_WSPRINTF),
+            (WFOPEN_IAT, F_WFOPEN),
+            (FWRITE_IAT, F_FWRITE),
+            (FCLOSE_IAT, F_FCLOSE),
+        ] {
+            wr(&mut m, slot, f);
+        }
+        wr(&mut m, STATE, 4);
+        wr(&mut m, SIZE, 0x40);
+        wr(&mut m, BUFFER, 0x4000_0000);
+        // row 1 is file number FILE
+        wr(&mut m, FILES + 12, FILE);
+        m
+    }
+
+    fn call(m: &mut Mock, fix: bool) -> u32 {
+        bridge::write_file_with(m, FRAME, 1, fix)
+    }
+
+    #[test]
+    fn open_failure_without_the_fix_stores_to_address_0() {
+        let mut m = machine(0);
+        assert_eq!(call(&mut m, false), 0);
+        assert_eq!(m.mem.get(&0), Some(&1), "the original's deliberate crash");
+        assert_eq!(rd(&m, STATE), 4);
+    }
+
+    #[test]
+    fn open_failure_with_the_fix_retries_then_cancels() {
+        let mut m = machine(0);
+        for n in 1..bridge::WRITE_OPEN_TRIES {
+            assert_eq!(call(&mut m, true), 0, "call {n}");
+            assert_eq!(rd(&m, STATE), 4, "call {n} stays in state 4");
+        }
+        assert_eq!(m.clicks.len(), 0);
+        assert_eq!(call(&mut m, true), 0);
+        assert_eq!(rd(&m, STATE), 6, "the cancel state");
+        assert_eq!(m.clicks, [4], "the cancel click");
+        assert_eq!(m.mem.get(&0), None, "no store to address 0");
+        assert_eq!(m.writes, 0);
+        // the next save starts its tries over
+        assert_eq!(call(&mut m, true), 0);
+        wr(&mut m, STATE, 4);
+        assert_eq!(call(&mut m, true), 0);
+        assert_eq!(rd(&m, STATE), 4);
+    }
+
+    #[test]
+    fn a_lock_that_lets_go_saves_once() {
+        let mut m = machine(3);
+        assert_eq!(call(&mut m, true), 0);
+        assert_eq!(call(&mut m, true), 0);
+        assert_eq!((rd(&m, STATE), m.writes), (4, 0));
+        assert_eq!(call(&mut m, true), 0, "fclose's 0");
+        assert_eq!((rd(&m, STATE), rd(&m, TIMER), m.writes), (5, 0x1e, 1));
+        assert_eq!(m.clicks.len(), 0);
+        assert_eq!(m.mem.get(&0), None);
+        // the count restarted: a later save gets all its tries
+        wr(&mut m, STATE, 4);
+        m.opens_at = 0;
+        for _ in 1..bridge::WRITE_OPEN_TRIES {
+            call(&mut m, true);
+        }
+        assert_eq!(rd(&m, STATE), 4);
+    }
+
+    #[test]
+    fn a_short_write_or_a_failed_close_cancels_with_the_fix_only() {
+        for (short, close) in [(Some(0x10), 0), (None, u32::MAX)] {
+            let mut m = machine(1);
+            m.short = short;
+            m.fclose_result = close;
+            assert_eq!(call(&mut m, true), 0);
+            assert_eq!((rd(&m, STATE), m.clicks.len()), (6, 1));
+
+            let mut m = machine(1);
+            m.short = short;
+            m.fclose_result = close;
+            assert_eq!(call(&mut m, false), close, "the original ignores both");
+            assert_eq!((rd(&m, STATE), rd(&m, TIMER)), (5, 0x1e));
+            assert_eq!(m.clicks.len(), 0);
+        }
     }
 }

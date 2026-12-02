@@ -134,6 +134,19 @@ tools/build-host.sh        # x86_64-pc-windows-msvc, through cargo xwin (Unicorn
   needs Java (`playerglobal`): PC2 has none, so its `ffx-rust.exe` is built
   on the main machine and copied in (`run-all.sh` with `FFX_NO_BUILD=1`
   uses the one in `target/`).
+- Building `ffx-rust` with `--features swf` on Linux (WSL): the same Java
+  requirement. Install a JRE, or, with only a Windows JRE, put a `java`
+  script first on `PATH` that runs `java.exe` and turns every absolute
+  argument into a Windows path with `wslpath -w` (the Linux build used
+  this; `java.exe` cannot open the Linux paths the build passes it).
+  Without `swf`, no Java is needed (`--no-default-features`, null Iggy).
+- Tests on a game folder under `/mnt/` (WSL's mount of a Windows drive):
+  the scene loads read the folder synchronously, so a load can spread over
+  more than one late frame. `the_real_clock_paces_the_updates_as_the_original`
+  then allows 32.0 updates/s for the windows after a slow one (it is 30.7
+  elsewhere); `FFX_NOU_LOAD_SLACK=1` asks for the same on any platform. The
+  test skips itself in a debug build (too slow to hold 30 updates/s):
+  `FFX_NOU_DEBUG_CLOCK=1` runs it anyway.
 - `FFX_HOST_NOTES=1`: the run's notes (turns, Iggy calls, FMOD loads, a
   game thread that failed) on stderr as they happen (the harness's
   `notes` lists them too); `FFX_HOST_IGGY_OUT=DIR` (feature `swf`): every
@@ -1079,7 +1092,8 @@ size. `Resolution` in `GameSetting.ini` still sets the game's internal
 size. For example, `Resolution=3840*2160` renders at 4K inside a
 1280×720 window. The window fits the image to its current client area
 and maps pointer input through the fitted viewport. This option applies
-to the standalone game's captioned window.
+to the standalone game's captioned window. The in-game Video menu can
+change the internal render resolution while keeping the client size.
 
 `FFX_HOST_WGPU_BACKEND` (`vulkan`, `dx12`, `metal`, `gl`) and
 `FFX_HOST_WGPU_ADAPTER` (a part of the adapter's name, e.g. `llvmpipe`)

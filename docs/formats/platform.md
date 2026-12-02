@@ -266,6 +266,8 @@ product GUID's first dword; `CoUninitialize`). A match makes a
 `g_XInputPadCount` (`0x00cca30c`) while it is below 4: **the index is the
 enumeration order, not the controller's XInput slot**. Without a pad the
 game never calls XInput.
+The host's `xinput-slot-order` fix (`docs/fixes.md`) maps the game's index to the
+n-th connected XInput slot, so a pad in slot 1 to 3 works.
 
 | Class | vtable | Update | State |
 |---|---|---|---|
@@ -535,7 +537,9 @@ picture movie is never played. Its only real user is the Farplane
 (`ikai0800`, worker 25 entry 0: movie 104, flags `0x480`, `0x80` the
 loop; the others are the dev maps `test01`/`test11`), whose background
 video therefore never shows on PC. ffx-demaster (`docs/patches.md`) and
-Nexus mod 355 replace the branch with `90 90`.
+Nexus mod 355 replace the branch with `90 90`. ffx-rust's `farplane-video`
+fix (`docs/fixes.md`) starts the movie on 0 instead; a headless run at the
+Farplane played it (a 90-frame loop).
 
 Texture videos (video on map geometry, no sound) use a second player in
 the scene (`scene+0xde8`, `PhyreScene_textureVideoLoad` `0x0066fb70`,

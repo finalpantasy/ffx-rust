@@ -3252,6 +3252,7 @@ fn save_files_match_the_original() {
             t.skip = 4;
             if opens {
                 // a file that doesn't open stores to address 0: both fault
+                // (the fix off: the oracle compares the original)
                 let what = format!("WriteFile #{case}");
                 t.check_framed(
                     &what,
@@ -3259,7 +3260,7 @@ fn save_files_match_the_original() {
                     Conv::Cdecl,
                     &[slot],
                     sv::bridge::WRITE_FRAME,
-                    |m, ebp| Out::U32(sa::write_file(m, ebp, slot)),
+                    |m, ebp| Out::U32(sa::write_file_with(m, ebp, slot, false)),
                 );
             }
         }

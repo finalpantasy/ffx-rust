@@ -8,7 +8,10 @@ Builds the SDK (mods/sdk) into STAGE/modding and each bundled mod
 STAGE/mods/<its id>, with `dotnet build -c Release`. The builds are
 deterministic and carry no path of this machine (PathMap, no PDBs); a mod's
 folder gets no copy of the SDK (ffx-rust's modding/ is the one), no PDBs
-and no XML docs. Needs the .NET 10 SDK (`dotnet`, or DOTNET).
+and no XML docs. A mod without a project (no code: `ffx-rust.fixes`, whose
+switches the launcher and the F8 window show) is copied as it is: its
+`mod.toml`, `settings.default.toml` and `README.txt`. Needs the .NET 10 SDK
+(`dotnet`, or DOTNET) when a bundled mod has code.
 """
 
 import os
@@ -54,6 +57,19 @@ def bundled():
     return [l.strip() for l in lines if l.strip() and not l.lstrip().startswith("#")]
 
 
+# What a mod without code carries into the package (tools/release-files.py
+# allows these by place and kind).
+CODELESS_FILES = ("mod.toml", "settings.default.toml", "README.txt")
+
+
+def copy_codeless(src, dest):
+    """A mod with no project: its manifest and settings, nothing built."""
+    dest.mkdir(parents=True)
+    for name in CODELESS_FILES:
+        if (src / name).is_file():
+            shutil.copy2(src / name, dest / name)
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -67,9 +83,15 @@ def main():
         src = REPO / "mods" / folder
         manifest = tomllib.loads((src / "mod.toml").read_text(encoding="utf-8"))
         mod_id = manifest.get("id") or folder
+        dest = stage / "mods" / mod_id
+        project = next(src.glob("*.csproj"), None)
+        if project is None:
+            if "assembly" in manifest:
+                sys.exit(f"build-mods: {folder} names an assembly but has no .csproj")
+            copy_codeless(src, dest)
+            continue
         with tempfile.TemporaryDirectory() as tmp:
-            build(next(src.glob("*.csproj")), Path(tmp))
-            dest = stage / "mods" / mod_id
+            build(project, Path(tmp))
             dest.mkdir(parents=True)
             for p in Path(tmp).iterdir():
                 if p.name.startswith("FfxRust.Modding.") or p.suffix in (".pdb", ".xml"):

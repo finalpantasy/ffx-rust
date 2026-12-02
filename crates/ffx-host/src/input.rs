@@ -169,6 +169,7 @@ pub(crate) mod trace {
 
     /// The window's activation (`WM_ACTIVATE`): each change, the first
     /// few times.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows platform notes it
     pub fn activation(window: u32, state: u32) {
         changed("activate", i64::from(state), || {
             let what = match state {
@@ -184,6 +185,7 @@ pub(crate) mod trace {
     /// A game controller or other device arrived (`WM_DEVICECHANGE`); the
     /// game's rescan follows. Each one is a new value, so the cap is the
     /// limit.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows platform notes it
     pub fn device_arrival() {
         static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -196,6 +198,7 @@ pub(crate) mod trace {
     }
 
     /// The outcome of asking Windows for device notifications.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows platform notes it
     pub fn device_notification(ok: bool) {
         static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -861,6 +864,79 @@ pub fn enum_objects(e: &mut Exec, args: &Args) -> Ret {
     Ret::eax(0)
 }
 
+/// The `XInput` slots (0 to 3) the game can poll.
+const XINPUT_SLOTS: u32 = 4;
+
+/// The `xinput-slot-order` fix (`docs/fixes.md`): the `XInput` slot of the
+/// game's pad index `logical`, the n-th connected slot in `connected`.
+/// `Input_AddPadDevice` (`0x006240e0`) numbers the pads in the order it
+/// finds them, not by their slot (docs/formats/platform.md), so the only
+/// controller, in slot 1, is the game's pad 0.
+#[must_use]
+pub fn slot_for(connected: [bool; 4], logical: u32) -> Option<u32> {
+    (0..XINPUT_SLOTS)
+        .filter(|&s| connected[s as usize])
+        .nth(logical as usize)
+}
+
+/// How long a slot found empty is left alone before it is probed again:
+/// polling an empty `XInput` slot is slow on Windows, and the game polls
+/// every index at every frame.
+const EMPTY_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When each slot was last found empty (`None`: connected, or not probed).
+type EmptySince = [Option<std::time::Instant>; 4];
+
+/// The slot the platform is asked about for the game's index `user`:
+/// `user` itself without the fix (the original), else [`slot_for`] over the
+/// slots `connected` answers for, probed only as far as needed (a pad in
+/// slot 0 costs no more than the original's poll). A slot found empty is
+/// not probed again for [`EMPTY_RECHECK`] (`empty`, read at `now`), so with
+/// no pad the fix costs less than the original's four polls; a pad plugged
+/// in is seen within that second. `None`: no such pad.
+fn real_slot(
+    fix: bool,
+    user: u32,
+    empty: &mut EmptySince,
+    now: std::time::Instant,
+    mut connected: impl FnMut(u32) -> bool,
+) -> Option<u32> {
+    if !fix {
+        return Some(user);
+    }
+    let mut mask = [false; 4];
+    let mut seen = 0;
+    for s in 0..XINPUT_SLOTS {
+        let i = s as usize;
+        if empty[i].is_some_and(|t| now.saturating_duration_since(t) < EMPTY_RECHECK) {
+            continue;
+        }
+        if connected(s) {
+            empty[i] = None;
+            mask[i] = true;
+            seen += 1;
+            if seen > user {
+                break;
+            }
+        } else {
+            empty[i] = Some(now);
+        }
+    }
+    slot_for(mask, user)
+}
+
+/// [`real_slot`] against the platform's pads, with the fix's flag.
+fn platform_slot(user: u32) -> Option<u32> {
+    static EMPTY: std::sync::Mutex<EmptySince> = std::sync::Mutex::new([None; 4]);
+    let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::XinputSlotOrder);
+    let mut empty = EMPTY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    real_slot(fix, user, &mut empty, std::time::Instant::now(), |s| {
+        platform::get().xinput_state(s).is_ok()
+    })
+}
+
 /// `XInputGetState(user, &state)`: the host's pad (`XINPUT_STATE`, 16
 /// bytes in both builds), with the VR controllers ([`xinput_answer`]); no
 /// host pad when the real devices are not used.
@@ -875,7 +951,9 @@ pub fn xinput_get_state(e: &mut Exec, args: &Args) -> Ret {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let host = real();
     let real = if host {
-        platform::get().xinput_state(user)
+        platform_slot(user).map_or(Err(NOT_CONNECTED), |slot| {
+            platform::get().xinput_state(slot)
+        })
     } else {
         Err(NOT_CONNECTED)
     };
@@ -932,7 +1010,9 @@ pub fn xinput_set_state(e: &mut Exec, args: &Args) -> Ret {
     e.mem().read_bytes(a(args, 1), &mut v);
     let user = a(args, 0);
     let real = if real() {
-        platform::get().xinput_set_state(user, v)
+        platform_slot(user).map_or(NOT_CONNECTED, |slot| {
+            platform::get().xinput_set_state(slot, v)
+        })
     } else {
         NOT_CONNECTED
     };
@@ -1023,6 +1103,101 @@ pub fn register(t: &mut Table) {
 mod tests {
     use super::*;
     use ffx_bridge::VecMem;
+
+    #[test]
+    fn slot_for_picks_the_nth_connected_slot() {
+        let only_slot_1 = [false, true, false, false];
+        assert_eq!(slot_for(only_slot_1, 0), Some(1));
+        assert_eq!(slot_for(only_slot_1, 1), None);
+        let gap = [true, false, true, false];
+        assert_eq!(slot_for(gap, 0), Some(0));
+        assert_eq!(slot_for(gap, 1), Some(2));
+        assert_eq!(slot_for(gap, 2), None);
+        assert_eq!(slot_for([false; 4], 0), None);
+        assert_eq!(slot_for([true; 4], 3), Some(3));
+        assert_eq!(slot_for([true; 4], 4), None);
+    }
+
+    #[test]
+    fn real_slot_follows_the_connected_pad_with_the_fix() {
+        let now = std::time::Instant::now();
+        let mut probed = Vec::new();
+        let on = |present: [bool; 4], user, probed: &mut Vec<u32>| {
+            real_slot(true, user, &mut [None; 4], now, |s| {
+                probed.push(s);
+                present[s as usize]
+            })
+        };
+        assert_eq!(on([false, true, false, false], 0, &mut probed), Some(1));
+        assert_eq!(probed, [0, 1], "stops at the pad it wants");
+        assert_eq!(on([false, true, false, false], 1, &mut Vec::new()), None);
+        assert_eq!(on([true, false, true, false], 1, &mut Vec::new()), Some(2));
+        assert_eq!(on([false; 4], 0, &mut Vec::new()), None);
+        // slot 0 still costs the one probe the original makes
+        probed.clear();
+        assert_eq!(on([true, true, false, false], 0, &mut probed), Some(0));
+        assert_eq!(probed, [0]);
+    }
+
+    #[test]
+    fn real_slot_leaves_empty_slots_alone_for_a_second() {
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let mut empty = [None; 4];
+        let mut probes = 0;
+        // no pad, the game polls users 0 to 3: the first call probes all four
+        for user in 0..4 {
+            let got = real_slot(true, user, &mut empty, t0, |_| {
+                probes += 1;
+                false
+            });
+            assert_eq!(got, None);
+        }
+        assert_eq!(probes, 4, "one probe per slot, as many as the original");
+        // within the second: no probes at all
+        let soon = t0 + Duration::from_millis(900);
+        for user in 0..4 {
+            assert_eq!(
+                real_slot(true, user, &mut empty, soon, |_| {
+                    probes += 1;
+                    false
+                }),
+                None
+            );
+        }
+        assert_eq!(probes, 4, "empty slots are not probed again at once");
+        // a pad plugged into slot 2 is seen after the second
+        let later = t0 + Duration::from_millis(1100);
+        let got = real_slot(true, 0, &mut empty, later, |s| s == 2);
+        assert_eq!(got, Some(2));
+        // and a connected slot is probed at every call
+        let mut again = 0;
+        let got = real_slot(true, 0, &mut empty, later, |s| {
+            again += 1;
+            s == 2
+        });
+        assert_eq!(got, Some(2));
+        assert_eq!(again, 1, "slots 0 and 1 were just found empty");
+    }
+
+    #[test]
+    fn real_slot_is_the_index_without_the_fix() {
+        let mut probes = 0;
+        for user in 0..4 {
+            let got = real_slot(
+                false,
+                user,
+                &mut [None; 4],
+                std::time::Instant::now(),
+                |_| {
+                    probes += 1;
+                    true
+                },
+            );
+            assert_eq!(got, Some(user), "the original passes the index on");
+        }
+        assert_eq!(probes, 0, "no probing without the fix");
+    }
 
     #[test]
     fn the_real_devices_are_used_off_the_background_harness_on_windows() {

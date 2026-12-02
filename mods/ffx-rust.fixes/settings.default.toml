@@ -26,3 +26,15 @@ dpi-aware = true
 # @label Keep the display awake
 # @restart
 keep-display-awake = true
+# A save that cannot be written (the file is locked or the disk is full) no longer crashes the game.
+# @label Survive a failed save
+# @restart
+save-write-failure = true
+# A crash or power loss while the game saves no longer destroys the old save.
+# @label Safe save writes
+# @restart
+save-atomic-write = true
+# The controller works in any XInput slot, not only slot 0.
+# @label Controller in any slot
+# @restart
+xinput-slot-order = true

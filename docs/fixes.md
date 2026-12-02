@@ -17,10 +17,27 @@ settings folder (`mods/ffx-rust.fixes/settings.toml`, beside
 `GameSetting.ini`); a newer ffx-rust replaces only `settings.default.toml`.
 
 The fixes work in stock mode (`FFX_NO_MODS=1`) and with an exact `FFX_MODS`
-list too: the loader reads the settings file whatever mods run, and the
-`enabled` switch of the folder in `mods.toml` has no effect on them. The
+list too: the loader reads the settings file whatever mods run. The
 defaults are built into the program, so a package without the folder still
-gets them on.
+gets them on (only the package's `mods/ffx-rust.fixes` gives the launcher
+and the F8 window their switches: `tools/release/bundled-mods.txt` lists
+it, and `tools/release-files.py check` fails a package without its
+`mod.toml` and `settings.default.toml`).
+
+The fixes mod alone does not turn the mod overlay (F8 window, corner text) on:
+`ffx-rust` asks `Loaded::runs_other_mods`, which ignores this mod, so a run
+whose only mod is the fixes shows the stock game as before. The F8 window
+lists the fixes whenever another mod brings the overlay up; the launcher's
+mod page always lists them.
+
+The `enabled` switch of the folder (the mod's line in the launcher and
+the F8 window, `disabled = ["ffx-rust.fixes"]` in `mods.toml`, or
+`enabled = false` in its `mod.toml`) turns all of the defaults and the
+settings file off from the next start: the game then runs as the original,
+and the start logs `fixes: the ffx-rust.fixes mod is turned off`. It
+counts in every kind of run, including `FFX_NO_MODS=1` and an exact
+`FFX_MODS` list (the fixes never need the mod to be loaded; only its
+switch is read). `FFX_FIXES` still wins over it.
 
 ### `FFX_FIXES`
 
@@ -34,6 +51,7 @@ An environment variable that wins over the file, in every kind of run:
 | `a,b` | exactly these |
 | `-a,-b` | the run's fixes as they would be, minus these (a player's run: defaults and file; the harness: the defaults) |
 | `@path` | the list in the file (comma or line separated) |
+| `@path`, file missing, unreadable or empty | a warning in the log (`fixes: FFX_FIXES: cannot read ...; ignored`); the run's fixes stay as they would be without `FFX_FIXES` (a player's run: defaults and file; the harness: none) |
 
 Entries are read in order: `id` turns a fix on, `-id` off, `none` all off,
 `all` all on (`all,-dpi-aware`); `-all` is `none`. A list of only `-id` entries starts from
@@ -46,7 +64,22 @@ A value in the file that is not `true` or `false` counts as the default
 start logs one note, `fixes on: a, b` (`FFX_HOST_NOTES=1` prints notes).
 
 A player's run is the predicate `mods` use: `(player || launcher defaults)
-&& !harness && no replay` (`crates/ffx-host/src/bin/ffx-rust.rs`).
+&& !harness && no replay` (`ffx_host::fixes::is_player_run`, called from
+`crates/ffx-host/src/bin/ffx-rust.rs`). Replays and the harness
+(`tools/replays/run-all.sh`, `tools/scene-gate-capture.sh`) also pass
+`FFX_FIXES=none`; `FFX_REPLAY_FIXES=<list>` replaces that on purpose
+(`docs/harness.md`, "Two processes").
+
+### The 32-bit hook
+
+The fixes do not apply to `FFX.exe` with the hook (`crates/ffx-hook`,
+`dinput8.dll`). The hook never calls `ffx_bridge::fixes::set`, so the bits
+stay 0 there: the ported functions it installs
+(`MsCalcDamage` among them) take their original path, and the host
+fixes (`dpi-aware`, `keep-display-awake`) live in `ffx-host`, which the
+hook does not use. The hook exists to compare with the original and to
+test ports in the real game, which wants exactly that. A player gets the
+fixes from `ffx-rust`.
 
 ## The table
 
@@ -56,11 +89,72 @@ registry, the implementer's work not landed.
 
 | Id | Symptom | Function, address | Change | Source | Tests | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| `farplane-video` | The Farplane's background movie does not play | `Native_b00a_MovieStartPicture` `0x0076eb80` (`native_chr::native_b00a`) | Not in this build: the change is on the branch `claude/fx-farplane` until a game run at the Farplane shows the movie plays and ends | native_chr.rs (design scout); docs/formats/platform.md | on the branch | held |
+| `farplane-video` | The Farplane's background movie never plays on PC | `Native_b00a_MovieStartPicture` `0x0076eb80` (`native_chr::native_b00a`, inner `movie_start_with`) | The original takes `je` at `0x0076ebb4` when `graphicInitFMVPlayer` returns 0 (the player is set up), skipping `graphicPlayVideo(0)`, `g_WaitFramesByTime`, `g_MovieDone` and `g_MoviePictureOn`. On: 0 starts the movie and a nonzero result skips it. Off: the original's inverted check | docs/formats/platform.md (the `0x0076ebb4` branch); ffx-demaster and Nexus mod 355 patch the branch to `90 90` | `movie_start_keeps_the_inverted_check` (off), `movie_start_fixed_plays_on_success` (on), both also checking `g_MoviePictureOn` and `g_WaitFramesByTime`; `movie_start_picture_matches_the_original` (ffx-oracle, off, against the original for `graphicInitFMVPlayer` answers 0, 1, -1 and 0x100); headless game run at the Farplane, below (start and leaving the map; audio, D3D11 and other languages not checked) | landed |
 | `battle-over-16-hits` | An action with more than 16 hits on one target writes past the 16-entry damage results block (docs/formats/battle.md, "Known original bug") | `MsCalcDamage` `0x00789740` (`ffx_battle::damage::bridge::ms_calc_damage`) | The hit count is clamped at entry to 16 minus the results already in the block, so the loop and the count write stay within 16; the first 16 results are the original's | docs/formats/battle.md; FFX.exe `0x00789740` | `hits_to_append_caps_at_16_results` | landed |
 | `rumble-graded` | Rumble strength wraps instead of grading: the game keeps the low word of the 0..255 strength byte times 65535.0 (the double at `0x00b170d8`), so 1 gives 0xffff and 255 gives 0xff01 | `PadXInput_Update` `0x0062dba0` (`ffx_pother_b::m5p_framework_input_left2::xinput_pad_update`) | The product is divided by 255 first (byte times 257), so 0..255 maps onto 0..65535 in order and 255 is full motor speed | the original machine code and the constant in FFX.exe | `motor_word_original_wraps`, `motor_word_fixed_is_graded` | landed |
 | `dpi-aware` | The window has the wrong pixel size on a scaled display: without DPI awareness Windows scales the window, so 3840x2160 on a 150% display gives a smaller window | host (window), no port | The process is per-monitor DPI aware (V2), so the window has the pixel size the settings ask for; `FFX_HOST_DPI_AWARE=0` or `1` still wins when set | crates/ffx-host/src/platform/windows.rs `dpi_awareness` | `dpi_awareness_is_opt_in_without_the_fix`, `dpi_awareness_is_on_with_the_fix_unless_the_variable_says_0` | landed |
 | `keep-display-awake` | The system and display can sleep during play: the host's `SetThreadExecutionState` stand-in answered 1 and ignored the flags | host (imports), no port | The game's flags (as `PApplication_Startup` `0x00629a40` passes them, docs/formats/platform.md) go to the real `SetThreadExecutionState` on Windows, and the state is cleared at `ExitProcess`; not forwarded under `FFX_HARNESS` | crates/ffx-host/src/imports.rs `set_thread_execution_state` | `execution_state_is_not_forwarded_without_the_fix`, `execution_state_is_forwarded_with_the_fix_except_in_the_harness` | landed |
+| `save-write-failure` | A menu save whose file cannot be opened crashes the game: `_wfopen` returns NULL (a lock by antivirus, Steam Cloud or OneDrive, a read-only folder, a full disk) and the original stores a byte to address 0; a short `fwrite` or a failed `fclose` is not noticed | `SaveDataMachine_WriteFile` `0x006f0860`, state 4 of `SaveDataMachine_Update` `0x006f0950` (`ffx_system::m5a_savedata::bridge::write_file_with`) | A file that does not open is tried again on the next frames (60 calls, about 2 s, the machine stays in state 4); then, or when `fwrite` writes less than the buffer or `fclose` fails, the save is cancelled as the list's cancel does (click, state 6) and the function returns 0. No error popup: the game has none for a failed save | docs/formats/save.md; the Steam discussion of the crash at save spheres (Steam Cloud off stopped it) | `open_failure_without_the_fix_stores_to_address_0`, `open_failure_with_the_fix_retries_then_cancels`, `a_lock_that_lets_go_saves_once`, `a_short_write_or_a_failed_close_cancels_with_the_fix_only`; the fix-off path is the `WriteFile` case of `save_files_match_the_original` | landed |
+| `xinput-slot-order` | The only controller does nothing when it sits in XInput slot 1 to 3 (a Steam Input or DS4Windows virtual pad, a wireless pad that was turned off and on): the game polls the enumeration index, 0 for the first pad (`Input_AddPadDevice` `0x006240e0`, `g_XInputPadCount` `0x00cca30c`, docs/formats/platform.md), gets `ERROR_DEVICE_NOT_CONNECTED` and zeroes the pad; rumble goes to the same wrong slot | host (input), no port: `PadXInput_Update` `0x0062dba0` is unchanged | The game's index n reaches the n-th connected `XInput` slot (slots 0 to 3 probed, a slot found empty not again for 1 s, so a pad that moves slot or reconnects keeps working within a second and no pad costs fewer polls than the original's four per frame), for `XInputGetState` and `XInputSetState` alike; the VR pad's index is not remapped | crates/ffx-host/src/input.rs `slot_for`, `real_slot` | `slot_for_picks_the_nth_connected_slot`, `real_slot_follows_the_connected_pad_with_the_fix`, `real_slot_leaves_empty_slots_alone_for_a_second`, `real_slot_is_the_index_without_the_fix` | landed |
+| `save-atomic-write` | Every save is written in place: the game opens `ffx_NNN` with `"wb"` (truncating it at once), writes 0x6900 bytes with one `fwrite`, then `fclose`s. The autosave `ffx_000` is written on every map entry, so a crash, kill or power loss in that window leaves an empty or partial file that fails `SaveDataCheckCrc`; the load screen then zeroes it and shows the bad-data popup 0x208. `GameSetting.ini` does the same on every Esc-menu close | `SaveDataManager_debugSave_Internal` `0x006f0510`, `SaveDataMachine_WriteFile` `0x006f0860`, `Settings_Save` `0x00401d80` (host, no port: `ffx_host::files::Files::open`, `close`) | A write open of `ffx_*` or `GameSetting.ini` in the documents folder goes to `<name>.tmp` beside it; `fclose`/`CloseHandle` flushes it and replaces the final file by rename, so the old file stays whole until the new one is complete. The rename is retried for about 2 s (a virus scanner or cloud sync can hold the old file for a moment); if it never goes through, the `.tmp` is copied over the final file in place, as the original's write did; only if that fails too is the `.tmp` removed and the old file kept (noted in the host log; `fclose` still returns 0, as the close has no way to report). Stray `.tmp` files are deleted at the first such open of a folder. Not under `FFX_HARNESS` (the harness compares file bytes; `atomic_wanted`). Not yet run end to end on the shipped exe with the harness off | FFX.exe functions at left; docs/formats/save.md | `atomic_write_keeps_the_old_file_until_close`, `atomic_write_replaces_on_close`, `original_write_truncates_at_open`, `atomic_target_rules`, `a_failed_replace_keeps_the_old_file`, `a_blocked_rename_falls_back_to_a_copy_in_place`, `a_harness_run_writes_in_place` | landed |
+
+### Evidence: `farplane-video` (2026-12-01)
+
+A headless run of `ffx-rust` (null gfx and wgpu offscreen, `FFX_HOST_PLATFORM=headless`,
+harness, no window) on a copy of a mid-game save (Guadosalam) whose
+map word was set to `ikai0800` (map 213; entry 213 of the map name table
+`eventid.bin` builds, `initEventList` `0x00907f50`; the save's CRC
+recomputed, `loadsave <path>`). `FFX_FIXES` set per run; the harness runs
+with no fixes unless asked.
+
+| Run | `g_MoviePictureOn` (`0x0112a00c`) | Player (`+0x6d0` playing, `+0x6d8` frame) | Files opened | Picture |
+| --- | --- | --- | --- | --- |
+| `FFX_FIXES=none` (the original's branch) | 0 | not playing, frame 0 for 3,600 updates | no `fal_jp.webm` | grey void behind the rock path |
+| `FFX_FIXES=farplane-video` | 1 (`g_WaitFramesByTime` 1) | playing, frame 0, 14, 30, 47 ... 14,470 over 14,400 updates; never paused or ended | `video/fal_jp.webm` once | the golden Farplane video fills the sides |
+
+The movie is a loop: `graphicInitFMVPlayer(104, 0x80)` loops, and
+`graphicGetVideoEndTime` (`0x00641140`) answers 90 frames, so the frame
+counter (it counts shown frames, not the position in the file) passes the
+end about 160 times in 14,400 updates with the file opened once. Five
+shots taken 45 frames apart (counter 462, 508, 552, 597, 642) all differ
+byte for byte, including the two a loop apart (462 and 552, both 12 into
+the loop, but the counter was read two frames after the wait, so the
+shots are not exactly aligned); the shots show the movie moving, not that
+it repeats. A looping movie never reports ended (`platform.md`, "Threads,
+timing and sound"), so "ends" never happens at the Farplane; the other
+movies (`0xb000`) are not changed.
+
+#### Leaving the Farplane (2026-12-01)
+
+The same save and build, 600 updates in the Farplane, then the harness
+command `devsave 12` (the game's `TkDebugLoadViewerSave`, which calls
+`AtelSetEventJump` `0x0086fec0` to map 148, the S.S. Liki's corridor), 900
+updates there, wgpu offscreen:
+
+| Run | In the Farplane (+600) | After the jump and 900 updates |
+| --- | --- | --- |
+| `none` | `g_MoviePictureOn` 0, player not playing, frame 0 | `g_MoviePictureOn` 0, `g_WaitFramesByTime` 0, not playing, frame 0 |
+| `farplane-video` | `g_MoviePictureOn` 1, `g_WaitFramesByTime` 1, playing, frame 599 | `g_MoviePictureOn` 0, `g_WaitFramesByTime` 0, not playing (the frame word stays at 603 and no longer advances), nothing paused or ended |
+
+`g_MovieDone` (`0x00c40e2c`) is 1 in both. The shot of map 148 after the
+jump is byte-identical between the two runs (sha-256 prefix `4ca0cf4e`), and
+no `fal_jp.webm` is opened again. So the map change clears the picture flag
+and stops the player without the movie natives, and nothing carries into
+the next map in these flags. Limits: the jump is the developer warp, not
+the Farplane's own exit script (which was not run), the player object is
+stopped, and whether it is freed was not checked (the manager at
+`0x32e4f4a0` is the same before and after), and no battle or second movie
+followed. Run once.
+
+#### Not checked
+
+- Audio: `FFX_RUST_AUDIO_OUT=0` throughout, so the file's Vorbis track was
+  not heard, and the earlier runs showed the same FMOD/VIRTUOS file-open
+  errors with the fix on and off (not re-checked); only the decode, the frame counter and the picture were checked.
+- The real D3D11 presentation: the pictures come from the wgpu offscreen
+  path (and the Null path for the flags), not a window.
+- Other languages: only `fal_jp.webm` ran; the per-language
+  `FFX_VideoList.txt` was not varied.
 
 ## Adding a fix
 
