@@ -154,12 +154,26 @@ impl Com {
     }
 
     /// `Release`: the new count. An object at 0 stays known (its block is
-    /// not reused, so a stale pointer still names it in the log).
+    /// not reused, so a stale pointer still names it in the log) until
+    /// [`Com::forget`] takes it.
     pub fn release(&mut self, handle: u32) -> u32 {
         self.objects.get_mut(&handle).map_or(0, |o| {
             o.refs = o.refs.saturating_sub(1);
             o.refs
         })
+    }
+
+    /// Takes the object at `handle` out of the table once its last
+    /// reference is gone, and says whether it did. An object that holds a
+    /// reference again, or is not known, stays as it is. The caller gives
+    /// the object's block back to the heap (the leak: every object a game
+    /// ever released stayed here, about 12,400 for each map load).
+    pub fn forget(&mut self, handle: u32) -> bool {
+        if self.objects.get(&handle).is_some_and(|o| o.refs == 0) {
+            self.objects.remove(&handle);
+            return true;
+        }
+        false
     }
 
     /// How many objects are alive, per class name.
@@ -269,6 +283,31 @@ mod tests {
                 crate::com_methods::Returns::Void
             )
         );
+    }
+
+    /// A released object leaves the table only through `forget`; one that
+    /// holds a reference, or that is not known, stays as it is.
+    #[test]
+    fn forget_takes_only_an_object_with_no_reference() {
+        let mut c = Com {
+            vtables: Vec::new(),
+            objects: HashMap::new(),
+        };
+        c.objects.insert(0x1000, Object { class: 0, refs: 2 });
+        c.objects.insert(0x2000, Object { class: 0, refs: 1 });
+        assert!(!c.forget(0x1000));
+        assert_eq!(c.release(0x1000), 1);
+        assert!(!c.forget(0x1000), "one reference left");
+        assert_eq!(c.release(0x1000), 0);
+        assert_eq!(c.counts(), (2, 1));
+        assert!(c.forget(0x1000));
+        assert_eq!(c.counts(), (1, 1));
+        assert!(c.get(0x1000).is_none());
+        // gone: a stale Release or AddRef answers 0 and makes nothing
+        assert_eq!((c.release(0x1000), c.add_ref(0x1000)), (0, 0));
+        assert!(!c.forget(0x1000));
+        assert!(!c.forget(0x3000));
+        assert!(c.get(0x2000).is_some());
     }
 
     #[test]
