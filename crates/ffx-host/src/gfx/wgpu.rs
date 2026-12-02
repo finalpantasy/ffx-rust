@@ -109,7 +109,7 @@ const BIND_GROUP_CACHE: usize = 8192;
 /// or in a build without VR.
 #[cfg(feature = "xr")]
 fn open_xr(r: crate::xr::Request) -> Option<xr::Opened> {
-    xr::open(wanted_features(), r.ui_distance)
+    xr::open(wanted_features(pipecache::enabled(false)), r.ui_distance)
         .map_err(|e| crate::xr::set_status(crate::xr::Status::Unavailable, &e))
         .ok()
 }
@@ -124,9 +124,16 @@ fn open_xr(_: crate::xr::Request) -> Option<xr::Opened> {
     None
 }
 
-/// The features the back end uses where the GPU has them.
-fn wanted_features() -> w::Features {
-    w::Features::TEXTURE_COMPRESSION_BC
+/// The features the back end uses where the GPU has them (the driver's
+/// pipeline cache only when the disk caches are on).
+fn wanted_features(pipeline_cache: bool) -> w::Features {
+    let cache = if pipeline_cache {
+        w::Features::PIPELINE_CACHE
+    } else {
+        w::Features::empty()
+    };
+    cache
+        | w::Features::TEXTURE_COMPRESSION_BC
         | w::Features::DEPTH32FLOAT_STENCIL8
         | w::Features::FLOAT32_FILTERABLE
         | w::Features::FLOAT32_BLENDABLE
@@ -137,7 +144,6 @@ fn wanted_features() -> w::Features {
         | w::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
         | w::Features::RG11B10UFLOAT_RENDERABLE
         | w::Features::TEXTURE_FORMAT_16BIT_NORM
-        | w::Features::PIPELINE_CACHE
 }
 
 /// A window handle for wgpu, from the platform's.
@@ -1182,6 +1188,9 @@ pub struct Wgpu {
     /// The folder of the disk caches, when not the user's cache folder
     /// (the tests').
     cache_dir: Option<std::path::PathBuf>,
+    /// Whether the warm-up worker runs, when not as `FFX_HOST_WARMUP` says
+    /// (the tests').
+    warmup: Option<bool>,
     samplers: IdMap<(u32, bool), (Arc<w::Sampler>, u64)>,
     dummies: HashMap<(u8, u8), (Arc<w::TextureView>, u64)>,
     bind_groups: HashMap<BindKey, Arc<w::BindGroup>>,
@@ -1251,6 +1260,7 @@ impl Wgpu {
             stats: warm::PipeStats::default(),
             warm: None,
             cache_dir: None,
+            warmup: None,
             samplers: IdMap::default(),
             dummies: HashMap::new(),
             bind_groups: HashMap::new(),
@@ -1373,7 +1383,8 @@ impl Wgpu {
             all.swap_remove(present::pick_adapter(&wanted_name, &listed)?)
         };
         let ai = adapter.get_info();
-        let features = adapter.features() & wanted_features();
+        let features =
+            adapter.features() & wanted_features(pipecache::enabled(self.cache_dir.is_some()));
         for (f, what) in [
             (w::Features::TEXTURE_COMPRESSION_BC, "BC textures"),
             (
@@ -4959,8 +4970,15 @@ mod tests {
 
     /// The same, with the disk caches in `dir` (none: not used).
     fn device_in(dir: Option<std::path::PathBuf>) -> Option<Wgpu> {
+        device_with(dir, None)
+    }
+
+    /// The same, with the warm-up worker on or off (none: as the
+    /// environment says).
+    fn device_with(dir: Option<std::path::PathBuf>, warmup: Option<bool>) -> Option<Wgpu> {
         let mut g = Wgpu::new(None);
         g.cache_dir = dir;
+        g.warmup = warmup;
         let mut desc = [0u32; 15];
         desc[0] = 16;
         desc[1] = 8;
@@ -5379,6 +5397,12 @@ mod tests {
 
     /// [`scene`] with the disk caches in `dir`.
     fn scene_in(dir: Option<std::path::PathBuf>) -> Option<Wgpu> {
+        scene_with(dir, Some(false))
+    }
+
+    /// The same, with the warm-up worker on or off (none: as the
+    /// environment says).
+    fn scene_with(dir: Option<std::path::PathBuf>, warmup: Option<bool>) -> Option<Wgpu> {
         use super::super::composite::{PS_DXBC, VS_DXBC, blend_desc, raster_desc};
         fn view(class: usize, resource: u32) -> Create<'static> {
             Create::View {
@@ -5395,7 +5419,7 @@ mod tests {
             };
             assert_eq!(g.create(id, &t), S_OK);
         }
-        let mut g = device_in(dir)?;
+        let mut g = device_with(dir, warmup)?;
         assert_eq!(g.back_buffer(1), S_OK);
         assert_eq!(g.create(2, &view(class::RTV, 1)), S_OK);
         texture(&mut g, 10, [16, 8, 1, 1, 28, 1, 0, 0, 0x28, 0, 0], &[]);
@@ -5489,7 +5513,7 @@ mod tests {
         drop(g);
         assert_eq!(files(&dir, "warmup-").len(), 1, "the list is written");
 
-        let mut g = scene_in(Some(dir.clone())).expect("the adapter is still there");
+        let mut g = scene_with(Some(dir.clone()), Some(true)).expect("the adapter is still there");
         for _ in 0..600 {
             g.frame_end();
             if g.stats.adopted() > 0 {
@@ -5501,6 +5525,140 @@ mod tests {
         let before = g.stats.first_uses();
         draw(&mut g);
         assert_eq!(g.stats.first_uses(), before, "the draw finds it made");
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Draws once in a fresh folder and lets the back end go, so the folder
+    /// holds a warm-up list of one pipeline.
+    fn folder_with_a_list(name: &str) -> Option<std::path::PathBuf> {
+        let dir = cache_folder(name);
+        let mut g = scene_in(Some(dir.clone()))?;
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.flush();
+        drop(g);
+        assert_eq!(files(&dir, "warmup-").len(), 1, "the list is written");
+        Some(dir)
+    }
+
+    #[test]
+    fn a_pipeline_the_game_made_first_is_not_replaced_by_the_workers() {
+        let Some(dir) = folder_with_a_list("warm-late-test") else {
+            eprintln!("SKIPPED (no wgpu adapter): the late-adoption path is not checked here");
+            return;
+        };
+        let mut g = scene_with(Some(dir.clone()), Some(true)).unwrap();
+        // the game draws before the render thread takes anything in
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.flush();
+        assert_eq!(g.stats.first_uses(), 1, "made in the frame");
+        for _ in 0..600 {
+            g.frame_end();
+            if g.stats.late() + g.stats.adopted() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(g.stats.made(), 1, "the worker made it too");
+        assert_eq!(g.stats.late(), 1, "and its copy was dropped");
+        assert_eq!(g.stats.adopted(), 0);
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_the_worker_off_nothing_is_made_ahead() {
+        let Some(dir) = folder_with_a_list("warm-off-test") else {
+            eprintln!("SKIPPED (no wgpu adapter): the worker switch is not checked here");
+            return;
+        };
+        let mut g = scene_with(Some(dir.clone()), Some(false)).unwrap();
+        for _ in 0..10 {
+            g.frame_end();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(g.stats.made(), 0);
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.flush();
+        assert_eq!(g.stats.first_uses(), 1, "made in the frame");
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_of_another_key_is_not_used() {
+        let Some(dir) = folder_with_a_list("warm-key-test") else {
+            eprintln!("SKIPPED (no wgpu adapter): the stale-list case is not checked here");
+            return;
+        };
+        let path = files(&dir, "warmup-").remove(0);
+        let bytes = std::fs::read(&path).unwrap();
+        // the same payload, under the key of another GPU
+        let payload = bytes[pipecache::header_len()..].to_vec();
+        std::fs::write(
+            &path,
+            pipecache::wrap(pipecache::KIND_WARMUP, 0x1234, &payload),
+        )
+        .unwrap();
+        let mut g = scene_with(Some(dir.clone()), Some(true)).unwrap();
+        for _ in 0..10 {
+            g.frame_end();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(g.stats.made(), 0, "no worker for a list that is not ours");
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_driver_cache_is_written_and_read_back_where_the_device_has_one() {
+        let dir = cache_folder("driver-cache-test");
+        let Some(mut g) = scene_in(Some(dir.clone())) else {
+            eprintln!("SKIPPED (no wgpu adapter): the driver cache is not checked here");
+            return;
+        };
+        let has = g
+            .dev
+            .as_ref()
+            .is_some_and(|d| d.device.features().contains(w::Features::PIPELINE_CACHE));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.flush();
+        drop(g);
+        if !has {
+            eprintln!("SKIPPED (the adapter has no pipeline cache): no driver file expected");
+            assert!(files(&dir, "driver-").is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let written = files(&dir, "driver-");
+        assert_eq!(written.len(), 1, "the driver's data is written");
+        let mut g = scene_in(Some(dir.clone())).unwrap();
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.flush();
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+        drop(g);
+        assert_eq!(
+            files(&dir, "driver-"),
+            written,
+            "the same key, the same one file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_device_opened_again_keeps_what_the_last_one_recorded() {
+        let dir = cache_folder("warm-reopen-test");
+        let Some(mut g) = scene_in(Some(dir.clone())) else {
+            eprintln!("SKIPPED (no wgpu adapter): the re-open case is not checked here");
+            return;
+        };
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.flush();
+        // no 3 s have passed: nothing is on disk until the device goes
+        assert!(files(&dir, "warmup-").is_empty());
+        let info = g.dev.as_ref().unwrap().adapter.get_info();
+        g.open_caches(&info);
+        assert_eq!(files(&dir, "warmup-").len(), 1, "saved before replacing");
         drop(g);
         let _ = std::fs::remove_dir_all(&dir);
     }

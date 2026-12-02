@@ -30,6 +30,12 @@ pub(super) const MAX_RECIPES: usize = 3000;
 /// The largest file read back.
 const MAX_FILE: u64 = 192 << 20;
 
+/// The bytes before a file's payload.
+#[cfg(test)]
+pub(super) fn header_len() -> usize {
+    HEADER
+}
+
 /// The kinds of file ([`wrap`]).
 pub(super) const KIND_DRIVER: [u8; 4] = *b"DRV1";
 pub(super) const KIND_WARMUP: [u8; 4] = *b"WRM1";
@@ -37,13 +43,29 @@ pub(super) const KIND_WARMUP: [u8; 4] = *b"WRM1";
 /// Whether the disk caches are on (`FFX_HOST_PIPELINE_CACHE=0` turns them
 /// off).
 pub(super) fn enabled(folder_given: bool) -> bool {
+    enabled_with(
+        std::env::var("FFX_HOST_PIPELINE_CACHE").ok().as_deref(),
+        folder_given,
+    )
+}
+
+/// [`enabled`] for a given value of the variable.
+fn enabled_with(value: Option<&str>, folder_given: bool) -> bool {
     // the tests leave the user's folder alone unless they name one
     if cfg!(test) && !folder_given {
         return false;
     }
-    std::env::var("FFX_HOST_PIPELINE_CACHE")
-        .ok()
-        .is_none_or(|v| v != "0")
+    value.is_none_or(|v| v != "0")
+}
+
+/// Whether the warm-up worker runs (`FFX_HOST_WARMUP=1` turns it on; it is
+/// off unless asked for, as no timing yet shows it helps).
+pub(super) fn warmup_enabled() -> bool {
+    warmup_with(std::env::var("FFX_HOST_WARMUP").ok().as_deref())
+}
+
+fn warmup_with(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 /// The folder of the caches: `FFX_HOST_PIPELINE_CACHE_DIR`, else the
@@ -93,8 +115,9 @@ pub(super) fn warm_identity(info: &w::AdapterInfo) -> u64 {
     ])
 }
 
-/// What the driver's cache is for: the API, the GPU, the driver, the
-/// wgpu in use and this executable (its size and time).
+/// What the driver's cache is for: the API, the GPU, the driver, this
+/// crate's version and the running executable (its size and time, which a
+/// rebuild against another wgpu changes too).
 pub(super) fn driver_identity(info: &w::AdapterInfo) -> u64 {
     let exe = std::env::current_exe()
         .ok()
@@ -153,6 +176,77 @@ pub(super) fn read_file(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     std::fs::read(path).ok()
+}
+
+/// The ticket of the next ordered write.
+static TICKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// The newest ticket written to each file.
+static WRITTEN: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// A ticket for [`write_ordered`], taken when the data is chosen.
+pub(super) fn ticket() -> u64 {
+    TICKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`write_file`] one at a time, and not at all when a write with a newer
+/// ticket has already reached `path`: writes started on threads may end in
+/// any order, and the older data must not replace the newer. Whether it
+/// wrote.
+pub(super) fn write_ordered(path: &Path, ticket: u64, bytes: &[u8]) -> std::io::Result<bool> {
+    let mut written = WRITTEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot = written.iter().position(|(p, _)| p == path);
+    if slot.is_some_and(|i| written[i].1 > ticket) {
+        return Ok(false);
+    }
+    write_file(path, bytes)?;
+    match slot {
+        Some(i) => written[i].1 = ticket,
+        None => written.push((path.to_path_buf(), ticket)),
+    }
+    Ok(true)
+}
+
+/// The most the driver caches of all adapters may take in the folder.
+const MAX_DRIVER_BYTES: u64 = 512 << 20;
+
+/// Removes the driver caches of other keys for this API (`keep` is the
+/// current file's name), then the oldest of the rest while the folder's
+/// driver caches take more than [`MAX_DRIVER_BYTES`]: a rebuilt executable
+/// or a new driver makes a new key and the old file is never read again.
+pub(super) fn prune_driver_files(dir: &Path, tag: &str, keep: &str) {
+    let own = format!("driver-{tag}-");
+    let mut left: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.filter_map(Result::ok) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("driver-") || !name.ends_with(".bin") || name == keep {
+            continue;
+        }
+        if name.starts_with(&own) {
+            let _ = std::fs::remove_file(e.path());
+        } else if let Ok(m) = e.metadata() {
+            left.push((
+                m.modified().unwrap_or(std::time::UNIX_EPOCH),
+                m.len(),
+                e.path(),
+            ));
+        }
+    }
+    let kept = std::fs::metadata(dir.join(keep)).map_or(0, |m| m.len());
+    let mut total = kept + left.iter().map(|l| l.1).sum::<u64>();
+    left.sort();
+    for (_, len, path) in left {
+        if total <= MAX_DRIVER_BYTES {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total -= len;
+        }
+    }
 }
 
 /// Writes so far: each write has a temporary name of its own, as two threads
@@ -605,6 +699,65 @@ mod tests {
         assert_eq!(read_file(&path).unwrap(), b"two");
         let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().collect();
         assert_eq!(left.len(), 1, "no temporary file left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_switches_read_their_values() {
+        assert!(enabled_with(None, true));
+        assert!(enabled_with(Some("1"), true));
+        assert!(!enabled_with(Some("0"), true));
+        assert!(
+            !enabled_with(None, false),
+            "tests need a folder of their own"
+        );
+        assert!(!warmup_with(None), "the worker is off unless asked for");
+        assert!(!warmup_with(Some("0")));
+        assert!(warmup_with(Some("1")));
+    }
+
+    #[test]
+    fn an_older_write_does_not_replace_a_newer_one() {
+        let dir = std::env::temp_dir().join(format!("ffx-ordered-test-{}", std::process::id()));
+        let path = dir.join("x.bin");
+        let (a, b) = (ticket(), ticket());
+        assert!(write_ordered(&path, b, b"newer").unwrap());
+        assert!(!write_ordered(&path, a, b"older").unwrap());
+        assert_eq!(read_file(&path).unwrap(), b"newer");
+        let c = ticket();
+        assert!(write_ordered(&path, c, b"newest").unwrap());
+        assert_eq!(read_file(&path).unwrap(), b"newest");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_driver_caches_are_removed_and_the_current_one_kept() {
+        let dir = std::env::temp_dir().join(format!("ffx-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in [
+            "driver-vulkan-0001.bin",
+            "driver-vulkan-0002.bin",
+            "driver-vulkan-0003.bin",
+            "driver-dx12-0009.bin",
+            "warmup-vulkan-0001.bin",
+        ] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        prune_driver_files(&dir, "vulkan", "driver-vulkan-0002.bin");
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "driver-dx12-0009.bin",
+                "driver-vulkan-0002.bin",
+                "warmup-vulkan-0001.bin"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

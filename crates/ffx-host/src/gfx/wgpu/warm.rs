@@ -4,10 +4,9 @@
 //!
 //! A draw that needs a pipeline the back end has not made yet translates
 //! the shaders and makes the pipeline on the render thread, inside the
-//! frame; on a driver without a cache of its own that is tens of
-//! milliseconds a pipeline, a hitch the first time an effect, a shader or
-//! a blend state shows. [`PipeStats`] counts those. Two things take them
-//! out of the frame:
+//! frame, a possible hitch the first time an effect, a shader or a blend
+//! state shows (what it costs has not been measured yet). [`PipeStats`]
+//! counts those. Two things aim to take them out of the frame:
 //!
 //! - the driver cache (Vulkan; [`pipecache`]) makes a pipeline made before
 //!   cheap for the driver;
@@ -15,7 +14,7 @@
 //!   worker thread make them (shaders, then pipelines) in the next
 //!   session while the game starts and loads; the render thread adopts
 //!   what the worker made, in [`Wgpu::frame_end`], when the game has not
-//!   made it first.
+//!   made it first. Off unless `FFX_HOST_WARMUP=1`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,7 +66,6 @@ impl PipeStats {
     }
 
     /// Pipelines the render thread made so far, this frame's included.
-    #[cfg(test)]
     pub(super) fn first_uses(&self) -> u32 {
         self.pipes + self.frame_pipes
     }
@@ -76,6 +74,18 @@ impl PipeStats {
     #[cfg(test)]
     pub(super) fn adopted(&self) -> u32 {
         self.warm_adopted
+    }
+
+    /// Pipelines of the worker dropped as the game had made its own.
+    #[cfg(test)]
+    pub(super) fn late(&self) -> u32 {
+        self.warm_late
+    }
+
+    /// Pipelines the worker made.
+    #[cfg(test)]
+    pub(super) fn made(&self) -> u32 {
+        self.warm_made
     }
 
     /// A shader pair translated on the render thread.
@@ -175,6 +185,9 @@ impl Wgpu {
     /// worker. Nothing here may fail the device: a file that cannot be
     /// used is left out.
     pub(super) fn open_caches(&mut self, info: &w::AdapterInfo) {
+        // a device opened again: what the last one recorded is kept first
+        self.save_caches(true);
+        self.warm = None;
         if !pipecache::enabled(self.cache_dir.is_some()) {
             return;
         }
@@ -188,7 +201,9 @@ impl Wgpu {
         let tag = format!("{:?}", info.backend).to_lowercase();
         let driver_path = if device.features().contains(w::Features::PIPELINE_CACHE) {
             let key = pipecache::driver_identity(info);
-            let path = dir.join(format!("driver-{tag}-{key:016x}.bin"));
+            let name = format!("driver-{tag}-{key:016x}.bin");
+            pipecache::prune_driver_files(&dir, &tag, &name);
+            let path = dir.join(name);
             let data = pipecache::read_file(&path).and_then(|b| {
                 pipecache::unwrap(pipecache::KIND_DRIVER, key, &b).map(<[u8]>::to_vec)
             });
@@ -223,10 +238,7 @@ impl Wgpu {
             .map(|l| l.recipes)
             .unwrap_or_default();
         let stop = Arc::new(AtomicBool::new(false));
-        let warm_up = !old.is_empty()
-            && std::env::var("FFX_HOST_WARMUP")
-                .ok()
-                .is_none_or(|v| v != "0");
+        let warm_up = !old.is_empty() && self.warmup.unwrap_or_else(pipecache::warmup_enabled);
         let rx = warm_up.then(|| {
             crate::log::note(&format!(
                 "gfx wgpu: warm-up of {} pipelines from {}",
@@ -348,6 +360,11 @@ impl Wgpu {
             self.stats.warm_late += 1;
             return;
         }
+        // the game will use it as if it had made it: the next list keeps it
+        // up front
+        if let Some(w) = self.warm.as_mut() {
+            w.session.add(recipe.clone());
+        }
         let cfg = self.cfg_of(&recipe);
         let mut strides = [0u32; VERTEX_SLOTS];
         for (d, s) in strides.iter_mut().zip(&recipe.strides) {
@@ -399,7 +416,7 @@ impl Wgpu {
     /// Writes the warm-up list and the driver's cache (on worker threads,
     /// unless `wait`: the device is going away).
     pub(super) fn save_caches(&mut self, wait: bool) {
-        let pipes = self.stats.pipes;
+        let pipes = self.stats.first_uses();
         let Some(warm) = self.warm.as_mut() else {
             return;
         };
@@ -414,9 +431,10 @@ impl Wgpu {
                 all.add(r.clone());
             }
             let (path, key) = (warm.list_path.clone(), warm.list_key);
+            let ticket = pipecache::ticket();
             jobs.push(Box::new(move || {
                 let bytes = pipecache::wrap(pipecache::KIND_WARMUP, key, &all.encode());
-                if let Err(e) = pipecache::write_file(&path, &bytes) {
+                if let Err(e) = pipecache::write_ordered(&path, ticket, &bytes) {
                     crate::log::note(&format!("gfx wgpu: warm-up list not saved: {e}"));
                 }
             }));
@@ -427,12 +445,13 @@ impl Wgpu {
         ) && pipes != warm.driver_saved_at
         {
             warm.driver_saved_at = pipes;
+            let ticket = pipecache::ticket();
             jobs.push(Box::new(move || {
                 if let Some(data) = cache.get_data()
                     && !data.is_empty()
                 {
                     let bytes = pipecache::wrap(pipecache::KIND_DRIVER, key, &data);
-                    if let Err(e) = pipecache::write_file(&path, &bytes) {
+                    if let Err(e) = pipecache::write_ordered(&path, ticket, &bytes) {
                         crate::log::note(&format!("gfx wgpu: driver cache not saved: {e}"));
                     }
                 }
