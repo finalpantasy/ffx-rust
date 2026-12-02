@@ -229,9 +229,17 @@ pub fn steam_roots() -> Vec<PathBuf> {
 #[cfg(windows)]
 fn windows_steam_path() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
+    let text = registry_string("Software\\Valve\\Steam", "SteamPath")?;
+    let p = PathBuf::from(std::ffi::OsString::from_wide(&text));
+    (!p.as_os_str().is_empty()).then_some(p)
+}
+
+/// A string value of `HKCU\key` (UTF-16, without its NUL).
+#[cfg(windows)]
+fn registry_string(key: &str, value: &str) -> Option<Vec<u16>> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (key, value) = (wide("Software\\Valve\\Steam"), wide("SteamPath"));
+    let (key, value) = (wide(key), wide(value));
     let mut buf = vec![0u16; 1024];
     let mut bytes = u32::try_from(buf.len() * 2).unwrap_or(u32::MAX);
     // SAFETY: the strings are NUL-terminated, `buf` holds `bytes` bytes.
@@ -250,8 +258,81 @@ fn windows_steam_path() -> Option<PathBuf> {
         return None;
     }
     let len = (bytes as usize / 2).saturating_sub(1).min(buf.len());
-    let p = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
-    (!p.as_os_str().is_empty()).then_some(p)
+    buf.truncate(len);
+    Some(buf)
+}
+
+/// The game's language key for a POSIX or Windows locale name
+/// (`fr_FR.UTF-8`, `fr-FR`, `zh_TW`, `ja`), for systems without language
+/// ids: `zh` of TW, HK and MO (or `Hant`) `ch`, other `zh` `en`, as the
+/// original's `GetUserDefaultLangID` choice
+/// (docs/formats/launcher.md, "The SETTING dialog").
+#[must_use]
+pub fn language_from_locale(locale: &str) -> &'static str {
+    let lower = locale.to_ascii_lowercase();
+    let mut parts = lower.split(|c: char| !c.is_ascii_alphanumeric());
+    let lang = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+    match lang {
+        "zh" if rest
+            .iter()
+            .any(|p| matches!(*p, "tw" | "hk" | "mo" | "hant")) =>
+        {
+            "ch"
+        }
+        "fr" => "fr",
+        "de" => "de",
+        "it" => "it",
+        "es" => "es",
+        "ja" => "jp",
+        "ko" => "kr",
+        _ => "en",
+    }
+}
+
+/// The player's language as the game names it (`en`, `fr`, `de`, `it`,
+/// `es`, `jp`, `ch`, `kr`): on Windows the user's locale (`HKCU\Control
+/// Panel\International`, `LocaleName`, which `GetUserDefaultLangID`
+/// reads), elsewhere `LC_ALL`, `LC_MESSAGES` or `LANG`; `en` when it
+/// can't tell.
+#[must_use]
+pub fn system_language() -> &'static str {
+    #[cfg(windows)]
+    {
+        registry_string("Control Panel\\International", "LocaleName")
+            .map(|w| String::from_utf16_lossy(&w))
+            .map_or("en", |l| language_from_locale(&l))
+    }
+    #[cfg(not(windows))]
+    {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .filter_map(|v| std::env::var(v).ok())
+            .find(|v| !v.is_empty() && v != "C" && v != "POSIX" && !v.starts_with("C."))
+            .map_or("en", |l| language_from_locale(&l))
+    }
+}
+
+/// A first start with no `GameSetting.ini` under `documents`: writes one
+/// with `language` alone, so the game does not start in Japanese, its
+/// language without a file (`ffx-rust-launcher` does the same before it
+/// starts the game; the game fills in the other keys). Returns whether it
+/// wrote the file.
+#[must_use]
+pub fn write_first_language(documents: &Path, language: &str) -> bool {
+    let mut dir = documents.to_path_buf();
+    for name in ["SQUARE ENIX", "FINAL FANTASY X&X-2 HD Remaster"] {
+        dir = child_ci(&dir, name).unwrap_or_else(|| dir.join(name));
+    }
+    if child_ci(&dir, "GameSetting.ini").is_some() {
+        return false;
+    }
+    std::fs::create_dir_all(&dir).is_ok()
+        && std::fs::write(
+            dir.join("GameSetting.ini"),
+            format!("Language={language}\r\n"),
+        )
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -371,5 +452,44 @@ mod tests {
         let given = t.join("given");
         assert_eq!(documents(Some(given.clone()), &game), Some(given));
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn languages_from_locale_names() {
+        assert_eq!(language_from_locale("en-US"), "en");
+        assert_eq!(language_from_locale("fr_FR.UTF-8"), "fr");
+        assert_eq!(language_from_locale("ja-JP"), "jp");
+        assert_eq!(language_from_locale("ko-KR"), "kr");
+        assert_eq!(language_from_locale("zh-TW"), "ch");
+        assert_eq!(language_from_locale("zh-Hant-HK"), "ch");
+        assert_eq!(language_from_locale("zh-CN"), "en");
+        assert_eq!(language_from_locale("pt-BR"), "en");
+    }
+
+    #[test]
+    fn a_first_start_writes_the_language_once() {
+        let t = temp("first-language");
+        assert!(write_first_language(&t, "fr"));
+        let ini = t.join("SQUARE ENIX/FINAL FANTASY X&X-2 HD Remaster/GameSetting.ini");
+        assert_eq!(std::fs::read(&ini).unwrap(), b"Language=fr\r\n");
+        // a file that is there stays as it is
+        std::fs::write(&ini, b"Language=de\r\nMute=On\r\n").unwrap();
+        assert!(!write_first_language(&t, "fr"));
+        assert_eq!(std::fs::read(&ini).unwrap(), b"Language=de\r\nMute=On\r\n");
+    }
+
+    #[test]
+    fn the_settings_folder_is_found_without_case() {
+        let t = temp("first-language-case");
+        let dir = t.join("Square Enix/FINAL FANTASY X&X-2 HD Remaster");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gamesetting.ini"), b"Language=es\r\n").unwrap();
+        assert!(!write_first_language(&t, "en"));
+        // no second folder next to the one that was found
+        let names: Vec<_> = std::fs::read_dir(&t)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Square Enix"]);
     }
 }

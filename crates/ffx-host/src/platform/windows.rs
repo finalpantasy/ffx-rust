@@ -827,9 +827,64 @@ pub fn attach_console() {
     }
 }
 
+/// The report of a start that has nowhere to print (a double-click, the
+/// launcher's Play button: no console window, no handles passed): the
+/// standard output and error go to `ffx-rust.log` beside the program (the
+/// run before kept as `ffx-rust.previous.log`), or to the temporary folder
+/// when that folder can't be written to, as `ffx-launch.exe`'s report is
+/// (docs/player.md, "Reporting a problem"). A start that has handles (a
+/// terminal, `ffx-launch.exe --rust`, a harness) keeps them. Only the error
+/// handle is checked: with it present nothing changes, and with it missing
+/// the error handle always goes to the report, and so does the output
+/// handle when that is missing too. Call after
+/// [`attach_console`]. Returns the log's path when it took over.
+#[must_use]
+pub fn log_to_file_when_silent() -> Option<std::path::PathBuf> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    let missing = |id: STD_HANDLE| {
+        // SAFETY: reads this process's standard handle.
+        let h = unsafe { GetStdHandle(id) };
+        h.is_null() || h == INVALID_HANDLE_VALUE
+    };
+    if !missing(STD_ERROR_HANDLE) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let (file, path) = open_report(exe.parent()?)?;
+    let out_missing = missing(STD_OUTPUT_HANDLE);
+    let raw = file.into_raw_handle();
+    // SAFETY: a file handle this process owns from now on (never closed:
+    // the report is open until the process ends).
+    unsafe {
+        SetStdHandle(STD_ERROR_HANDLE, raw);
+        if out_missing {
+            SetStdHandle(STD_OUTPUT_HANDLE, raw);
+        }
+    }
+    Some(path)
+}
+
+/// Opens the report in `dir` (or the temporary folder), keeping the one
+/// before as `ffx-rust.previous.log`.
+fn open_report(dir: &std::path::Path) -> Option<(std::fs::File, std::path::PathBuf)> {
+    let path = dir.join("ffx-rust.log");
+    let _ = std::fs::rename(&path, dir.join("ffx-rust.previous.log"));
+    match std::fs::File::create(&path) {
+        Ok(f) => Some((f, path)),
+        Err(_) => {
+            let path = std::env::temp_dir().join("ffx-rust.log");
+            std::fs::File::create(&path).ok().map(|f| (f, path))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::dpi_awareness_wanted;
+    use super::{dpi_awareness_wanted, open_report};
 
     /// Fix off (today): only `FFX_HOST_DPI_AWARE=1` makes the process aware.
     #[test]
@@ -886,5 +941,24 @@ mod tests {
         unsafe { wm::DestroyWindow(hwnd(w)) };
         assert_ne!(visible, 0);
         assert_eq!((r.right - r.left, r.bottom - r.top), (400, 300));
+    }
+
+    /// A start with nowhere to print gets `ffx-rust.log` beside the
+    /// program, and the run before is kept as `ffx-rust.previous.log`.
+    #[test]
+    fn the_report_keeps_the_run_before() {
+        let dir = std::env::temp_dir().join(format!("ffx-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, first) = open_report(&dir).unwrap();
+        assert_eq!(first, dir.join("ffx-rust.log"));
+        std::fs::write(&first, "run 1").unwrap();
+        let (_, second) = open_report(&dir).unwrap();
+        assert_eq!(second, dir.join("ffx-rust.log"));
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ffx-rust.previous.log")).unwrap(),
+            "run 1"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

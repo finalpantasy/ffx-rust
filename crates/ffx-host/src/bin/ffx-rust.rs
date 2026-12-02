@@ -78,7 +78,14 @@ fn player() -> bool {
 /// [`run`] on another).
 fn main() -> ExitCode {
     #[cfg(windows)]
-    ffx_host::platform::windows::attach_console();
+    {
+        ffx_host::platform::windows::attach_console();
+        // a start with no console and no handles (a double-click, the
+        // launcher) leaves its report in ffx-rust.log beside the program
+        if player() {
+            let _ = ffx_host::platform::windows::log_to_file_when_silent();
+        }
+    }
     if player() && std::env::var_os("SteamAppId").is_none_or(|v| v.is_empty()) {
         // SAFETY: the first thing the process does: no other thread exists
         // to read the environment.
@@ -217,6 +224,11 @@ fn run() -> ExitCode {
     if player && opts.documents.is_none() {
         opts.documents =
             ffx_host::player::documents(ffx_host::platform::get().documents_folder(), &game);
+        // a first start has no settings file: the game would start in
+        // Japanese; the system's language, as the launcher's Play does
+        if let Some(d) = &opts.documents {
+            let _ = ffx_host::player::write_first_language(d, ffx_host::player::system_language());
+        }
     }
     // the draw recording only when it will be written (it grows by every
     // frame's draws)

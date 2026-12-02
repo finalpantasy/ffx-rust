@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -89,20 +90,25 @@ def bundled(rel):
 
 
 def bundled_mod_files():
-    """The files every package must hold for each bundled mod
-    (tools/release/bundled-mods.txt): its `mod.toml`, and for a mod with no
-    code (no .csproj: ffx-rust.fixes) its `settings.default.toml` too, since
-    the launcher and the F8 window build their switches from it."""
-    import tomllib
-    out = []
+    """The files a package must hold for its bundled mods
+    (tools/release/bundled-mods.txt): each mod's manifest, the settings
+    defaults its source folder has and the assembly its manifest names. A
+    package without them starts, but the launcher and the F8 window miss
+    the mod (ffx-rust.fixes) or the mod does not run."""
     lines = (REPO / "tools/release/bundled-mods.txt").read_text(encoding="utf-8").splitlines()
+    need = []
     for folder in (l.strip() for l in lines if l.strip() and not l.lstrip().startswith("#")):
         src = REPO / "mods" / folder
-        mod_id = tomllib.loads((src / "mod.toml").read_text(encoding="utf-8")).get("id") or folder
-        out.append(f"mods/{mod_id}/mod.toml")
-        if not any(src.glob("*.csproj")):
-            out.append(f"mods/{mod_id}/settings.default.toml")
-    return out
+        manifest = tomllib.loads((src / "mod.toml").read_text(encoding="utf-8"))
+        base = f"mods/{manifest.get('id') or folder}"
+        need.append(f"{base}/mod.toml")
+        if (src / "settings.default.toml").is_file():
+            need.append(f"{base}/settings.default.toml")
+        if manifest.get("assembly"):
+            need.append(f"{base}/{manifest['assembly']}")
+    return need
+
+
 # Steam's library by target (the Steamworks SDK's redistributable) and its notice
 STEAM_LIBRARY = {
     WINDOWS: "steam_api64.dll",

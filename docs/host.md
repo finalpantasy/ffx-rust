@@ -2756,7 +2756,12 @@ language and settings, then Play; docs/formats/launcher.md, since
 2026-11-29) and `ffx-launch.exe` (all x86_64), Steam's
 `steam_api64.dll`, `ffx.sym` (the report's names: `Symbols::locate`
 finds it beside the program), `README.txt` (`docs/player.md`, CRLF),
-`play-ffx-rust.cmd` (`ffx-launch.exe --rust %*`), `SHA256SUMS.txt`, and
+`play-ffx-rust.cmd` (`ffx-launch.exe --rust %*`), `SHA256SUMS.txt`,
+`modding/` (the mod SDK), `mods/` (the bundled mods of
+`tools/release/bundled-mods.txt`: FPS unlock, Spira VR and the code-less
+Game fixes, whose switches the launcher and the F8 window list; the check
+fails a package that lacks one of their manifests, settings defaults or
+assemblies) and
 `licences/`: `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD-PARTY.txt`,
 zvidlib-vp8's `LICENSE` and `THIRD_PARTY_NOTICES.md`, `ffx-movie`'s
 `NOTICE` (libVorbis, libogg), Ruffle's `LICENSE.md` (from the fork's

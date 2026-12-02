@@ -98,31 +98,7 @@ pub fn language_from_langid(id: u16) -> &'static str {
     }
 }
 
-/// The same choice from a POSIX locale name (`fr_FR.UTF-8`, `zh_TW`,
-/// `ja`), for systems without language ids: `zh` of TW, HK and MO (or
-/// `Hant`) `ch`, other `zh` `en`, as the original.
-#[must_use]
-pub fn language_from_locale(locale: &str) -> &'static str {
-    let lower = locale.to_ascii_lowercase();
-    let mut parts = lower.split(|c: char| !c.is_ascii_alphanumeric());
-    let lang = parts.next().unwrap_or("");
-    let rest: Vec<&str> = parts.collect();
-    match lang {
-        "zh" if rest
-            .iter()
-            .any(|p| matches!(*p, "tw" | "hk" | "mo" | "hant")) =>
-        {
-            "ch"
-        }
-        "fr" => "fr",
-        "de" => "de",
-        "it" => "it",
-        "es" => "es",
-        "ja" => "jp",
-        "ko" => "kr",
-        _ => "en",
-    }
-}
+pub use crate::player::language_from_locale;
 
 /// The folder of a language's pictures in `metamenu.vbf`
 /// (`Program.LanguagePath`): `en` → `us`, `es` → `sp`, others as they are.
