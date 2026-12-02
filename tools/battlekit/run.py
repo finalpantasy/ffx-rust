@@ -55,9 +55,7 @@ def main():
     # (docs/harness.md, "Sandbox settings"); the game's parser knows only key=value lines
     ini = SANDBOX_INI.read_text(encoding="utf-8").splitlines()
     (dest / "GameSetting.ini").write_text(
-        "
-".join(l for l in ini if l.strip() and not l.lstrip().startswith("#")) + "
-",
+        "\n".join(l for l in ini if l.strip() and not l.lstrip().startswith("#")) + "\n",
         encoding="utf-8")
     text = Path(args.replay).read_text(encoding="utf-8")
     text = text.replace("{SAVE}", str(args.save)).replace("{CMDS}", args.cmds)

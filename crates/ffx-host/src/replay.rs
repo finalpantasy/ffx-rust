@@ -13,6 +13,7 @@
 //! | `pin` | the time parts of the harness's `pin` (docs/harness.md, "Pinned state") |
 //! | `audiomark <name>` | the mixer's sample clock into the marks file (`--audio-wav`), as the harness's |
 //! | `loadsave <slot or path> [frames]`, `devsave <n> [frames]` | taps Start through the title's logos, then the harness's load (retried while the game is not ready, at most `frames` updates, default 6000) |
+//! | `battle <field> <group> <formation>` | writes a battle request as the original's route does (`requests::ask_battle`), no walking |
 //! | `waitstate`, `autobattle`, `encounter` | the battle kit ([`crate::battlekit`]; docs/harness.md, "Battle kit") |
 //! | `lockstep`, `trace`, `realtime`, `settings`, `calllog` | nothing (always in lockstep; no trace file) |
 //!
@@ -332,6 +333,7 @@ fn step(e: &mut Exec, frame: u32, line: &str) -> Result<Step, String> {
             }
         }
         "loadsave" | "devsave" => load_step(e, frame, &words),
+        "battle" => battle_request(e, &words),
         w if crate::battlekit::Run::is_command(w) => kit_step(e, frame, line),
         "pin" => Ok(Step::Next(format!("ok {}", pin(e)))),
         "audiomark" => {
@@ -348,6 +350,21 @@ fn step(e: &mut Exec, frame: u32, line: &str) -> Result<Step, String> {
         }
         other => Err(format!("{other}: not supported in-process")),
     }
+}
+
+/// `battle <field> <group> <formation>`: the original's route (ffx-harness
+/// `battle`): write the request, no walking.
+fn battle_request(e: &mut Exec, words: &[&str]) -> Result<Step, String> {
+    fn num<T: std::str::FromStr>(words: &[&str], i: usize) -> Result<T, String> {
+        let w = words.get(i).ok_or("battle: missing argument")?;
+        w.parse().map_err(|_| format!("battle: bad number {w:?}"))
+    }
+    let (field, group, formation): (u16, u8, u8) = (num(words, 1)?, num(words, 2)?, num(words, 3)?);
+    crate::requests::ask_battle(e, field, group, formation)
+        .map_err(|err| format!("battle: {err}"))?;
+    Ok(Step::Next(format!(
+        "ok battle {field}/{group}/{formation} requested"
+    )))
 }
 
 /// `g_SaveData`'s map and previous map as the title proper has them

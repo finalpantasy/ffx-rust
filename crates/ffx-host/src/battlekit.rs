@@ -1317,7 +1317,7 @@ impl Run {
                 Poll::Pending
             }
             Self::Auto(a) => match a.step(s, pad_state.free(s.frame)) {
-                Verdict::Go(Act::Idle) if s.frame % 600 == 0 => {
+                Verdict::Go(Act::Idle) if s.frame.is_multiple_of(600) => {
                     crate::log::note(&format!(
                         "battlekit: frame {} map {} phase {} window {:#x} depth {} menu {:#x} turn {}",
                         s.frame, s.map, s.phase, s.window, s.depth, s.menu_mask, a.turn

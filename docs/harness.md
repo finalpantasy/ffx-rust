@@ -2691,6 +2691,7 @@ the pad (`clock.buttons`, the PS2 mask `Input_KeyHeld` answers from).
 | `autobattle [turns=N] [start=F] [frames=F] [cmds=...]` | fights the battle (see below); one summary line |
 | `encounter [frames=F] [seg=N]` | walks back and forth on the field until a random battle starts (default 6000 updates, a direction change every 90) |
 | `loadsave <slot or path> [frames]`, `devsave <n> [frames]` | replay only: Start taps through the title, then the harness's load |
+| `battle <field> <group> <formation>` | replay only: the request `screens::start_battle` writes (memory poke, no walking) |
 
 `loadsave`/`devsave` in a replay differ from the harness's command of the
 same name in what comes before the load: the TCP harness is driven by a
@@ -2788,9 +2789,20 @@ through `tools/battlekit/run.py`, which copies the save, starts a hidden
 or headless run with `FFX_RUST_AUDIO_OUT=0` and prints the summary and the
 settings file it used. The run's `GameSetting.ini` is always
 `tools/sandbox/GameSetting.ini` (comment lines dropped), never the
-player's: the key bindings decide which pad bit confirms, and a player's
-file with Circle and Cross swapped (`ffxKeyBinding` entries 18 and 19)
-made Circle do nothing in the command window.
+player's: the key bindings decide which pad bit confirms (Circle confirms,
+Cross cancels, as in every battle replay).
+
+The proof replay starts its battle with `battle 10 0 8` (a memory poke, so
+it does not exercise the encounter table). `tools/replays/battlekit-encounter.txt`
+uses `encounter` instead.
+
+Known open: after `encounter` on the saves tried, the first command window
+(actor 3) is open (state 4, control on, step `SCROLL_DONE`, Circle reaches
+the menu pad word) but `TOBtlGetMainPad`'s `TOCheckBtlCommandUse(3, 0x3000)`
+returns negative, so `TOBtlSetNextAction` never runs and `autobattle` ends
+`giveup` or `timeout`. The same kit wins the poked battle. Cause not found
+(candidates: `MsChrUnableToAct` or the command bit for that actor, a pending
+action record at `0x0112ac70`).
 
 ## Tests
 

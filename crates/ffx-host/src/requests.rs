@@ -210,7 +210,7 @@ pub(crate) fn boundary(e: &mut Exec, frame: u32) {
 /// ffx-harness's screens.rs): the field, group and formation,
 /// `ResetEncountExe(1)`, the request flag (not raised when the call fails;
 /// the field, group and formation stay written then, as in the harness).
-fn ask_battle(e: &mut Exec, field: u16, group: u8, formation: u8) -> crate::Result<()> {
+pub(crate) fn ask_battle(e: &mut Exec, field: u16, group: u8, formation: u8) -> crate::Result<()> {
     {
         let mut mem = e.mem();
         mem.write(BTL_FIELD_INDEX, field);
