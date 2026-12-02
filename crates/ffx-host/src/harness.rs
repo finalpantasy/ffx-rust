@@ -449,6 +449,9 @@ const FILE_SYS: u32 = 0x00cc_9c48;
 fn file_open(e: &mut Exec, args: &Args) -> Ret {
     let path = args.stack.first().copied().unwrap_or(0);
     let mode = args.stack.get(1).copied().unwrap_or(0);
+    if path != 0 {
+        log_open(e, path, mode);
+    }
     if enabled() && path != 0 && mode & 0xff != 0 {
         let mem = e.mem();
         let fs: u32 = mem.read(FILE_SYS);
@@ -482,6 +485,36 @@ fn file_open(e: &mut Exec, args: &Args) -> Ret {
     }
     e.call_original(0x0060_7f40, Conv::Thiscall, args)
         .unwrap_or(Ret::eax(1))
+}
+
+/// The open census (`FFX_HOST_OPEN_LOG=<file>`): every path the game opens
+/// through `openFile`, one line each (`r` or `w`, the path as the game gave
+/// it), in any run, harness or not. `docs/voice-language.md` counts the
+/// voice, sound effect and movie files this way.
+fn log_open(e: &mut Exec, path: u32, mode: u32) {
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let p = std::env::var_os("FFX_HOST_OPEN_LOG")?;
+        std::fs::File::create(p).ok().map(Mutex::new)
+    });
+    let Some(log) = log else { return };
+    let mem = e.mem();
+    let mut bytes = Vec::new();
+    for i in 0..1024 {
+        let b: u8 = mem.read(path + i);
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    if let Ok(mut f) = log.lock() {
+        let _ = writeln!(
+            f,
+            "{} {}",
+            if mode & 0xff != 0 { 'r' } else { 'w' },
+            String::from_utf8_lossy(&bytes)
+        );
+    }
 }
 
 // ---- the frame boundary ----------------------------------------------------

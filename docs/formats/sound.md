@@ -233,7 +233,8 @@ compare), else keep it and hand `f32(x * master)` to the objects'
 (cmd 3) measures the elapsed time and updates the objects. `soundInit`
 (cmd 1) reads the language from `LocalizationManager_GetInstance()`:
 `FmodSfx +2` = English for languages 1 and 2; `FmodVoice +4` (English) is
-0 only for languages 0, 3 and 4.
+0 only for languages 0, 3 and 4. ffx-rust's `VoiceLanguage=jp` makes the
+port read kind 0 here (`ffx_bridge::voice::audio_kind`; `docs/voice-language.md`).
 
 The objects: `FmodMusic` `+0x10` 0xb6 records of 0x3c bytes (`+0` the FMOD
 `Event*`, `+4` replay point, `+8` fading, `+0x20` play state), `+0x18` the

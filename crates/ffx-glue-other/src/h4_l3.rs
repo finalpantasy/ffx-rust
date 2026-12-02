@@ -94,8 +94,22 @@ fn text_len(h: &impl Host, s: u32) -> u32 {
 /// stop the game (`report_rangecheckfailure`). An unknown language leaves
 /// the file name as the frame holds it (zeros in the port; the original's
 /// stack junk, brief 2026-10-24).
-#[allow(clippy::too_many_lines)] // the read, then the lines
 pub fn create_video_index_map(h: &mut impl Host, frame: u32, this: u32, english: u32) {
+    create_video_index_map_with(h, frame, this, english, ffx_bridge::voice::japanese());
+}
+
+/// [`create_video_index_map`] with the voice language given
+/// (`ffx_bridge::voice`): Japanese reads the Japanese list, so the movies
+/// are the Japanese ones (their voices and sound effects with them),
+/// whatever the text language.
+#[allow(clippy::too_many_lines)] // the read, then the lines
+pub fn create_video_index_map_with(
+    h: &mut impl Host,
+    frame: u32,
+    this: u32,
+    english: u32,
+    japanese: bool,
+) {
     let out = frame;
     let pair = frame + 8;
     let text = frame + 0x18;
@@ -107,7 +121,7 @@ pub fn create_video_index_map(h: &mut impl Host, frame: u32, this: u32, english:
     let id = frame + 0x3358;
     let language: u32 = {
         let at = h.call_sym(LOCALIZATION, Conv::Cdecl, &[]);
-        h.read(at)
+        ffx_bridge::voice::audio_kind(h.read(at), japanese)
     };
     let source = match language {
         0 => Some(LIST_JP),

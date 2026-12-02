@@ -516,10 +516,19 @@ pub mod bridge {
 
     /// `FfxFmod_soundInit()` (0x00707080): the language from the
     /// localization manager to the voice, the sfx's English byte (1 and
-    /// 2), then the music and voice data; 0.
+    /// 2), then the music and voice data; 0. With the voice language set
+    /// to Japanese (`ffx_bridge::voice`) a Western language is passed as
+    /// Japanese (0), so the voice folder, the sfx banks and the battle
+    /// stream are the Japanese ones and the voice's language word is the
+    /// one a Japanese game has.
     pub fn sound_init(h: &mut impl Host, fmod: u32) -> u32 {
+        sound_init_with(h, fmod, ffx_bridge::voice::japanese())
+    }
+
+    /// [`sound_init`] with the voice language given.
+    pub fn sound_init_with(h: &mut impl Host, fmod: u32, japanese: bool) -> u32 {
         let loc = h.call_sym(c::LOCALIZATION, Conv::Cdecl, &[]);
-        let lang: u32 = h.read(loc);
+        let lang = ffx_bridge::voice::audio_kind(h.read(loc), japanese);
         on(h, fmod, VOICE, c::VOICE_SET_LANG, &[lang]);
         let sfx = field(h, fmod, SFX);
         h.write(

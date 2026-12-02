@@ -41,7 +41,9 @@ Play, rebuilt for ffx-rust. It finds the game as ffx-rust does (below) and
 shows the menu's pictures and music from your copy of the game.
 
 1. Click **SETTING**. Choose the language under Text (it sets the
-   subtitles and the menus), and the volume, resolution, screen mode and
+   subtitles and the menus), the voice language (Voice: the same as the
+   text, or Japanese voices, sound effects and movies with your text;
+   `docs/voice-language.md`), and the volume, resolution, screen mode and
    picture quality, then **OK**. The launcher writes them where ffx-rust
    and the normal game read them, in the same format as the normal
    launcher.
