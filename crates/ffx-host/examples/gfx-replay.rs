@@ -4,7 +4,7 @@
 //! end"; `tools/m6/host-parity.py`).
 //!
 //! ```text
-//! gfx-replay <trace> <d3d11|wgpu|null> <out dir> [--every N] [--at N,N,...] [--stop N]
+//! gfx-replay <trace> <d3d11|wgpu|null> <out dir> [--every N] [--at N,N,...] [--stop N] [--async 1]
 //! ```
 //!
 //! `wgpu` takes `FFX_HOST_WGPU_BACKEND` (vulkan, dx12, metal, gl) and
@@ -47,7 +47,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         eprintln!(
-            "usage: gfx-replay <trace> <d3d11|wgpu|null> <out dir> [--every N] [--at N,N,...] [--stop N]"
+            "usage: gfx-replay <trace> <d3d11|wgpu|null> <out dir> [--every N] [--at N,N,...] [--stop N] [--async 1]"
         );
         return ExitCode::FAILURE;
     }
@@ -59,6 +59,7 @@ fn main() -> ExitCode {
     let mut every = 0u32;
     let mut at: Vec<u32> = Vec::new();
     let mut stop = None;
+    let mut use_async = false;
     let mut i = 3;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -66,6 +67,10 @@ fn main() -> ExitCode {
             "--every" => every = v.parse().unwrap_or(0),
             "--at" => at = v.split(',').filter_map(|x| x.parse().ok()).collect(),
             "--stop" => stop = v.parse().ok(),
+            // the back end on a render worker thread (FFX_HOST_ASYNC_BACKEND's)
+            "--async" => {
+                use_async = v != "0";
+            }
             other => {
                 eprintln!("gfx-replay: unknown option {other}");
                 return ExitCode::FAILURE;
@@ -83,6 +88,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if use_async {
+        backend = Box::new(ffx_host::gfx::async_backend::AsyncBackend::detached(
+            backend,
+        ));
+    }
     if args[0] == "--selftest" {
         return selftest(backend.as_mut());
     }

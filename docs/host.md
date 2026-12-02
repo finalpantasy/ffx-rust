@@ -31,6 +31,8 @@ same memory. The release runs no `FFX.exe` code.
 | `src/d3d11.rs` | the Windows back end: the real device (the Windows platform's `graphics`) |
 | `src/gfx/wgpu.rs`, `wgpu/formats.rs`, `wgpu/present.rs` | the portable back end on wgpu (feature `gfx-wgpu`, on with `swf`): `FFX_HOST_GFX=wgpu`, the native platforms' default; `present.rs` is its window side (below, "The wgpu back end") |
 | `src/gfx/trace.rs`, `examples/gfx-replay.rs` | back-end traces (`FFX_HOST_GFX_TRACE`) and their replay into any back end; frame shots (`FFX_HOST_GFX_SHOTS`) |
+| `src/gfx/wire.rs` | the back end's calls as bytes: the records of the trace file and of the render worker's queue |
+| `src/gfx/async_backend.rs` | the wgpu back end on its own thread (`FFX_HOST_ASYNC_BACKEND`; below, "The render worker") |
 | `src/crypt.rs`, `src/stand_ins.rs` | Win32 stand-ins past the device (MD5 through `CryptoAPI`, `wsprintf`, `GetSystemTime`, the cursor, the window's info, DirectInput's mouse and keyboard) |
 | `src/input.rs` | the player's keyboard, mouse and pads, the game-facing side: the platform's devices behind the game's, `XInput`, the harness's keys added (below, "Windows") |
 | `src/clock.rs` | the virtual clock, the frame boundary and the turns (loader, FMOD, vsync), input: below, "The clock" |
@@ -1336,6 +1338,85 @@ sandbox's resolution to the headless window's 1920 x 1080 (else the game's
 1280 x 720 targets don't match its swap chain). `FFX_HOST_GFX_SHOTS=<dir>` (every
 `FFX_HOST_GFX_SHOT_EVERY` presents, default 100) saves the back buffer as
 PNG during a run. Results: docs/m6.md, "The wgpu back end".
+
+### The render worker
+
+`gfx::async_backend::AsyncBackend` puts the wgpu back end on a thread of its
+own. The render thread (the game's, which runs `Renderer_PresentFlip`, the
+ported render code and this layer) writes each `Backend` call that returns
+nothing (`op`, `release`, `present`) as a record into a byte slab
+(`gfx/wire.rs`, the format the trace file uses, with one difference below)
+and sends the slab to the worker at 64 KiB or at a `Present` or `Flush`.
+The worker owns the `Wgpu`: it decodes the records and runs the same calls
+in the same order, so the draws' translation (`Wgpu::draw`), the command
+encoder, `Queue::submit`, the blit onto the surface and `limit_in_flight`'s
+polls leave the render thread. The picture is the same frames.
+
+- **Bytes are copied at the call.** The game rewrites a mapped buffer right
+  after `Unmap`; an `Unmapped` or `Update` record carries its bytes
+  (`Unmapped::Direct`: the spans a discarding map names, else all of them;
+  the trace's own form keeps only what changed since the last map and is
+  unchanged, `Unmapped::Diff`).
+- **Requests wait.** `create` (its `HRESULT`), `read` (a map for reading),
+  `back_buffer`, `resize_buffers`, `window_association`, `create_device`,
+  `back_buffer_image` (the harness's `shot`), `read_texture` and `object`
+  send the slab, then the request, and wait for the reply: everything queued
+  before it has run. Each is tallied as `perf::sync_call` (the
+  `frametime stop` reply's `tally` entries, and the first one's call stack in
+  the notes), so a steady state with any shows up. `GetData` is answered in
+  the layer: `EVENT` is done at once (a `Flush` is queued, as the back end
+  submits there), the timestamps are the back end's fake clock.
+- **`Present` returns at once** with `S_OK`. The render thread then waits,
+  after `gfx::method` has released the layer's lock (a thread-local the
+  worker's `present` sets), until the worker has finished the frame before
+  this one: one frame in the queue, so the game runs at most one frame
+  ahead of what the display has. The wait is a `perf::blocked` entry
+  (`gfx_async_wait`), so it counts as the render thread's wait, not its busy
+  time. A worker whose `present` fails (a lost device, a run that stopped
+  waiting for the GPU) or panics sets a flag; the next `present` returns
+  `E_FAIL` and `request_stop`, as a failing `present` does without the
+  worker. The worker drops the `Wgpu` on its own thread after the queue is
+  empty (`Drop` closes the queue and joins).
+- **Size and aspect** (`back_buffer_size`, `preserves_present_aspect`, which
+  the mods' overlay reads at every `Present`) are the worker's last, published
+  after `create_device`, `GetBuffer`, `ResizeBuffers` and every `present`: a
+  window resize reaches the overlay a frame late.
+- **The cadence stamp** the `pacing` report takes at a flip's return
+  (`flip_returns_per_s`, the percentiles) moves to the worker, after
+  `present` returns, so those intervals are the display's. The perf window
+  has a role for the worker (`gfx_worker`): its `gfx_draw`, `gfx_encode`,
+  `gfx_submit`, `gfx_show`, `gfx_poll_wait` and the new `gfx_work` (decoding
+  and the calls outside those spans) add up to its busy time.
+
+Off unless `FFX_HOST_ASYNC_BACKEND=1` (opt-in, whatever the run). Never with another back end than wgpu, a gate capture
+(`FFX_HOST_GFX_CAPTURE`), a trace on file, a run that stops after some
+presents (the replays' and gates' way) or VR. The harness's lockstep keeps
+its meaning: a `shot` is a request, so it waits for the frames queued.
+
+Measured on 2026-12-02 (4K, `FFX_HOST_ASYNC_BACKEND` off then on, `--quiet`
+pairs in alternating order, two 10 s windows per run, medians of the pairs):
+
+| Slot | API | Pairs | render_busy ms/flip, off to on | flips/s, off to on | P99 ms, off to on |
+|---|---|---|---|---|---|
+| 29 | Vulkan | 3 | 17.6 to 12.1 | 56.9 to 82.9 | 25.2 to 17.9 |
+| 29 | D3D12 | 3 | 18.5 to 11.8 | 54.1 to 84.7 | 24.6 to 16.7 |
+
+Lockstep readbacks at 1920x1080 are byte for byte the same with it off and
+on (3 shots each: Vulkan slots 29 and 3, D3D12 slot 3; D3D12 slot 29 is not
+deterministic from run to run even with it off, so it has no pixel check),
+and `gfx-replay` of a 627-present trace gives the same three PNGs both ways.
+The `frametime stop` window of a steady scene shows no `sync_call` tally.
+The render thread still spends 3.2 to 4.7 ms per flip in the layer (it writes
+the records), and the worker 3.4 to 3.9 ms; a replay that does nothing but
+draw runs slower with the worker (16.0 s against 11.9 s for 627 presents),
+because it pays the copy and the one-frame wait without a game to overlap.
+
+Tests: `gfx/wire.rs` (every `Op` and `Create` round trip), the tests in
+`gfx/async_backend.rs` (a request waits for the queue, bytes are copied at
+the call, random worker delays keep the calls' order, no request in a
+steady frame, the frame limit, a failing or panicking worker, the drop on the
+worker's thread) and `wgpu/regress.rs` (the pixel tests again through the
+worker, and a frame that grows the upload arena).
 
 ## The clock
 
