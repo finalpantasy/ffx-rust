@@ -1,0 +1,15 @@
+# The two base snapshots of ffx-oracle (docs/porting.md, "Prove it against the
+# original"), written next to the trace file ($OUT). Run on the original code:
+#   replay tools/replays/oracle-snapshots.txt '<dir>\snapshots.trace' original
+# field.snap: save slot 1 (salvage ship deck, cdsp0000), 120 frames in.
+# battle.snap: that save's first battle (field 3, group 0, formation 0), 600
+# frames into the battle proper (0x0112a8e0 = 1). `fpucw` must print 0x027f.
+load direct 1 cdsp0000
+wait 120
+fpucw
+snapshot $OUT\field.snap
+battle 3 0 0
+waitfor 0x0112a8e0:1 01 ff 4000
+wait 600
+fpucw
+snapshot $OUT\battle.snap

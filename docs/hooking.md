@@ -417,6 +417,15 @@ ported targets on each snapshot), `Yn_FieldProc` (`0x0091a8c0`) and
 `MsBattleProcess` (`0x00790c10`). The store stays outside git; rerun the
 script after a new snapshot or a new hook.
 
+On Windows (Git Bash) the scripts take `FFX_SNAPSHOTS` (the folder of `field.snap` and
+`battle.snap`), `FFX_HARVEST` (the store), `CARGO_TARGET_DIR` (where `harvest.exe` is, or
+was built) and `FFX_NO_BUILD=1` (use the prebuilt example); each driver run is one
+`harvest` call, so a queue with a time limit can run them one by one. The base
+snapshots come from a replay script (`snapshot <windows path>` is a harness command, so
+`replay.exe` writes them): `tools/replays/oracle-snapshots.txt` writes `field.snap` and
+`battle.snap` next to the trace file when run on the original code
+(`replay tools/replays/oracle-snapshots.txt '<dir>\snapshots.trace' original`).
+
 A test is one line at the end of its module's file,
 `crates/ffx-oracle/tests/harvested_<module>.rs` (`harvested_main.rs` for ffx-sg,
 `harvested_battle.rs`, `harvested_vfx.rs`, and so on). `harvested.rs` keeps only
