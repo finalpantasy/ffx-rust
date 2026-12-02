@@ -7,8 +7,8 @@
 //!
 //! The original plays them through FMOD; here they are decoded (Ogg
 //! Vorbis by lewton, the VAGs' PS-ADPCM below) and mixed into the
-//! system's default output (cpal). No output device: silence, nothing
-//! else changes.
+//! selected system output (cpal). Without a usable output device, the
+//! menu is silent.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,8 +138,24 @@ fn output_enabled(output: &str, harness: bool) -> bool {
     output != "0" && (!harness || output == "1")
 }
 
+#[cfg(windows)]
+fn windows_device_id(
+    raw: Option<&std::ffi::OsStr>,
+) -> Result<Option<cpal::DeviceId>, &'static str> {
+    raw.map(|raw| {
+        let id = raw
+            .to_str()
+            .ok_or("FFX_RUST_AUDIO_DEVICE_ID is not Unicode")?;
+        if id.is_empty() {
+            return Err("FFX_RUST_AUDIO_DEVICE_ID is empty");
+        }
+        Ok(cpal::DeviceId::new(cpal::HostId::Wasapi, id))
+    })
+    .transpose()
+}
+
 impl Sound {
-    /// The default output stream, disabled by `FFX_RUST_AUDIO_OUT=0` or
+    /// The selected output stream, disabled by `FFX_RUST_AUDIO_OUT=0` or
     /// by the harness unless it explicitly asks for output.
     #[must_use]
     pub fn new() -> Self {
@@ -275,9 +291,19 @@ fn open(
     effect_playing: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String> {
     use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or("no output device")?;
+    let host = cpal::default_host();
+    #[cfg(windows)]
+    let endpoint = std::env::var_os("FFX_RUST_AUDIO_DEVICE_ID");
+    #[cfg(windows)]
+    let device = match windows_device_id(endpoint.as_deref())? {
+        Some(id) => host
+            .device_by_id(&id)
+            .filter(cpal::traits::DeviceTrait::supports_output)
+            .ok_or("FFX_RUST_AUDIO_DEVICE_ID does not name an available render endpoint")?,
+        None => host.default_output_device().ok_or("no output device")?,
+    };
+    #[cfg(not(windows))]
+    let device = host.default_output_device().ok_or("no output device")?;
     let config = device.default_output_config().map_err(|e| e.to_string())?;
     let format = config.sample_format();
     let cfg: cpal::StreamConfig = config.into();
@@ -333,6 +359,24 @@ mod tests {
         assert!(!output_enabled("", true));
         assert!(!output_enabled("0", true));
         assert!(output_enabled("1", true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_device_id_keeps_only_unset_on_the_default_path() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let raw_id = "{0.0.0.00000000}.{00000000-0000-0000-0000-000000000001}";
+        let id = windows_device_id(Some(OsStr::new(raw_id)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(id.host(), cpal::HostId::Wasapi);
+        assert_eq!(id.id(), raw_id);
+        assert_eq!(windows_device_id(None), Ok(None));
+        assert!(windows_device_id(Some(OsStr::new(""))).is_err());
+        let invalid = OsString::from_wide(&[0xd800]);
+        assert!(windows_device_id(Some(&invalid)).is_err());
     }
 
     fn vag(blocks: &[[u8; 16]]) -> Vec<u8> {

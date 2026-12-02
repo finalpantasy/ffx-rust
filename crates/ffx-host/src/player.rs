@@ -254,6 +254,21 @@ fn windows_steam_path() -> Option<PathBuf> {
     (!p.as_os_str().is_empty()).then_some(p)
 }
 
+/// Compares fixture paths with the case rules used by file lookup tests.
+#[cfg(test)]
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    let names = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    if cfg!(windows) {
+        names(a) == names(b)
+    } else {
+        a == b
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,7 +359,7 @@ mod tests {
         game_at(&game);
         // (Windows finds `SteamApps` as `steamapps`: the same folder)
         let same = |found: Option<PathBuf>| {
-            found.is_some_and(|p| crate::files::same_file(&p, &game) && p.join("FFX.exe").is_file())
+            found.is_some_and(|p| same_file(&p, &game) && p.join("FFX.exe").is_file())
         };
         assert!(same(steam_install(&root)), "{:?}", steam_install(&root));
         assert!(same(find_game(

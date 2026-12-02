@@ -394,26 +394,10 @@ impl Files {
     }
 }
 
-/// Whether two paths name one file, for the tests: on Windows the file
-/// system matches names without case, so [`child`] keeps a name as it was
-/// asked for and the path differs from the file's own in case only.
-#[cfg(test)]
-pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    let names = |p: &Path| -> Vec<String> {
-        p.components()
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-            .collect()
-    };
-    if cfg!(windows) {
-        names(a) == names(b)
-    } else {
-        a == b
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player::same_file;
 
     #[test]
     fn game_paths_match_without_case() {
