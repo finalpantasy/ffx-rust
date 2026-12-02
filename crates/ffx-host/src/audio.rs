@@ -23,7 +23,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ffx_bridge::Mem as _;
@@ -336,6 +336,10 @@ pub struct Audio {
     /// this times [`BLOCK`], FMOD's `System::getDSPClock` after as many
     /// `EventSystem::update`s.
     blocks: AtomicU64,
+    /// The capture's mixer waits for the map's load: `EventSystem::update`
+    /// mixes nothing and counts nothing until [`Audio::release`] (the
+    /// harness's `loadsave` and `devsave`). See [`Audio::capture`].
+    held: AtomicBool,
 }
 
 impl std::fmt::Debug for Audio {
@@ -351,12 +355,26 @@ impl Audio {
     /// gets the format line and, later, one line per [`Audio::mark`].
     /// Call before the run.
     ///
+    /// The mixer is then held until the harness loads a save
+    /// ([`Audio::release`]): the references of the original code
+    /// (`menu-browse`, 2026-12-02) are the runs in which FMOD's first
+    /// `EventSystem::update` came at the boundary of the load, after the
+    /// boot and the title ran without one (`updates 1` at the start mark,
+    /// sample 1,600). The original's other mode, an update every frame
+    /// from the boot on, leaves the title's sounds and the load's fade-in
+    /// mid-phase at the mark by as many blocks as the boot took frames
+    /// (158 to 163 in six runs), so two runs of it never agree sample for
+    /// sample, and the references are only ever recorded in the first.
+    ///
     /// # Errors
     /// When the marks file can't be made.
     pub fn capture(&self, wav: &std::path::Path) -> std::io::Result<()> {
         if let Ok(mut w) = self.wav.lock() {
             *w = Some(wav.to_owned());
         }
+        // a script drives the game and loads a save; a capture of a free
+        // run has nothing to wait for
+        self.held.store(crate::harness::active(), Ordering::Release);
         let mut name = wav.as_os_str().to_owned();
         name.push(".marks");
         let mut f = std::fs::File::create(std::path::PathBuf::from(name))?;
@@ -377,6 +395,18 @@ impl Audio {
         let blocks = self.blocks.load(Ordering::Acquire);
         self.mark_line(&mark_line(name, frame, blocks, late, turns));
         mark_reply(frame, blocks, late)
+    }
+
+    /// The harness loads a save: the held mixer ([`Audio::capture`]) runs
+    /// from the next `EventSystem::update` on.
+    pub fn release(&self) {
+        self.held.store(false, Ordering::Release);
+    }
+
+    /// Whether the mixer is held ([`Audio::capture`]).
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
     }
 
     /// A turn the boundary gave up waiting for (the hook's `late` line).
@@ -716,6 +746,9 @@ fn ok(_: &mut Exec, _: &Args) -> Ret {
 /// With the feeder ([`feeder`]) it mixes nothing: the callbacks and movie
 /// reads of the blocks the feeder mixed since the last one.
 fn event_system_update(e: &mut Exec, _: &Args) -> Ret {
+    if e.shared().audio.is_held() {
+        return Ret::eax(OK);
+    }
     let mut fed = false;
     let due = with(e, |s| {
         fed = s.fed;
@@ -1443,6 +1476,21 @@ mod tests {
             mark_reply(1315, 1179, 0),
             "ok frame 1315 sample 1886400 updates 1179 free 0 late 0"
         );
+    }
+
+    #[test]
+    fn a_capture_holds_the_mixer_until_a_save_loads() {
+        let dir = std::env::temp_dir().join(format!("ffx-host-hold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = Audio::default();
+        // no capture: the mixer runs from the start
+        assert!(!a.is_held());
+        a.capture(&dir.join("x.wav")).unwrap();
+        // ...and so does a capture outside the harness
+        assert_eq!(a.is_held(), crate::harness::active());
+        a.held.store(true, Ordering::Release);
+        a.release();
+        assert!(!a.is_held());
     }
 
     #[test]

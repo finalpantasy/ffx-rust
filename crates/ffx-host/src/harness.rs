@@ -70,6 +70,12 @@ static KEY_POLLS: AtomicU32 = AtomicU32::new(0);
 static KEYS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
 static ON: AtomicBool = AtomicBool::new(false);
 
+/// A harness listener runs ([`start`]): a script drives the game, and may
+/// load a save ([`crate::audio::Audio::capture`] waits for it).
+pub(crate) fn active() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// Lockstep: the main thread holds at boundary `n` while `n >= ALLOWED`.
 static LOCKSTEP: AtomicBool = AtomicBool::new(false);
 /// `lockstep on` asked: the next boundary takes hold.
@@ -602,6 +608,8 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
                 let _ = reply.send(format!("ok {}", crate::replay::pin(e)));
             }
             Job::LoadSave(spec, lockstep) => {
+                // a held capture mixer starts with this boundary's turn
+                e.shared().audio.release();
                 let r = load_save(e, &spec);
                 crate::log::note(&format!("harness: loadsave {spec} at frame {frame}: {r:?}"));
                 if lockstep && r.is_ok() {
@@ -615,6 +623,7 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
                 let _ = reply.send(r.map_or_else(|e| format!("err {e}"), |s| format!("ok {s}")));
             }
             Job::DevSave(n, lockstep) => {
+                e.shared().audio.release();
                 let r = crate::devsave::load(e, n);
                 crate::log::note(&format!("harness: devsave {n} at frame {frame}: {r:?}"));
                 // as for loadsave: the map's load in lockstep from here
