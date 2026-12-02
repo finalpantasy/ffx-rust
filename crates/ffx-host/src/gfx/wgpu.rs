@@ -456,10 +456,25 @@ impl PassState {
 #[derive(Clone)]
 struct Targets {
     colors: Vec<Option<(Arc<w::TextureView>, u64)>>,
+    /// The colour views' formats, by attachment.
+    formats: [Option<w::TextureFormat>; 8],
     depth: Option<(Arc<w::TextureView>, u64, bool)>,
 }
 
 impl Targets {
+    /// Whether `o` has the attachments of `self` (`key` without its
+    /// allocations).
+    fn same(&self, o: &Targets) -> bool {
+        let serial = |c: &Option<(Arc<w::TextureView>, u64)>| c.as_ref().map_or(0, |c| c.1);
+        self.colors.len() == o.colors.len()
+            && self
+                .colors
+                .iter()
+                .zip(&o.colors)
+                .all(|(a, b)| serial(a) == serial(b))
+            && self.depth.as_ref().map_or(0, |d| d.1) == o.depth.as_ref().map_or(0, |d| d.1)
+    }
+
     fn key(&self) -> (Vec<u64>, u64) {
         (
             self.colors
@@ -469,6 +484,113 @@ impl Targets {
             self.depth.as_ref().map_or(0, |d| d.1),
         )
     }
+}
+
+/// The resolves that end the pass `first` begins. The draws after it on the
+/// same targets come first, then resolves of the pass's colour attachments:
+/// each of those is taken off `rest` and returned by attachment, to be the
+/// attachment's resolve target, so the multisampled data is resolved as the
+/// pass ends and not read back by a pass of the resolve's own. Only a
+/// resolve of the whole attachment (one mip, one layer, the same format)
+/// that no draw of the pass samples (a pass that samples its own resolve
+/// target is invalid) is taken, and only a run of them: the order of
+/// resolves is kept.
+fn pass_resolves(first: &DrawCmd, rest: &mut VecDeque<Cmd>) -> Vec<Option<Arc<w::TextureView>>> {
+    let mut out = vec![None; first.targets.colors.len()];
+    if !fuse_resolves() {
+        return out;
+    }
+    let mut end = 0;
+    while let Some(Cmd::Draw(d)) = rest.get(end) {
+        if !d.targets.same(&first.targets) {
+            break;
+        }
+        end += 1;
+    }
+    let mut taken = 0;
+    while let Some(Cmd::Resolve {
+        src, dst, format, ..
+    }) = rest.get(end + taken)
+    {
+        let samples_dst = |d: &DrawCmd| {
+            d.binds
+                .iter()
+                .flat_map(|b| &b.views)
+                .any(|v| v.1.texture() == dst.texture())
+        };
+        let Some(k) = first.targets.colors.iter().enumerate().position(|(k, c)| {
+            out[k].is_none()
+                && first.targets.formats[k] == Some(*format)
+                && c.as_ref().is_some_and(|(v, _)| {
+                    let t = v.texture();
+                    t == src.texture() && t.mip_level_count() == 1 && t.depth_or_array_layers() == 1
+                })
+        }) else {
+            break;
+        };
+        if samples_dst(first)
+            || (0..end).any(|i| matches!(rest.get(i), Some(Cmd::Draw(d)) if samples_dst(d)))
+        {
+            break;
+        }
+        out[k] = Some(dst.clone());
+        taken += 1;
+    }
+    rest.drain(end..end + taken);
+    out
+}
+
+/// The resolve that follows the clear of `view` (in `format`) with only
+/// clears of other textures between them: it comes off `rest` and is the
+/// clear pass's resolve target. A clear of the resolve's destination in
+/// between would be undone by it, so it stops the search.
+fn clear_resolve(
+    view: &w::TextureView,
+    format: w::TextureFormat,
+    rest: &mut VecDeque<Cmd>,
+) -> Option<Arc<w::TextureView>> {
+    if !fuse_resolves() {
+        return None;
+    }
+    let mut at = 0;
+    let found = loop {
+        match rest.get(at)? {
+            Cmd::ClearDepth { .. } => at += 1,
+            Cmd::ClearColor { view: v, .. } if v.texture() != view.texture() => at += 1,
+            Cmd::Resolve {
+                src,
+                dst,
+                format: f,
+                ..
+            } => {
+                let t = src.texture();
+                let skipped_dst = rest.iter().take(at).any(|c| match c {
+                    Cmd::ClearDepth { view: v, .. } | Cmd::ClearColor { view: v, .. } => {
+                        v.texture() == dst.texture()
+                    }
+                    _ => false,
+                });
+                break (t == view.texture()
+                    && t.mip_level_count() == 1
+                    && t.depth_or_array_layers() == 1
+                    && *f == format
+                    && !skipped_dst)
+                    .then(|| dst.clone());
+            }
+            _ => return None,
+        }
+    };
+    if found.is_some() {
+        rest.remove(at);
+    }
+    found
+}
+
+/// Whether a pass ends with the resolves that follow it (the default;
+/// `FFX_HOST_WGPU_RESOLVE_PASSES=1` gives each resolve a pass of its own).
+fn fuse_resolves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FFX_HOST_WGPU_RESOLVE_PASSES").is_none_or(|v| v != "1"))
 }
 
 /// The draw call itself.
@@ -507,6 +629,8 @@ enum Cmd {
     ClearColor {
         view: Arc<w::TextureView>,
         color: w::Color,
+        /// The view's format.
+        format: w::TextureFormat,
     },
     ClearDepth {
         view: Arc<w::TextureView>,
@@ -543,6 +667,11 @@ enum Cmd {
     Resolve {
         src: Arc<w::TextureView>,
         dst: Arc<w::TextureView>,
+        /// The format of the views.
+        format: w::TextureFormat,
+        /// The game's arguments (destination, subresource, source,
+        /// subresource, format).
+        args: [u32; 5],
     },
     DepthToFloat {
         src: Arc<w::TextureView>,
@@ -1939,9 +2068,27 @@ impl Wgpu {
         });
         self.touch_texture(a[0]);
         self.touch_texture(a[2]);
+        // the same resolve again with nothing between: the game does that
+        // (twice in a row, two or three times a frame), and the second
+        // writes what the first did
+        if fuse_resolves()
+            && let Some(Cmd::Resolve {
+                src: ps,
+                dst: pd,
+                args,
+                ..
+            }) = self.cmds.last()
+            && *args == a
+            && ps.texture() == src.texture()
+            && pd.texture() == dst.texture()
+        {
+            return;
+        }
         self.cmds.push(Cmd::Resolve {
             src: Arc::new(src),
             dst: Arc::new(dst),
+            format: view_format,
+            args: a,
         });
     }
 
@@ -2953,6 +3100,7 @@ impl Wgpu {
             linked,
             targets: Targets {
                 colors,
+                formats: color_formats,
                 depth: depth.map(|d| (d.0, d.1, d.2)),
             },
             binds,
@@ -2981,11 +3129,15 @@ impl Wgpu {
         {
             return;
         }
-        let (view, id, s) = (v.view.clone(), v.tex_id, v.tex_serial);
+        let (view, id, s, format) = (v.view.clone(), v.tex_id, v.tex_serial, v.format);
         self.touch_view_texture(id, s);
         let [r, g, b, a] = color.map(f64::from);
         let color = w::Color { r, g, b, a };
-        self.cmds.push(Cmd::ClearColor { view, color });
+        self.cmds.push(Cmd::ClearColor {
+            view,
+            color,
+            format,
+        });
     }
 
     fn clear_depth(&mut self, id: u32, flags: u32, depth: f32, stencil: u8) {
@@ -3214,9 +3366,9 @@ impl Wgpu {
             label: Some("ffx frame"),
         });
         let mut pass: Option<(w::RenderPass<'static>, (Vec<u64>, u64))> = None;
-        let mut cmds = cmds.into_iter().peekable();
+        let mut cmds = VecDeque::from(cmds);
         let mut color_clear = None;
-        while let Some(cmd) = cmds.next() {
+        while let Some(cmd) = cmds.pop_front() {
             if let Cmd::Draw(d) = &cmd {
                 draws += 1;
                 let key = d.targets.key();
@@ -3229,15 +3381,19 @@ impl Wgpu {
                     }
                     drop(pass.take());
                     let color_load = color_clear.take().map_or(w::LoadOp::Load, w::LoadOp::Clear);
+                    // the resolves right after the pass's draws end the
+                    // pass itself
+                    let resolves = pass_resolves(d, &mut cmds);
                     let colors: Vec<Option<w::RenderPassColorAttachment>> = d
                         .targets
                         .colors
                         .iter()
-                        .map(|c| {
+                        .enumerate()
+                        .map(|(k, c)| {
                             c.as_ref().map(|(v, _)| w::RenderPassColorAttachment {
                                 view: v,
                                 depth_slice: None,
-                                resolve_target: None,
+                                resolve_target: resolves.get(k).and_then(|r| r.as_deref()),
                                 ops: w::Operations {
                                     load: color_load,
                                     store: w::StoreOp::Store,
@@ -3435,8 +3591,8 @@ impl Wgpu {
             // A clear ends the old pass even if the next draw has the same
             // targets. Fold it only into a draw on this exact, sole view.
             // The new pass clears before any draw can fail to bind resources.
-            if let Cmd::ClearColor { view, color } = &cmd
-                && let Some(Cmd::Draw(draw)) = cmds.peek()
+            if let Cmd::ClearColor { view, color, .. } = &cmd
+                && let Some(Cmd::Draw(draw)) = cmds.front()
                 && let [Some((target, _))] = draw.targets.colors.as_slice()
                 && Arc::ptr_eq(view, target)
             {
@@ -3460,13 +3616,20 @@ impl Wgpu {
             );
             match cmd {
                 Cmd::Draw(_) => {}
-                Cmd::ClearColor { view, color } => {
+                Cmd::ClearColor {
+                    view,
+                    color,
+                    format,
+                } => {
+                    // a clear of a multisampled target the game resolves
+                    // right after (to clear what it resolves to)
+                    let resolve = clear_resolve(&view, format, &mut cmds);
                     let _ = enc.begin_render_pass(&w::RenderPassDescriptor {
                         label: None,
                         color_attachments: &[Some(w::RenderPassColorAttachment {
                             view: &view,
                             depth_slice: None,
-                            resolve_target: None,
+                            resolve_target: resolve.as_deref(),
                             ops: w::Operations {
                                 load: w::LoadOp::Clear(color),
                                 store: w::StoreOp::Store,
@@ -3563,7 +3726,7 @@ impl Wgpu {
                     },
                     extent,
                 ),
-                Cmd::Resolve { src, dst } => {
+                Cmd::Resolve { src, dst, .. } => {
                     let _ = enc.begin_render_pass(&w::RenderPassDescriptor {
                         label: Some("resolve"),
                         color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -5370,6 +5533,109 @@ mod tests {
         assert!(g.problems().is_empty(), "{:?}", g.problems());
     }
 
+    /// A 4x multisampled 16 x 8 target (view 71, texture 70) and the
+    /// single-sampled texture it resolves into (72, with an SRV 73).
+    fn resolving(g: &mut Wgpu) {
+        let view = |class, resource| Create::View {
+            class,
+            resource,
+            desc: None,
+        };
+        for (id, samples, bind) in [(70, 4, 0x20), (72, 1, 0x28)] {
+            let t = Create::Texture {
+                dims: 2,
+                desc: &[16, 8, 1, 1, 28, samples, 0, 0, bind, 0, 0],
+                init: &[],
+            };
+            assert_eq!(g.create(id, &t), S_OK);
+        }
+        assert_eq!(g.create(71, &view(class::RTV, 70)), S_OK);
+        assert_eq!(g.create(73, &view(class::SRV, 72)), S_OK);
+    }
+
+    fn texels(g: &mut Wgpu, id: u32) -> Vec<u8> {
+        let Some(Obj::Tex(t)) = g.objects.get(&id) else {
+            panic!("no texture {id}");
+        };
+        let (texture, format) = (t.texture.clone(), t.format);
+        g.read_back(&texture, format, 0, 0).expect("texels").2
+    }
+
+    #[test]
+    fn a_resolve_after_the_draws_ends_their_pass() {
+        let Some(mut g) = scene() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        resolving(&mut g);
+        g.op(&Op::Targets(&[71], 0));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.op(&Op::Resolve([72, 0, 70, 0, 28]));
+        let msaa = view_serial(&g, 71);
+        g.trace = Some(Vec::new());
+        g.flush();
+        let e = encoded(&g.trace.take().expect("the trace"));
+        // one pass, no pass of the resolve's own
+        assert_eq!(e.passes, [(vec![msaa], 0, 2)]);
+        assert!(e.others.is_empty(), "{:?}", e.others);
+        assert!(
+            texels(&mut g, 72)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [10, 20, 30, 255])
+        );
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    #[test]
+    fn a_resolve_stays_a_pass_when_its_pass_samples_the_target() {
+        let Some(mut g) = scene() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        resolving(&mut g);
+        // the draw reads the texture the resolve writes: as one pass
+        // that is a usage conflict
+        g.op(&Op::Resources(b'p', 0, &[73]));
+        g.op(&Op::Targets(&[71], 0));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.op(&Op::Resolve([72, 0, 70, 0, 28]));
+        g.trace = Some(Vec::new());
+        g.flush();
+        let e = encoded(&g.trace.take().expect("the trace"));
+        assert_eq!(e.passes.len(), 1);
+        assert_eq!(e.others, ["resolve"]);
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    #[test]
+    fn a_clear_and_the_resolve_after_it_are_one_pass() {
+        let Some(mut g) = scene() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        resolving(&mut g);
+        // the game clears a multisampled target, then what it resolves to
+        g.op(&Op::ClearTarget(71, [0.0, 1.0, 0.0, 1.0]));
+        g.op(&Op::ClearDepth(21, 1, 1.0, 0));
+        g.op(&Op::Resolve([72, 0, 70, 0, 28]));
+        g.trace = Some(Vec::new());
+        g.flush();
+        let e = encoded(&g.trace.take().expect("the trace"));
+        assert_eq!(e.others, ["clear color", "clear depth"]);
+        assert_eq!(e.passes.len(), 0);
+        assert!(
+            texels(&mut g, 72)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 255, 0, 255])
+        );
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
     #[test]
     fn a_fused_clear_executes_even_if_the_draw_cannot_bind_resources() {
         let Some(mut g) = scene() else {
@@ -5395,7 +5661,13 @@ mod tests {
         assert_eq!(result.draws, 0);
         assert!(g.cmds.is_empty());
         assert_eq!((w, h), (16, 8));
-        assert!(pixels.chunks_exact(4).all(|p| p == [255, 0, 255, 255]));
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [255, 0, 255, 255])
+        );
         assert!(g.problems().is_empty(), "{:?}", g.problems());
     }
 }
