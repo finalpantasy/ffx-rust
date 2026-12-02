@@ -754,6 +754,9 @@ pub mod bridge {
     /// Antidote (0x200a), Holy Water (0x200e), Eye Drops (0x200c), Echo
     /// Screen (0x200d) (priority 0x11-0x14), else a Remedy. The item, or
     /// 0.
+    ///
+    /// With the `auto-item-ko-wearer` fix a wearer at 0 HP or KO'd gets none
+    /// (the original's check does not look at KO).
     #[allow(clippy::too_many_arguments)]
     pub fn ms_auto_cure_process<'d>(
         mem: &mut Dm<'d>,
@@ -767,7 +770,47 @@ pub mod bridge {
         dark: u32,
         silence: u32,
     ) -> u32 {
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::AutoItemKoWearer);
+        ms_auto_cure_process_with(
+            mem,
+            host,
+            s,
+            i,
+            actor,
+            by,
+            [poison, zombie, dark, silence],
+            fix,
+        )
+    }
+
+    /// Whether the `auto-item-ko-wearer` fix holds an auto item back: it is
+    /// on and the wearer is KO'd (`+0xdcc`) or has no HP (`+0x5d0`).
+    #[must_use]
+    pub fn ko_wearer_blocks(fix: bool, ko: u8, hp: u32) -> bool {
+        fix && (ko != 0 || hp.cast_signed() <= 0)
+    }
+
+    /// [`ms_auto_cure_process`] with the `auto-item-ko-wearer` flag given
+    /// and the four old states as `[poison, zombie, dark, silence]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ms_auto_cure_process_with<'d>(
+        mem: &mut Dm<'d>,
+        host: &Host<'_>,
+        s: &mut Script<'_, Dm<'d>>,
+        i: u32,
+        actor: u32,
+        by: u32,
+        [poison, zombie, dark, silence]: [u32; 4],
+        fix: bool,
+    ) -> u32 {
         use crate::save::bridge::ms_get_save_item_num as have;
+        if ko_wearer_blocks(
+            fix,
+            byte(mem, actor, 0xdcc),
+            mem.read(actor.wrapping_add(0x5d0)),
+        ) {
+            return 0;
+        }
         if crate::state::bridge::ms_check_command_cue2(mem, i, 0x10) == 0 {
             return 0;
         }
@@ -807,6 +850,8 @@ pub mod bridge {
     /// queued and free to act, `i` drinks the first it has of Potion,
     /// Hi-Potion, X-Potion (0x2000-0x2002, priority 0x21-0x23) after
     /// `by`'s; the item, or 0.
+    ///
+    /// With the `auto-item-ko-wearer` fix none for a wearer at 0 HP or KO'd.
     pub fn ms_auto_potion_process<'d>(
         mem: &mut Dm<'d>,
         host: &Host<'_>,
@@ -815,6 +860,27 @@ pub mod bridge {
         actor: u32,
         by: u32,
     ) -> u32 {
+        let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::AutoItemKoWearer);
+        ms_auto_potion_process_with(mem, host, s, i, actor, by, fix)
+    }
+
+    /// [`ms_auto_potion_process`] with the `auto-item-ko-wearer` flag given.
+    pub fn ms_auto_potion_process_with<'d>(
+        mem: &mut Dm<'d>,
+        host: &Host<'_>,
+        s: &mut Script<'_, Dm<'d>>,
+        i: u32,
+        actor: u32,
+        by: u32,
+        fix: bool,
+    ) -> u32 {
+        if ko_wearer_blocks(
+            fix,
+            byte(mem, actor, 0xdcc),
+            mem.read(actor.wrapping_add(0x5d0)),
+        ) {
+            return 0;
+        }
         if mem.read::<u32>(actor.wrapping_add(0x5d0)) > max_hp(mem, actor) >> 1
             || crate::state::bridge::ms_check_command_cue2(mem, i, 0x20) == 0
             || crate::actor::bridge::ms_auto_command_status_check(mem, actor, 1, 1, 1) == 0
@@ -1230,5 +1296,26 @@ pub mod bridge {
             crate::action::bridge::ms_delete_input_cue(mem, host, s, i, entry, 1, 0);
             left
         })
+    }
+}
+
+#[cfg(test)]
+mod ko_wearer_tests {
+    use super::bridge::ko_wearer_blocks;
+
+    #[test]
+    fn original_never_holds_an_auto_item_back() {
+        for (ko, hp) in [(0, 100), (1, 0), (0, 0), (1, 50)] {
+            assert!(!ko_wearer_blocks(false, ko, hp));
+        }
+    }
+
+    #[test]
+    fn fix_holds_it_back_for_a_ko_wearer_only() {
+        assert!(!ko_wearer_blocks(true, 0, 1));
+        assert!(!ko_wearer_blocks(true, 0, 5_000));
+        assert!(ko_wearer_blocks(true, 1, 1));
+        assert!(ko_wearer_blocks(true, 0, 0));
+        assert!(ko_wearer_blocks(true, 0, u32::MAX));
     }
 }

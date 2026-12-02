@@ -897,12 +897,51 @@ pub mod bridge {
     /// `Rng_ClockSeed()` (`0x0079_8950`): the PS2 clock bytes
     /// (`Rng_ReadSystemClock` into the 8-byte `clock`, the original's `ebp -
     /// 8`) combined by XOR, plus 1. The reader never writes bytes 0 and 4.
+    ///
+    /// With the `rng-seed-entropy` fix ([`clock_seed_with`]) the seed also
+    /// takes the host's time to the nanosecond.
     pub fn clock_seed(h: &mut impl Host, clock: u32) -> u32 {
+        let extra = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::RngSeedEntropy).then(entropy);
+        clock_seed_with(h, clock, extra)
+    }
+
+    /// The host's time to the nanosecond, folded to 32 bits.
+    fn entropy() -> u32 {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let t = t ^ (t >> 32) ^ (t >> 64);
+        #[allow(clippy::cast_possible_truncation)] // folded to 32 bits
+        let t = t as u32;
+        t ^ std::process::id().rotate_left(16)
+    }
+
+    /// [`clock_seed`] with the fix's extra entropy given. `None` is the
+    /// original: the XOR of the clock's bytes plus 1, one of 256 values
+    /// (1 to 256), so a new game has only 256 possible random streams.
+    /// `Some(extra)`: a hash of all eight bytes and `extra`, never 0 (0
+    /// would make every stream of `MsRandMize` start from one state).
+    pub fn clock_seed_with(h: &mut impl Host, clock: u32, extra: Option<u32>) -> u32 {
         cdecl(h, RNG_READ_SYSTEM_CLOCK, &[clock]);
-        // junk read: [ebp-0x8] and [ebp-0x4] never written; 0 (brief 2026-10-24)
+        // junk read: [ebp-0x8] and [ebp-0x4] never written by the reader; 0 (brief 2026-10-24)
         // (the caller's frame is zeroed, so the reads below see 0 there)
         let b: [u8; 8] = h.read(clock);
-        b.iter().fold(0u32, |x, &v| x ^ u32::from(v)) + 1
+        seed_from(b, extra)
+    }
+
+    /// The seed of the clock bytes `b` ([`clock_seed_with`]).
+    #[must_use]
+    pub fn seed_from(b: [u8; 8], extra: Option<u32>) -> u32 {
+        match extra {
+            None => b.iter().fold(0u32, |x, &v| x ^ u32::from(v)) + 1,
+            Some(e) => {
+                let x = b.iter().fold(0x811c_9dc5 ^ e, |x, &v| {
+                    (x ^ u32::from(v)).wrapping_mul(0x0100_0193)
+                });
+                let x = (x ^ (x >> 15)).wrapping_mul(0x2c1b_3c6d);
+                (x ^ (x >> 13)).max(1)
+            }
+        }
     }
 
     pub const DBG_PRINTF: u32 = 0x0062_f500;
@@ -5690,5 +5729,48 @@ pub mod bridge {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::bridge::seed_from;
+
+    /// The original: the XOR of the bytes plus 1, so 1..=256 and only 256
+    /// seeds however the clock reads.
+    #[test]
+    fn clock_seed_original_has_256_values() {
+        let mut seen = std::collections::HashSet::new();
+        for t in 0..20_000u32 {
+            let b = [
+                0,
+                (t % 60) as u8,
+                (t / 60 % 60) as u8,
+                (t / 3600 % 24) as u8,
+                0,
+                (t % 28) as u8 + 1,
+                (t % 12) as u8 + 1,
+                (t % 90) as u8,
+            ];
+            let s = seed_from(b, None);
+            assert!((1..=256).contains(&s));
+            seen.insert(s);
+        }
+        assert!(seen.len() <= 256);
+    }
+
+    /// The fix: the same clock bytes give different seeds with different
+    /// extra entropy, and never 0.
+    #[test]
+    fn clock_seed_fixed_varies_and_is_not_zero() {
+        let b = [0, 5, 4, 3, 0, 2, 1, 26];
+        let mut seen = std::collections::HashSet::new();
+        for e in 0..5_000u32 {
+            let s = seed_from(b, Some(e.wrapping_mul(0x9e37_79b1)));
+            assert_ne!(s, 0);
+            seen.insert(s);
+        }
+        assert!(seen.len() > 4_900, "{} distinct", seen.len());
+        assert_eq!(seed_from([0; 8], Some(0)).min(1), 1);
     }
 }

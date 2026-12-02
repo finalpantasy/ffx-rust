@@ -42,3 +42,11 @@ xinput-slot-order = true
 # @label Bribe gil overflow
 # @restart
 bribe-gil-overflow = true
+# A new game's random numbers start from more than the 256 seeds the game's clock bytes give, so two new games no longer repeat the same battles and drops.
+# @label Random seed with more variety
+# @restart
+rng-seed-entropy = true
+# Auto-Potion and Auto-Med are not queued for a character the hit knocked out, so the item is not spent on a wearer who cannot use it.
+# @label Auto items skip a KO'd wearer
+# @restart
+auto-item-ko-wearer = true

@@ -3394,8 +3394,15 @@ fn turns(a: &mut Oracle, b: &mut Oracle, rng: &mut Xorshift, w: &World, out: u32
         twin("MsAutoCureProcess", a, b, 0x007b_2510, &args, ALL, |m| {
             dm(m, |m| {
                 s!(s);
-                ad::ms_auto_cure_process(
-                    m, &h, &mut s, i, actor, by, old[0], old[1], old[2], old[3],
+                ad::ms_auto_cure_process_with(
+                    m,
+                    &h,
+                    &mut s,
+                    i,
+                    actor,
+                    by,
+                    [old[0], old[1], old[2], old[3]],
+                    false,
                 )
             })
         });
@@ -3411,7 +3418,7 @@ fn turns(a: &mut Oracle, b: &mut Oracle, rng: &mut Xorshift, w: &World, out: u32
             |m| {
                 dm(m, |m| {
                     s!(s);
-                    ad::ms_auto_potion_process(m, &h, &mut s, i, actor, by)
+                    ad::ms_auto_potion_process_with(m, &h, &mut s, i, actor, by, false)
                 })
             },
         );
