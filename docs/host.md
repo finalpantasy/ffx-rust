@@ -1060,9 +1060,21 @@ same counters, same halt checks. Device and DXGI methods (creation calls, few
 per frame) stay on the generic route. `FFX_HOST_GFX_DIRECT=0` turns the
 direct path off, and a test executor with `reference = true` never takes it;
 `the_direct_path_serves_a_com_call_as_the_trap_path_does` runs both and
-compares results, counts, log and bound state. A micro-benchmark
-(`bench_com_call_paths`, ignored) measures about 33 ns a call direct against
-about 65 ns generic, which is 0.3 to 0.5 ms a flip at 10.5k to 15.5k calls.
+compares results, counts, log and bound state; a second test covers the
+edges (a float-returning method, twelve or more words, an empty stack, no
+layer, a convention other than stdcall, which `call_direct` declines).
+
+A micro-benchmark (`bench_com_call_paths`, ignored) measures about 33 ns a call
+direct against about 65 ns generic. Times the 10.5k to 15.5k calls of a flip,
+that is an estimate of 0.3 to 0.5 ms a flip, not a measured gain: in-game A/B
+runs (Vulkan and D3D12, back to back) did not resolve it (Vulkan favored the
+direct path by about 0.9 ms against about 1.5 ms of noise, D3D12 showed it
+slightly worse), so no end-to-end number is claimed.
+
+The spot sampler (`exec/spot.rs`) sees the direct path as a Trap frame, as it
+does the trap path, so D3D time is still charged to a Trap and not to the
+caller's port; the frame's `esp` is the last one read (the direct path reads
+none), so profiles from before and after stay comparable.
 
 ## The wgpu back end
 

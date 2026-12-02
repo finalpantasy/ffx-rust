@@ -4104,9 +4104,15 @@ impl ffx_bridge::route::Router for Exec {
     fn call_direct(
         &mut self,
         addr: u32,
+        conv: Conv,
         stack: &[u32],
         float: ffx_bridge::route::Float,
     ) -> Option<ffx_bridge::route::Raw> {
+        // (a COM stub is stdcall; another convention may carry `ecx` or
+        // `edx`, which this path does not pass)
+        if conv != Conv::Stdcall {
+            return None;
+        }
         #[cfg(test)]
         if self.reference {
             return None;
@@ -4123,7 +4129,12 @@ impl ffx_bridge::route::Router for Exec {
         self.spot.count(spot::Count::Route, 1);
         self.spot.count(spot::Count::Call, 1);
         self.spot.count(spot::Count::Trap, 1);
+        // (the spot sampler charges the D3D time to a Trap frame, as on the
+        // trap path; the `esp` is the last one read, as this path reads none)
+        self.spot
+            .enter(spot::Kind::Trap, addr, self.spot.last_esp());
         let ret = crate::gfx::direct(self, index, stack);
+        self.spot.leave();
         if self.halted() {
             halted()
         }

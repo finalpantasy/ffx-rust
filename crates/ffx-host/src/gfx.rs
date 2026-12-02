@@ -3281,7 +3281,12 @@ pub(crate) fn direct_slot(slot: &Slot, addr: u32) -> Option<usize> {
 /// timing one against the other).
 fn direct_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FFX_HOST_GFX_DIRECT").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| direct_enabled(std::env::var("FFX_HOST_GFX_DIRECT").ok().as_deref()))
+}
+
+/// [`direct_on`] for the value of `FFX_HOST_GFX_DIRECT` (`None`: unset).
+fn direct_enabled(var: Option<&str>) -> bool {
+    var != Some("0")
 }
 
 #[cfg(test)]
@@ -3318,7 +3323,11 @@ pub(crate) fn direct(e: &Exec, index: usize, stack: &[u32]) -> Ret {
         Route::AddRef => Some(g.com.add_ref(a[0])),
         Route::Release => Some(g.release(a[0])),
         Route::Context(c) => g.context_call(e, c, d.name, a),
-        _ => None,
+        _ => {
+            // `routes().direct` holds only the three routes above
+            debug_assert!(false, "direct: a route it does not serve");
+            None
+        }
     };
     log_call(g, usize::from(d.class), d.name, stack, r);
     method_ret(d.returns, r)
@@ -3688,6 +3697,146 @@ mod tests {
         assert_eq!((new.1, old.1), (7, 0));
         assert_eq!(new.2.0["ID3D11DeviceContext::IASetPrimitiveTopology"], 1);
         assert_eq!(new.2.2, 4);
+    }
+
+    /// The edges of the direct path, each against the reference executor
+    /// (every call down the trap path): a float-returning method, a stack
+    /// of twelve words and more, an empty stack, a layer that is not made
+    /// (`E_NOTIMPL`), and a convention other than stdcall (declined, so
+    /// the generic path serves it). Needs `FFX_GAME_DIR`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn the_direct_path_agrees_with_the_trap_path_at_its_edges() {
+        use ffx_bridge::route::{self, Float};
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let run = |reference: bool, made: bool| {
+            let mut e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+            e.reference = reference;
+            let config = Config {
+                backend: Choice::Null,
+                no_record: true,
+                ..Config::default()
+            };
+            let g = Gfx::new(&e, config, desc, 0).unwrap();
+            let context = g.context;
+            if made {
+                *e.shared().gfx.lock() = Some(g);
+            }
+            let stub = |e: &Exec, method: &str| -> u32 {
+                let slot = CLASSES[class::CONTEXT]
+                    .2
+                    .iter()
+                    .position(|m| m.1 == method)
+                    .unwrap();
+                let vtable: u32 = e.mem().read(context);
+                e.mem().read(vtable + 4 * u32::try_from(slot).unwrap())
+            };
+            let long: Vec<u32> = [context, 0x1234, 0, 0]
+                .into_iter()
+                .chain((0..9).map(|i| 0x100 + i))
+                .collect();
+            // (address, convention, words, float)
+            let mut calls = vec![
+                (
+                    stub(&e, "GetResourceMinLOD"),
+                    Conv::Stdcall,
+                    vec![context, 0x10],
+                    Float::F32,
+                ),
+                (
+                    stub(&e, "VSSetShader"),
+                    Conv::Stdcall,
+                    long[..12].to_vec(),
+                    Float::None,
+                ),
+                (stub(&e, "VSSetShader"), Conv::Stdcall, long, Float::None),
+                (
+                    stub(&e, "IASetPrimitiveTopology"),
+                    Conv::Stdcall,
+                    vec![context, 4],
+                    Float::None,
+                ),
+                (
+                    stub(&e, "IASetPrimitiveTopology"),
+                    Conv::Thiscall,
+                    vec![context, 5],
+                    Float::None,
+                ),
+                (
+                    stub(&e, "IASetPrimitiveTopology"),
+                    Conv::Cdecl,
+                    vec![context, 6],
+                    Float::None,
+                ),
+            ];
+            if !made {
+                // the layer's own `Gfx::new` did not store it: no layer
+                calls.push((
+                    stub(&e, "AddRef"),
+                    Conv::Stdcall,
+                    vec![context],
+                    Float::None,
+                ));
+            }
+            let mut empty = Vec::new();
+            if !made {
+                // an empty stack takes the generic path (which, with no
+                // layer, answers before it reads a word)
+                empty.push((
+                    stub(&e, "IASetPrimitiveTopology"),
+                    Conv::Stdcall,
+                    vec![],
+                    Float::None,
+                ));
+            }
+            DIRECT_CALLS.with(|n| n.set(0));
+            let me: &mut dyn route::Router = &mut e;
+            // SAFETY: the executor outlives the guard and is used only
+            // through the router while it is set.
+            let guard = unsafe { route::enter(std::ptr::NonNull::from(me)) };
+            let raws: Vec<_> = calls
+                .iter()
+                .chain(&empty)
+                .map(|(addr, conv, words, float)| route::call(*addr, *conv, 0, 0, words, *float))
+                .collect();
+            drop(guard);
+            let served = DIRECT_CALLS.with(std::cell::Cell::get);
+            let after = e.shared().gfx.lock().as_ref().map(|g| {
+                (
+                    g.counts.by_name(),
+                    g.log.clone(),
+                    g.bound.topology,
+                    g.bound.vs,
+                )
+            });
+            // (as text: a NaN `ST0` is not equal to itself)
+            (format!("{raws:?}"), served, after)
+        };
+        // with the layer: the five stdcall calls go the short way (the
+        // thiscall and cdecl ones do not)
+        let (new, old) = (run(false, true), run(true, true));
+        assert_eq!(new.0, old.0, "the results");
+        assert_eq!(new.2, old.2, "the layer after the calls");
+        assert_eq!((new.1, old.1), (4, 0), "the calls served direct");
+        // with no layer: `E_NOTIMPL` on both, the empty stack declined
+        let (new, old) = (run(false, false), run(true, false));
+        assert_eq!(new.0, old.0, "the results with no layer");
+        assert!(new.0.starts_with(&format!("[Raw {{ eax: {E_NOTIMPL}")));
+        assert_eq!((new.1, old.1), (5, 0), "the calls served direct");
+    }
+
+    /// `FFX_HOST_GFX_DIRECT=0` (and only `0`) turns the direct path off.
+    /// The switch is read once per process, so the parse is what is tested.
+    #[test]
+    fn the_direct_switch_reads_zero_as_off() {
+        assert!(direct_enabled(None));
+        assert!(direct_enabled(Some("1")));
+        assert!(direct_enabled(Some("")));
+        assert!(!direct_enabled(Some("0")));
     }
 
     /// What a COM call costs through `ffx_bridge::route::call`: the direct

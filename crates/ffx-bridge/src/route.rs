@@ -192,8 +192,15 @@ pub trait Router {
     /// and lookups (the D3D11 layer's COM methods: tens of thousands a
     /// second). `None` when `addr` is another call: nothing was done, and
     /// [`Router::call`] takes it. The call's `ecx` and `edx` are not
-    /// passed: a direct call is one that reads neither.
-    fn call_direct(&mut self, _addr: u32, _stack: &[u32], _float: Float) -> Option<Raw> {
+    /// passed: a direct call is one that reads neither, so a router
+    /// declines (`None`) a `conv` that is not [`Conv::Stdcall`].
+    fn call_direct(
+        &mut self,
+        _addr: u32,
+        _conv: Conv,
+        _stack: &[u32],
+        _float: Float,
+    ) -> Option<Raw> {
         None
     }
     /// Calls `addr` (a CRT intrinsic's import thunk) with `st` loaded on
@@ -522,7 +529,7 @@ pub fn call(addr: u32, conv: Conv, ecx: u32, edx: u32, stack: &[u32], float: Flo
     // stdcall: the registers are not read) gets the words as they are
     // SAFETY: as [`with`]: valid and unaliased while set; the borrow ends
     // with this call.
-    if let Some(raw) = unsafe { &mut *p.as_ptr() }.call_direct(addr, stack, float) {
+    if let Some(raw) = unsafe { &mut *p.as_ptr() }.call_direct(addr, conv, stack, float) {
         return raw;
     }
     // (the words in a buffer kept from an earlier call: the `to_vec` here
