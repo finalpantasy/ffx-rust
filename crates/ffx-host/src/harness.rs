@@ -122,6 +122,13 @@ enum Job {
     ShotWhen(Range, Vec<u8>, Vec<u8>, u32, String, Option<u32>),
     /// In lockstep: no update until the range matches or the deadline.
     HoldFor(Range, Vec<u8>, Vec<u8>, Instant),
+    /// A battle-kit command ([`crate::battlekit`]): ticked at every
+    /// boundary until it is done; the last field is its outcome.
+    Kit(
+        Box<crate::battlekit::Run>,
+        crate::battlekit::PadState,
+        Option<crate::battlekit::Poll>,
+    ),
 }
 
 static JOBS: Mutex<VecDeque<(Job, Sender<String>)>> = Mutex::new(VecDeque::new());
@@ -570,6 +577,15 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
                     Job::HoldFor(r, ref value, ref mask, deadline) => {
                         Instant::now() >= deadline || range_matches(e, r, value, mask)
                     }
+                    Job::Kit(ref mut run, ref mut pad, ref mut out) => {
+                        if out.is_none() {
+                            let poll = run.tick(e, frame, pad);
+                            if poll != crate::battlekit::Poll::Pending {
+                                *out = Some(poll);
+                            }
+                        }
+                        out.is_some()
+                    }
                 };
                 if ready {
                     due.push(job);
@@ -627,6 +643,17 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
                     wake();
                 }
                 let _ = reply.send(r.map_or_else(|e| format!("err {e}"), |s| format!("ok {s}")));
+            }
+            Job::Kit(_, _, out) => {
+                if LOCKSTEP.load(Ordering::Acquire) {
+                    ALLOWED.store(frame, Ordering::Release);
+                    wake();
+                }
+                let _ = reply.send(match out {
+                    Some(crate::battlekit::Poll::Done(s)) => s,
+                    Some(crate::battlekit::Poll::Failed(why)) => format!("err {why}"),
+                    _ => "err kit run ended without an outcome".into(),
+                });
             }
             Job::WaitFor(r, value, mask, _) => {
                 let hit = range_matches(e, r, &value, &mask);
@@ -1045,7 +1072,7 @@ pub(crate) fn leave_title(e: &mut Exec) -> Result<(), String> {
 /// `loadsave <slot | path>` (the hook's `crate::loadsave`, docs/harness.md
 /// "Snapshots and replays"): what the title's Load menu runs once a save
 /// is picked, at the boundary.
-fn load_save(e: &mut Exec, spec: &str) -> Result<String, String> {
+pub(crate) fn load_save(e: &mut Exec, spec: &str) -> Result<String, String> {
     let path = if let Ok(slot) = spec.parse::<u32>() {
         if slot >= 200 {
             return Err(format!("slot {slot}: the game lists 0..199"));
@@ -1264,6 +1291,16 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             ALLOWED.fetch_max(limit, Ordering::AcqRel);
             wake();
             Ok(on_game_thread(shared, Job::WaitFor(r, value, mask, limit)))
+        }
+        "waitstate" | "autobattle" | "encounter" => {
+            let run = crate::battlekit::Run::parse(&words.join(" "), now())?;
+            let deadline = run.deadline(now());
+            ALLOWED.fetch_max(deadline, Ordering::AcqRel);
+            wake();
+            Ok(on_game_thread(
+                shared,
+                Job::Kit(Box::new(run), crate::battlekit::PadState::default(), None),
+            ))
         }
         "holdfor" => {
             if !LOCKSTEP.load(Ordering::Acquire) {

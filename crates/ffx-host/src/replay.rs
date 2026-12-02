@@ -12,6 +12,8 @@
 //! | `wait <frames>` | `frames` updates |
 //! | `pin` | the time parts of the harness's `pin` (docs/harness.md, "Pinned state") |
 //! | `audiomark <name>` | the mixer's sample clock into the marks file (`--audio-wav`), as the harness's |
+//! | `loadsave <slot or path> [frames]`, `devsave <n> [frames]` | taps Start through the title's logos, then the harness's load (retried while the game is not ready, at most `frames` updates, default 6000) |
+//! | `waitstate`, `autobattle`, `encounter` | the battle kit ([`crate::battlekit`]; docs/harness.md, "Battle kit") |
 //! | `lockstep`, `trace`, `realtime`, `settings`, `calllog` | nothing (always in lockstep; no trace file) |
 //!
 //! A range is `addr:len`, `addr+off:len` or `*addr+off:len` (through the
@@ -38,6 +40,8 @@ pub struct Script {
     /// Ends the run when the script is done.
     pub stop_when_done: bool,
     done: bool,
+    /// The battle-kit command running across boundaries.
+    kit: Option<(crate::battlekit::Run, crate::battlekit::PadState)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +50,9 @@ enum Started {
     Until(u32),
     /// Release the buttons at the first, go on at the second.
     Press(u32, u32),
+    /// `loadsave`/`devsave`: gives up at the first; the first update it
+    /// ran at; the update the title proper was reached at.
+    Load(u32, u32, Option<u32>),
 }
 
 impl Script {
@@ -324,6 +331,8 @@ fn step(e: &mut Exec, frame: u32, line: &str) -> Result<Step, String> {
                 Ok(Step::Wait)
             }
         }
+        "loadsave" | "devsave" => load_step(e, frame, &words),
+        w if crate::battlekit::Run::is_command(w) => kit_step(e, frame, line),
         "pin" => Ok(Step::Next(format!("ok {}", pin(e)))),
         "audiomark" => {
             let (turns, late) = e.shared().clock.fmod_turn_state();
@@ -338,6 +347,128 @@ fn step(e: &mut Exec, frame: u32, line: &str) -> Result<Step, String> {
             Ok(Step::Next("ok (nothing to do here)".into()))
         }
         other => Err(format!("{other}: not supported in-process")),
+    }
+}
+
+/// `g_SaveData`'s map and previous map as the title proper has them
+/// (`0x17`, `0x15c`), and the jump request.
+const SAVE_DATA: u32 = 0x0112_ca90;
+const JUMP_REQUEST: u32 = 0x0133_084c;
+/// Updates the title proper runs before the load (as the Rust client).
+const TITLE_SETTLE: u32 = 30;
+/// Updates between Start taps, and how long one is held.
+const TAP_EVERY: u32 = 24;
+const TAP_HOLD: u32 = 3;
+
+/// What `loadsave`/`devsave` does at one update.
+#[derive(Debug, PartialEq, Eq)]
+enum LoadPhase {
+    /// The title is not up: Start held (true) or released.
+    Tap(bool),
+    /// The title proper ran at the frame; the load waits [`TITLE_SETTLE`]
+    /// updates.
+    Settle(u32),
+    /// Load now (the title proper ran at the frame).
+    Load(u32),
+}
+
+/// The pure part of [`load_step`]: `first` the update it began at, `ready`
+/// the update the title proper was first seen at, `title` whether it is up
+/// now.
+fn load_phase(frame: u32, first: u32, ready: Option<u32>, title: bool) -> LoadPhase {
+    let at = match ready {
+        Some(r) => r,
+        None if title => frame,
+        None => return LoadPhase::Tap((frame - first) % TAP_EVERY < TAP_HOLD),
+    };
+    if frame < at + TITLE_SETTLE {
+        LoadPhase::Settle(at)
+    } else {
+        LoadPhase::Load(at)
+    }
+}
+
+/// `loadsave`/`devsave`: Start taps until the title proper runs, then the
+/// load, retried while the game is not ready (docs/harness.md, "Loading
+/// without the menus").
+fn load_step(e: &mut Exec, frame: u32, words: &[&str]) -> Result<Step, String> {
+    let arg = |i: usize| words.get(i).copied().ok_or("missing argument");
+    let (limit, first, ready) = match started(e) {
+        Some(Started::Load(l, f, r)) => (l, f, r),
+        _ => {
+            let l = frame + words.get(2).map_or(Ok(6000), |w| parse_u32(w))?;
+            (l, frame, None)
+        }
+    };
+    if frame > limit {
+        e.shared().clock.buttons.store(0, Ordering::Release);
+        return Err("the game never got ready to load".into());
+    }
+    let title =
+        e.mem().read::<u32>(SAVE_DATA) == 0x015c_0017 && e.mem().read::<u32>(JUMP_REQUEST) == 0;
+    let at = match load_phase(frame, first, ready, title) {
+        LoadPhase::Tap(held) => {
+            e.shared()
+                .clock
+                .buttons
+                .store(if held { 0x800 } else { 0 }, Ordering::Release);
+            set_started(e, Started::Load(limit, first, None));
+            return Ok(Step::Wait);
+        }
+        LoadPhase::Settle(at) => {
+            e.shared().clock.buttons.store(0, Ordering::Release);
+            set_started(e, Started::Load(limit, first, Some(at)));
+            return Ok(Step::Wait);
+        }
+        LoadPhase::Load(at) => at,
+    };
+    e.shared().clock.buttons.store(0, Ordering::Release);
+    set_started(e, Started::Load(limit, first, Some(at)));
+    let r = if words[0] == "devsave" {
+        let n = i32::try_from(parse_u32(arg(1)?)?).map_err(|e| e.to_string())?;
+        crate::devsave::load(e, n)
+    } else {
+        crate::harness::load_save(e, arg(1)?)
+    };
+    match r {
+        Ok(s) => Ok(Step::Next(format!("ok {s}"))),
+        // made a little after the first event
+        Err(why) if why.contains("no save data manager") || why.contains("no event runs") => {
+            Ok(Step::Wait)
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// A battle-kit command ([`crate::battlekit`]): ticked at every boundary
+/// until it is done.
+fn kit_step(e: &mut Exec, frame: u32, line: &str) -> Result<Step, String> {
+    let taken = e
+        .shared()
+        .clock
+        .script
+        .lock()
+        .ok()
+        .and_then(|mut s| s.as_mut().and_then(|s| s.kit.take()));
+    let (mut run, mut pad) = match taken {
+        Some(k) => k,
+        None => (
+            crate::battlekit::Run::parse(line, frame)?,
+            crate::battlekit::PadState::default(),
+        ),
+    };
+    let poll = run.tick(e, frame, &mut pad);
+    match poll {
+        crate::battlekit::Poll::Pending => {
+            if let Ok(mut s) = e.shared().clock.script.lock()
+                && let Some(s) = s.as_mut()
+            {
+                s.kit = Some((run, pad));
+            }
+            Ok(Step::Wait)
+        }
+        crate::battlekit::Poll::Done(r) => Ok(Step::Next(r)),
+        crate::battlekit::Poll::Failed(why) => Err(why),
     }
 }
 
@@ -553,5 +684,34 @@ mod tests {
         let s = Script::new("# a comment\n\nwaitfor 0x10:4 01000000 # why\n  press start 3 0\n");
         assert_eq!(s.lines, ["waitfor 0x10:4 01000000", "press start 3 0"]);
         assert!(!s.done());
+    }
+
+    #[test]
+    fn load_taps_start_until_the_title_then_settles_then_loads() {
+        // before the title: Start held for TAP_HOLD updates of every TAP_EVERY
+        assert_eq!(load_phase(100, 100, None, false), LoadPhase::Tap(true));
+        assert_eq!(
+            load_phase(100 + TAP_HOLD, 100, None, false),
+            LoadPhase::Tap(false)
+        );
+        assert_eq!(
+            load_phase(100 + TAP_EVERY, 100, None, false),
+            LoadPhase::Tap(true)
+        );
+        // the title shows: its first update starts the settle
+        assert_eq!(load_phase(200, 100, None, true), LoadPhase::Settle(200));
+        // later updates keep that first update, even if the title flickers
+        assert_eq!(
+            load_phase(210, 100, Some(200), false),
+            LoadPhase::Settle(200)
+        );
+        assert_eq!(
+            load_phase(200 + TITLE_SETTLE - 1, 100, Some(200), true),
+            LoadPhase::Settle(200)
+        );
+        assert_eq!(
+            load_phase(200 + TITLE_SETTLE, 100, Some(200), true),
+            LoadPhase::Load(200)
+        );
     }
 }

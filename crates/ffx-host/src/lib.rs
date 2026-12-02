@@ -27,6 +27,7 @@ compile_error!(
 
 pub mod arena;
 pub mod audio;
+pub mod battlekit;
 pub mod clock;
 pub mod cloth;
 pub mod com;
