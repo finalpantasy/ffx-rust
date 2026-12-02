@@ -26,6 +26,7 @@
 #![allow(clippy::match_same_arms, clippy::many_single_char_names)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,9 @@ const LOG_LINES: usize = 50_000;
 pub struct Slot {
     gfx: Mutex<Option<Gfx>>,
     config: Mutex<Config>,
+    /// The COM method stubs ([`Slot::set_stubs`]): the address of the first
+    /// and how many there are, for [`direct`] to tell a call to one.
+    stubs: (AtomicU32, AtomicU32),
 }
 
 impl std::fmt::Debug for Slot {
@@ -85,6 +89,25 @@ impl Slot {
             Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
+    }
+
+    /// The COM method stubs are the `count` bytes from `first`, one per
+    /// vtable slot in the order of [`CLASSES`] ([`crate::com::Com::new`]).
+    pub(crate) fn set_stubs(&self, first: u32, count: usize) {
+        self.stubs
+            .1
+            .store(u32::try_from(count).unwrap_or(0), Ordering::Relaxed);
+        self.stubs.0.store(first, Ordering::Release);
+    }
+
+    /// The vtable slot (its index in [`CLASSES`]' order) whose stub is at
+    /// `addr`; `None` for any other address.
+    #[inline]
+    fn stub_index(&self, addr: u32) -> Option<usize> {
+        let first = self.stubs.0.load(Ordering::Acquire);
+        let n = self.stubs.1.load(Ordering::Relaxed);
+        let i = addr.wrapping_sub(first);
+        (i < n).then_some(i as usize)
     }
 
     /// Sets how the layer will run (before the device is made).
@@ -842,12 +865,27 @@ impl Route {
     }
 }
 
+/// A vtable slot that [`direct`] serves: the methods that take the layer's
+/// lock and nothing else of the executor (an immediate-context method,
+/// `AddRef`, `Release`).
+#[derive(Clone, Copy)]
+struct Direct {
+    route: Route,
+    /// Its `Interface::Method` ([`Routes::names`]).
+    counter: u16,
+    class: u16,
+    name: &'static str,
+    returns: Returns,
+}
+
 /// Every vtable slot's route and counter.
 struct Routes {
     /// Each class's first slot in `slots`.
     base: Vec<usize>,
     /// Per slot: the route, and its `Interface::Method` in `names`.
     slots: Vec<(Route, u16)>,
+    /// Per slot: what [`direct`] needs of it, for the routes it serves.
+    direct: Vec<Option<Direct>>,
     /// Every `Interface::Method`, sorted (a name many classes share is
     /// here once: `IUnknown::AddRef`).
     names: Vec<String>,
@@ -864,15 +902,32 @@ fn routes() -> &'static Routes {
         names.dedup();
         let mut base = Vec::with_capacity(CLASSES.len());
         let mut slots = Vec::new();
-        for c in CLASSES {
+        let mut direct = Vec::new();
+        for (class, c) in CLASSES.iter().enumerate() {
             base.push(slots.len());
             for m in c.2 {
                 let name = format!("{}::{}", m.0, m.1);
-                let i = names.binary_search(&name).unwrap_or(0);
-                slots.push((Route::of(m.0, m.1), u16::try_from(i).unwrap_or(0)));
+                let i = u16::try_from(names.binary_search(&name).unwrap_or(0)).unwrap_or(0);
+                let route = Route::of(m.0, m.1);
+                slots.push((route, i));
+                direct.push(match route {
+                    Route::AddRef | Route::Release | Route::Context(_) => Some(Direct {
+                        route,
+                        counter: i,
+                        class: u16::try_from(class).unwrap_or(0),
+                        name: m.1,
+                        returns: m.3,
+                    }),
+                    _ => None,
+                });
             }
         }
-        Routes { base, slots, names }
+        Routes {
+            base,
+            slots,
+            direct,
+            names,
+        }
     })
 }
 
@@ -2777,7 +2832,7 @@ impl Gfx {
 
     /// One immediate-context call.
     #[allow(clippy::too_many_lines)] // one arm per method
-    fn context_call(&mut self, e: &mut Exec, what: Ctx, name: &str, a: &[u32]) -> Option<u32> {
+    fn context_call(&mut self, e: &Exec, what: Ctx, name: &str, a: &[u32]) -> Option<u32> {
         let mem = e.mem();
         match what {
             Ctx::InputLayout => {
@@ -3168,10 +3223,29 @@ pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
     }
     crate::perf::count(crate::perf::Count::Methods, 1);
     let shared = Arc::clone(e.shared());
-    // the frame time window keeps the wait for the layer's lock apart
-    // from the layer's own time (the main and the render thread both
-    // call in here): a wait named `gfx_lock`
-    let mut slot = if crate::perf::on() {
+    let mut slot = lock_layer(&shared);
+    let _perf = crate::perf::span(crate::perf::Kind::D3d11);
+    let Some(g) = slot.as_mut() else {
+        return Ret::eax(E_NOTIMPL);
+    };
+    g.counts.0[usize::from(counter)] += 1;
+    let mut padded = [0u32; 12];
+    let a = padded_words(&mut padded, &args.stack);
+    let r = match route {
+        Route::AddRef => Some(g.com.add_ref(a[0])),
+        Route::Release => Some(g.release(a[0])),
+        Route::Context(c) => g.context_call(e, c, name, a),
+        _ => g.call(e, class, iface, name, a),
+    };
+    log_call(g, class, name, &args.stack, r);
+    method_ret(returns, r)
+}
+
+/// The layer's lock, the wait for it kept apart in the frame time window
+/// (the main and the render thread both call in here): a wait named
+/// `gfx_lock`.
+fn lock_layer(shared: &Shared) -> MutexGuard<'_, Option<Gfx>> {
+    if crate::perf::on() {
         match shared.gfx.try_lock() {
             Some(slot) => slot,
             None => {
@@ -3183,51 +3257,121 @@ pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
         }
     } else {
         shared.gfx.lock()
-    };
-    let _perf = crate::perf::span(crate::perf::Kind::D3d11);
-    let Some(g) = slot.as_mut() else {
-        return Ret::eax(E_NOTIMPL);
-    };
-    g.counts.0[usize::from(counter)] += 1;
-    // the stack words, with zeros up to 12 (the longest method reads 10)
-    let mut padded = [0u32; 12];
-    let a: &[u32] = if args.stack.len() >= padded.len() {
-        &args.stack
-    } else {
-        padded[..args.stack.len()].copy_from_slice(&args.stack);
-        &padded
-    };
-    let r = match route {
-        Route::AddRef => Some(g.com.add_ref(a[0])),
-        Route::Release => Some(g.release(a[0])),
-        Route::Context(c) => g.context_call(e, c, name, a),
-        _ => g.call(e, class, iface, name, a),
-    };
-    if g.log.len() < LOG_LINES {
-        let shown = &args.stack[1..];
-        let line = match r {
-            Some(v) => format!(
-                "{}#{:x} {}::{name}({}) -> {v:#x}",
-                g.presents,
-                args.stack[0],
-                CLASSES[class].1,
-                hex_list(shown)
-            ),
-            None => format!(
-                "{}#{:x} {}::{name}({})",
-                g.presents,
-                args.stack[0],
-                CLASSES[class].1,
-                hex_list(shown)
-            ),
-        };
-        g.log.push(line);
     }
+}
+
+/// The stack words, with zeros up to 12 (the longest method reads 10).
+#[inline]
+fn padded_words<'a>(padded: &'a mut [u32; 12], stack: &'a [u32]) -> &'a [u32] {
+    if stack.len() >= padded.len() {
+        stack
+    } else {
+        padded[..stack.len()].copy_from_slice(stack);
+        padded
+    }
+}
+
+/// The text log's line for one call (the first [`LOG_LINES`] calls).
+fn log_call(g: &mut Gfx, class: usize, name: &str, stack: &[u32], r: Option<u32>) {
+    if g.log.len() >= LOG_LINES {
+        return;
+    }
+    let shown = &stack[1..];
+    let line = match r {
+        Some(v) => format!(
+            "{}#{:x} {}::{name}({}) -> {v:#x}",
+            g.presents,
+            stack[0],
+            CLASSES[class].1,
+            hex_list(shown)
+        ),
+        None => format!(
+            "{}#{:x} {}::{name}({})",
+            g.presents,
+            stack[0],
+            CLASSES[class].1,
+            hex_list(shown)
+        ),
+    };
+    g.log.push(line);
+}
+
+/// What a method returns, as its declaration says.
+#[inline]
+fn method_ret(returns: Returns, r: Option<u32>) -> Ret {
     match returns {
         Returns::Hresult | Returns::Word => Ret::eax(r.unwrap_or(S_OK)),
         Returns::Float => Ret::st0(f64::from(f(r.unwrap_or(0)))),
         Returns::Void => Ret::VOID,
     }
+}
+
+/// The vtable slot [`direct`] serves for a call to `addr`: `Some` for the
+/// stub of an immediate-context method, `AddRef` or `Release`; `None` for
+/// any other address and for the methods that run on the generic path
+/// ([`method`]).
+#[inline]
+pub(crate) fn direct_slot(slot: &Slot, addr: u32) -> Option<usize> {
+    let i = slot.stub_index(addr)?;
+    routes().direct.get(i)?.as_ref()?;
+    direct_on().then_some(i)
+}
+
+/// Whether the direct path is on: it is, unless `FFX_HOST_GFX_DIRECT=0`
+/// sends every COM call down the generic trap path (a diagnostic for
+/// timing one against the other).
+fn direct_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| direct_enabled(std::env::var("FFX_HOST_GFX_DIRECT").ok().as_deref()))
+}
+
+/// [`direct_on`] for the value of `FFX_HOST_GFX_DIRECT` (`None`: unset).
+fn direct_enabled(var: Option<&str>) -> bool {
+    var != Some("0")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The calls [`direct`] served on this thread.
+    static DIRECT_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`method`] for the call to slot `index` ([`direct_slot`]) with the
+/// stack words `stack` as they are: what `ffx_bridge::route` hands over
+/// without building [`Args`] or looking the address up. The same lock,
+/// counts, log and result; the executor is only read (its memory), so the
+/// layer's lock is taken from the executor's own `Shared` with no `Arc`
+/// clone.
+pub(crate) fn direct(e: &Exec, index: usize, stack: &[u32]) -> Ret {
+    let Some(&Some(d)) = routes().direct.get(index) else {
+        return Ret::eax(E_NOTIMPL);
+    };
+    if stack.is_empty() {
+        return Ret::eax(E_NOTIMPL);
+    }
+    #[cfg(test)]
+    DIRECT_CALLS.with(|n| n.set(n.get() + 1));
+    crate::perf::count(crate::perf::Count::Methods, 1);
+    let mut slot = lock_layer(e.shared());
+    let _perf = crate::perf::span(crate::perf::Kind::D3d11);
+    let Some(g) = slot.as_mut() else {
+        return Ret::eax(E_NOTIMPL);
+    };
+    g.counts.0[usize::from(d.counter)] += 1;
+    let mut padded = [0u32; 12];
+    let a = padded_words(&mut padded, stack);
+    let r = match d.route {
+        Route::AddRef => Some(g.com.add_ref(a[0])),
+        Route::Release => Some(g.release(a[0])),
+        Route::Context(c) => g.context_call(e, c, d.name, a),
+        _ => {
+            // `routes().direct` holds only the three routes above
+            debug_assert!(false, "direct: a route it does not serve");
+            None
+        }
+    };
+    log_call(g, usize::from(d.class), d.name, stack, r);
+    method_ret(d.returns, r)
 }
 
 fn hex_list(w: &[u32]) -> String {
@@ -3404,6 +3548,7 @@ pub fn write_shared(shared: &crate::exec::Shared, dir: &std::path::Path) -> std:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::Conv;
 
     #[test]
     fn fresh_tracker_ignores_writes_before_its_first_complete_boundary() {
@@ -3482,6 +3627,330 @@ mod tests {
             texture_subs(2, &[64, 64, 1, 1, 28, 1, 0, 0, 8, 0, 0]),
             vec![(256, 64, 1)]
         );
+    }
+
+    /// render1 (2026-12-01): the immediate context's methods, `AddRef` and
+    /// `Release` reach the layer from `ffx_bridge::route::call` on
+    /// `direct`, with the words as they are. Run on an executor and on
+    /// the reference one (which takes every call down the generic trap
+    /// path), the same calls leave the same results, call counts, text
+    /// log and bound state; a stopped thread unwinds its caller on both.
+    /// Needs `FFX_GAME_DIR` (the arena of a booted image).
+    #[test]
+    fn the_direct_path_serves_a_com_call_as_the_trap_path_does() {
+        use ffx_bridge::route::{self, Float, Raw};
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let run = |reference: bool| {
+            let mut e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+            e.reference = reference;
+            let config = Config {
+                backend: Choice::Null,
+                no_record: true,
+                ..Config::default()
+            };
+            let g = Gfx::new(&e, config, desc, 0).unwrap();
+            let (device, context) = (g.device, g.context);
+            *e.shared().gfx.lock() = Some(g);
+            // the stub of a method of `obj`'s class, from its vtable
+            let stub = |e: &Exec, obj: u32, method: &str| -> u32 {
+                let class = e.mem().read::<u32>(obj + 4) as usize;
+                let slot = CLASSES[class].2.iter().position(|m| m.1 == method).unwrap();
+                let vtable: u32 = e.mem().read(obj);
+                e.mem().read(vtable + 4 * u32::try_from(slot).unwrap())
+            };
+            let at = e.alloc(64);
+            e.mem().write(at, [0x10u32, 0x20]); // two buffers
+            e.mem().write(at + 8, [16u32, 32]); // their strides
+            e.mem().write(at + 16, [0u32, 4]); // their offsets
+            let calls: Vec<(u32, Vec<u32>)> = vec![
+                (stub(&e, context, "AddRef"), vec![context]),
+                (
+                    stub(&e, context, "IASetPrimitiveTopology"),
+                    vec![context, 4],
+                ),
+                (
+                    stub(&e, context, "IASetVertexBuffers"),
+                    vec![context, 1, 2, at, at + 8, at + 16],
+                ),
+                (
+                    stub(&e, context, "VSSetShader"),
+                    vec![context, 0x1234, 0, 0],
+                ),
+                (stub(&e, context, "Release"), vec![context]),
+                (stub(&e, device, "AddRef"), vec![device]),
+                (stub(&e, device, "Release"), vec![device]),
+                // a method that is not on the direct path: the generic one
+                // on both
+                (
+                    stub(&e, device, "GetImmediateContext"),
+                    vec![device, at + 32],
+                ),
+            ];
+            DIRECT_CALLS.with(|n| n.set(0));
+            let me: &mut dyn route::Router = &mut e;
+            // SAFETY: the executor outlives the guard and is used only
+            // through the router while it is set.
+            let guard = unsafe { route::enter(std::ptr::NonNull::from(me)) };
+            let raws: Vec<Raw> = calls
+                .iter()
+                .map(|(addr, words)| route::call(*addr, Conv::Stdcall, 0, 0, words, Float::None))
+                .collect();
+            drop(guard);
+            let served = DIRECT_CALLS.with(std::cell::Cell::get);
+            let state = |e: &Exec| {
+                let slot = e.shared().gfx.lock();
+                let g = slot.as_ref().unwrap();
+                (
+                    g.counts.by_name(),
+                    g.log.clone(),
+                    g.bound.topology,
+                    g.bound.vs,
+                    g.bound.vertex[..3].to_vec(),
+                )
+            };
+            let after_calls = state(&e);
+            // a stopped thread: the call unwinds its caller, the layer is
+            // left alone
+            e.end(Stop::Returned);
+            let me: &mut dyn route::Router = &mut e;
+            // SAFETY: as above.
+            let guard = unsafe { route::enter(std::ptr::NonNull::from(me)) };
+            let stopped = std::panic::catch_unwind(|| {
+                route::call(calls[1].0, Conv::Stdcall, 0, 0, &[context, 5], Float::None)
+            });
+            drop(guard);
+            let halted = stopped.is_err_and(|p| p.is::<crate::exec::Halted>());
+            (raws, served, after_calls, state(&e), halted)
+        };
+        let new = run(false);
+        let old = run(true);
+        assert_eq!(new.0, old.0, "the results");
+        assert_eq!(new.2, old.2, "the layer after the calls");
+        assert_eq!(new.3, old.3, "the layer after the stop");
+        assert!(new.4 && old.4, "the stopped thread unwinds its caller");
+        // the five methods on the context and the device's `AddRef` and
+        // `Release` went the short way, `GetImmediateContext` and the reference
+        // executor's every call the long one
+        assert_eq!((new.1, old.1), (7, 0));
+        assert_eq!(new.2.0["ID3D11DeviceContext::IASetPrimitiveTopology"], 1);
+        assert_eq!(new.2.2, 4);
+    }
+
+    /// The edges of the direct path, each against the reference executor
+    /// (every call down the trap path): a float-returning method, a stack
+    /// of twelve words and more, an empty stack, a layer that is not made
+    /// (`E_NOTIMPL`), and a convention other than stdcall (declined, so
+    /// the generic path serves it). Needs `FFX_GAME_DIR`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn the_direct_path_agrees_with_the_trap_path_at_its_edges() {
+        use ffx_bridge::route::{self, Float};
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let run = |reference: bool, made: bool| {
+            let mut e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+            e.reference = reference;
+            let config = Config {
+                backend: Choice::Null,
+                no_record: true,
+                ..Config::default()
+            };
+            let g = Gfx::new(&e, config, desc, 0).unwrap();
+            let context = g.context;
+            if made {
+                *e.shared().gfx.lock() = Some(g);
+            }
+            let stub = |e: &Exec, method: &str| -> u32 {
+                let slot = CLASSES[class::CONTEXT]
+                    .2
+                    .iter()
+                    .position(|m| m.1 == method)
+                    .unwrap();
+                let vtable: u32 = e.mem().read(context);
+                e.mem().read(vtable + 4 * u32::try_from(slot).unwrap())
+            };
+            let long: Vec<u32> = [context, 0x1234, 0, 0]
+                .into_iter()
+                .chain((0..9).map(|i| 0x100 + i))
+                .collect();
+            // (address, convention, words, float)
+            let mut calls = vec![
+                (
+                    stub(&e, "GetResourceMinLOD"),
+                    Conv::Stdcall,
+                    vec![context, 0x10],
+                    Float::F32,
+                ),
+                (
+                    stub(&e, "VSSetShader"),
+                    Conv::Stdcall,
+                    long[..12].to_vec(),
+                    Float::None,
+                ),
+                (stub(&e, "VSSetShader"), Conv::Stdcall, long, Float::None),
+                (
+                    stub(&e, "IASetPrimitiveTopology"),
+                    Conv::Stdcall,
+                    vec![context, 4],
+                    Float::None,
+                ),
+                (
+                    stub(&e, "IASetPrimitiveTopology"),
+                    Conv::Thiscall,
+                    vec![context, 5],
+                    Float::None,
+                ),
+                (
+                    stub(&e, "IASetPrimitiveTopology"),
+                    Conv::Cdecl,
+                    vec![context, 6],
+                    Float::None,
+                ),
+            ];
+            if !made {
+                // the layer's own `Gfx::new` did not store it: no layer
+                calls.push((
+                    stub(&e, "AddRef"),
+                    Conv::Stdcall,
+                    vec![context],
+                    Float::None,
+                ));
+            }
+            let mut empty = Vec::new();
+            if !made {
+                // an empty stack takes the generic path (which, with no
+                // layer, answers before it reads a word)
+                empty.push((
+                    stub(&e, "IASetPrimitiveTopology"),
+                    Conv::Stdcall,
+                    vec![],
+                    Float::None,
+                ));
+            }
+            DIRECT_CALLS.with(|n| n.set(0));
+            let me: &mut dyn route::Router = &mut e;
+            // SAFETY: the executor outlives the guard and is used only
+            // through the router while it is set.
+            let guard = unsafe { route::enter(std::ptr::NonNull::from(me)) };
+            let raws: Vec<_> = calls
+                .iter()
+                .chain(&empty)
+                .map(|(addr, conv, words, float)| route::call(*addr, *conv, 0, 0, words, *float))
+                .collect();
+            drop(guard);
+            let served = DIRECT_CALLS.with(std::cell::Cell::get);
+            let after = e.shared().gfx.lock().as_ref().map(|g| {
+                (
+                    g.counts.by_name(),
+                    g.log.clone(),
+                    g.bound.topology,
+                    g.bound.vs,
+                )
+            });
+            // (as text: a NaN `ST0` is not equal to itself)
+            (format!("{raws:?}"), served, after)
+        };
+        // with the layer: the five stdcall calls go the short way (the
+        // thiscall and cdecl ones do not)
+        let (new, old) = (run(false, true), run(true, true));
+        assert_eq!(new.0, old.0, "the results");
+        assert_eq!(new.2, old.2, "the layer after the calls");
+        assert_eq!((new.1, old.1), (4, 0), "the calls served direct");
+        // with no layer: `E_NOTIMPL` on both, the empty stack declined
+        let (new, old) = (run(false, false), run(true, false));
+        assert_eq!(new.0, old.0, "the results with no layer");
+        assert!(new.0.starts_with(&format!("[Raw {{ eax: {E_NOTIMPL}")));
+        assert_eq!((new.1, old.1), (5, 0), "the calls served direct");
+    }
+
+    /// `FFX_HOST_GFX_DIRECT=0` (and only `0`) turns the direct path off.
+    /// The switch is read once per process, so the parse is what is tested.
+    #[test]
+    fn the_direct_switch_reads_zero_as_off() {
+        assert!(direct_enabled(None));
+        assert!(direct_enabled(Some("1")));
+        assert!(direct_enabled(Some("")));
+        assert!(!direct_enabled(Some("0")));
+    }
+
+    /// What a COM call costs through `ffx_bridge::route::call`: the direct
+    /// path against the generic trap path (the reference executor), on
+    /// the immediate context's state setters, best of five runs of
+    /// 200,000 calls. Ignored (a timing, not a check): run it in a release
+    /// build with `-- --ignored --nocapture`. Needs `FFX_GAME_DIR`.
+    #[test]
+    #[ignore = "a micro-benchmark"]
+    fn bench_com_call_paths() {
+        const N: u32 = 200_000;
+        use ffx_bridge::route::{self, Float};
+        use std::hint::black_box;
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let mut e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+        let config = Config {
+            backend: Choice::Null,
+            no_record: true,
+            ..Config::default()
+        };
+        let g = Gfx::new(&e, config, desc, 0).unwrap();
+        let context = g.context;
+        *e.shared().gfx.lock() = Some(g);
+        let stub = |e: &Exec, method: &str| -> u32 {
+            let slot = CLASSES[class::CONTEXT]
+                .2
+                .iter()
+                .position(|m| m.1 == method)
+                .unwrap();
+            let vtable: u32 = e.mem().read(context);
+            e.mem().read(vtable + 4 * u32::try_from(slot).unwrap())
+        };
+        let calls = [
+            (stub(&e, "IASetPrimitiveTopology"), vec![context, 4]),
+            (stub(&e, "VSSetShader"), vec![context, 0x1234, 0, 0]),
+            (
+                stub(&e, "OMSetBlendState"),
+                vec![context, 0, 0, 0xffff_ffff],
+            ),
+            (stub(&e, "RSSetState"), vec![context, 0]),
+        ];
+        for reference in [false, true, false, true] {
+            e.reference = reference;
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let me: &mut dyn route::Router = &mut e;
+                // SAFETY: the executor outlives the guard and is used only
+                // through the router while it is set.
+                let guard = unsafe { route::enter(std::ptr::NonNull::from(me)) };
+                let t = Instant::now();
+                for i in 0..N {
+                    let (addr, words) = &calls[i as usize % calls.len()];
+                    black_box(route::call(
+                        black_box(*addr),
+                        Conv::Stdcall,
+                        black_box(context),
+                        0,
+                        black_box(words),
+                        Float::None,
+                    ));
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e9 / f64::from(N));
+                drop(guard);
+            }
+            println!(
+                "bench com call {} {best:.1} ns",
+                if reference { "generic" } else { "direct " }
+            );
+        }
     }
 
     /// The `UpdateBuffer`s of this frame so far: (buffer, offset, bytes).

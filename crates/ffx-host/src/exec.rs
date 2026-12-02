@@ -4026,6 +4026,25 @@ pub(crate) fn halted() -> ! {
     std::panic::resume_unwind(Box::new(Halted))
 }
 
+/// A call's result as the registers the caller reads: `ST0` as `float`
+/// stores it (NaN when the callee left none).
+#[inline]
+fn route_raw(float: ffx_bridge::route::Float, ret: Ret) -> ffx_bridge::route::Raw {
+    use ffx_bridge::route::{Float, Raw};
+    let st0 = match (float, ret.st0) {
+        (Float::None, _) => 0.0,
+        (_, None) => f64::NAN,
+        (Float::F64, Some(v)) => v,
+        #[allow(clippy::cast_possible_truncation)] // fstp dword
+        (Float::F32, Some(v)) => f64::from(v as f32),
+    };
+    Raw {
+        eax: ret.eax,
+        edx: ret.edx.unwrap_or(0),
+        st0,
+    }
+}
+
 /// The executor serves the ported shims' calls and memory
 /// (`ffx_bridge::route`): calls through [`Exec::call`] (the table, the
 /// imports, Unicorn), memory from the arena, scratch and frames inside it.
@@ -4041,7 +4060,8 @@ impl ffx_bridge::route::Router for Exec {
         args: &Args,
         float: ffx_bridge::route::Float,
     ) -> ffx_bridge::route::Raw {
-        use ffx_bridge::route::{Float, Raw};
+        #[cfg(feature = "dev-unicorn")]
+        use ffx_bridge::route::Float;
         self.spot.count(spot::Count::Route, 1);
         // (Exec::call resolves thunks itself; the emulator's check below
         // needs the target)
@@ -4065,24 +4085,60 @@ impl ffx_bridge::route::Router for Exec {
                 Err(_) => halted(),
             },
         };
-        let st0 = match (float, ret.st0) {
-            (Float::None, _) => 0.0,
-            (_, None) => f64::NAN,
-            (Float::F64, Some(v)) => v,
-            #[allow(clippy::cast_possible_truncation)] // fstp dword
-            (Float::F32, Some(v)) => f64::from(v as f32),
-        };
         #[cfg(feature = "dev-unicorn")]
         if emulated && float != Float::None && ret.st0.is_some() {
             // the original left it on Unicorn's x87 stack; the caller's
             // fstp pops it
             let _ = self.pop_st0();
         }
-        Raw {
-            eax: ret.eax,
-            edx: ret.edx.unwrap_or(0),
-            st0,
+        route_raw(float, ret)
+    }
+
+    /// A call to a COM method of the D3D11 layer's immediate context
+    /// (`AddRef` and `Release` too), the bulk of the calls a frame makes
+    /// (10,000 to 15,000): the layer runs it on the words as they are
+    /// ([`crate::gfx::direct`]). What [`Exec::call_in`] does for a trap
+    /// (the stop checks and counters) is kept; the port lookup, the
+    /// thunk walk, the register read and the executor's entry in the
+    /// spot are not made for it.
+    fn call_direct(
+        &mut self,
+        addr: u32,
+        conv: Conv,
+        stack: &[u32],
+        float: ffx_bridge::route::Float,
+    ) -> Option<ffx_bridge::route::Raw> {
+        // (a COM stub is stdcall; another convention may carry `ecx` or
+        // `edx`, which this path does not pass)
+        if conv != Conv::Stdcall {
+            return None;
         }
+        #[cfg(test)]
+        if self.reference {
+            return None;
+        }
+        // (a caller that did not come through the thread's router, a test
+        // calling this directly, takes the generic path)
+        let index = crate::gfx::direct_slot(&self.shared.gfx, addr)?;
+        if stack.is_empty() {
+            return None;
+        }
+        if self.halted() {
+            halted()
+        }
+        self.spot.count(spot::Count::Route, 1);
+        self.spot.count(spot::Count::Call, 1);
+        self.spot.count(spot::Count::Trap, 1);
+        // (the spot sampler charges the D3D time to a Trap frame, as on the
+        // trap path; the `esp` is the last one read, as this path reads none)
+        self.spot
+            .enter(spot::Kind::Trap, addr, self.spot.last_esp());
+        let ret = crate::gfx::direct(self, index, stack);
+        self.spot.leave();
+        if self.halted() {
+            halted()
+        }
+        Some(route_raw(float, ret))
     }
 
     fn call_x87(&mut self, addr: u32, st: &[f64], float: ffx_bridge::route::Float) -> f64 {
