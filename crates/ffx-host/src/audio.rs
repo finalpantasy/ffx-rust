@@ -420,13 +420,14 @@ fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
             .and_then(|w| w.clone())
             .and_then(|p| wav_file(&p));
         let device = start_device(wav.is_some(), e.shared().clock.is_real());
-        let fed = device && e.shared().clock.is_real();
+        let mut fed = device && e.shared().clock.is_real();
         if fed {
             let weak = Arc::downgrade(&shared);
             let spawned = std::thread::Builder::new()
                 .name("ffx-rust-audio-feeder".into())
                 .spawn(move || feeder(&weak));
             if let Err(err) = spawned {
+                fed = false;
                 crate::log::note(&format!("fmod: no feeder thread: {err}"));
             }
         }
