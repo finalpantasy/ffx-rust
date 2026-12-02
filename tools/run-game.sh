@@ -212,14 +212,14 @@ if [[ -n "${rust:-}" ]]; then
     [[ "${FFX_NO_BUILD:-}" == 1 ]] || "$repo/tools/build-host.sh" >/dev/null
     # rm first: never write through a hard link into the game folder.
     rm -f "$game/ffx-rust.exe"
-    install -m 755 "$repo/target/x86_64-pc-windows-msvc/release/ffx-rust.exe" "$game/ffx-rust.exe"
+    install -m 755 "${FFX_HOST_EXE:-$repo/target/x86_64-pc-windows-msvc/release/ffx-rust.exe}" "$game/ffx-rust.exe"
 elif [[ $hooks == 0 ]]; then
     rm -f "$game/DINPUT8.dll"
 else
     [[ "${FFX_NO_BUILD:-}" == 1 ]] || "$repo/tools/build-hook.sh" >/dev/null
     # rm first: never write through a hard link into the game folder.
     rm -f "$game/DINPUT8.dll"
-    install -m 755 "$repo/target/i686-pc-windows-msvc/release/dinput8.dll" "$game/DINPUT8.dll"
+    install -m 755 "${FFX_HOOK_DLL:-$repo/target/i686-pc-windows-msvc/release/dinput8.dll}" "$game/DINPUT8.dll"
     if [[ -n "${renderer:-}" ]]; then
         "$repo/tools/build-renderer.sh" >/dev/null
         rm -f "$game/ffx-render.exe"
@@ -311,11 +311,12 @@ if [[ -n "${rust:-}" ]]; then
     ./ffx-rust.exe ${rust_args[@]+"${rust_args[@]}"} > "$game/ffx-rust.log" 2>&1 &
     echo "ffx-rust.exe started (language $lang, pid $!, report in $game/ffx-rust.log)"
 elif [[ -n "${fixed:-}" ]]; then
-    [[ "${FFX_NO_BUILD:-}" == 1 && -f "$repo/target/x86_64-pc-windows-msvc/release/ffx-launch.exe" ]] ||
+    launch_exe="${FFX_LAUNCH_EXE:-$repo/target/x86_64-pc-windows-msvc/release/ffx-launch.exe}"
+    [[ "${FFX_NO_BUILD:-}" == 1 && -f "$launch_exe" ]] ||
     (eval "$("$repo/tools/xwin-env.sh" x86_64-pc-windows-msvc)" && cargo build -q --release \
         --manifest-path "$repo/Cargo.toml" --target x86_64-pc-windows-msvc -p ffx-launch >/dev/null)
     rm -f "$game/ffx-launch.exe"
-    install -m 755 "$repo/target/x86_64-pc-windows-msvc/release/ffx-launch.exe" "$game/ffx-launch.exe"
+    install -m 755 "$launch_exe" "$game/ffx-launch.exe"
     pid="$(./ffx-launch.exe FFX.exe | tr -d '\r')"
     echo "FFX.exe started (language $lang, pid $pid, fixed addresses)"
 else
