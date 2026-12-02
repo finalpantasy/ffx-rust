@@ -33,18 +33,19 @@ The game decides every audio and movie language from one byte of its
 
 | Field | Meaning | Read by |
 | --- | --- | --- |
-| `+0` | kind: 0 Japanese, 1 Western, 3 Asia | audio set-up, the movie list, three other callers (below) |
+| `+0` | kind: 0 Japanese, 1 Western, 3 Asia (Korean, Chinese); `localization_initialize` never writes 2 or 4 | audio set-up, the movie list, three other callers (below) |
 | `+4` | game language: 0 jp, 1 us, 2 fr, 3 sp, 4 de, 5 it, 9 kr, 10 ch | text |
 | `+8` | Western flag | text |
 
 With `VoiceLanguage=jp` the ports read the Japanese kind (`0`) where the
-original read an English or Western one (`1` or `2`), at the two sites that
+original read an English or Western one (`1` or `2`: `voice_set_lang` takes
+both as English, though only `1` ever occurs), at the two sites that
 choose a language for sound and movies, by the byte and never by path text
 (`ffx_bridge::voice::audio_kind`):
 
 | Site | What it chooses | With `jp` |
 | --- | --- | --- |
-| `FfxFmod_soundInit` 0x00707080 (`ffx_sound::ffxfmod::sound_init_with`) | `voice_set_lang` 0x0070b3f0 (voice `+4` English byte, `+8` language word: the `Voice/US` or `Voice/JP` folders, the Shout banks (init 0x70e2d0), the voice banks) and the SFX English byte (`SFX +2`: `SFX/US` or `SFX/JP` `%04d.fev`, and the battle stream `9999.fev`, which reads `SFX +2` too) | `Voice/JP`, `SFX/JP` (battle stream and Shout banks included) |
+| `FfxFmod_soundInit` 0x00707080 (`ffx_sound::ffxfmod::sound_init_with`) | `voice_set_lang` 0x0070b3f0 (the voice object's `+4` English byte and its own `+8` language word, a copy of the kind, not the manager's `+8` Western flag above: the `Voice/US` or `Voice/JP` folders, the Shout banks (init 0x70e2d0), the voice banks) and the SFX English byte (`SFX +2`: `SFX/US` or `SFX/JP` `%04d.fev`, and the battle stream `9999.fev`, which reads `SFX +2` too) | `Voice/JP`, `SFX/JP` (battle stream and Shout banks included) |
 | `createVideoIndexMap` 0x006d82f0 (`ffx_glue_other::h4_l3::create_video_index_map_with`) | which of the three `FFX_VideoList` files the movie index map loads (JP, US, Asia) and so every FMV | the JP list: `*_jp` movies |
 
 Not changed, on purpose:
@@ -63,6 +64,11 @@ Not changed, on purpose:
   files, so a Japanese movie with English text shows the English subtitles.
   The live runs below opened no `timestamp_*.txt`.
 - Asia kind 3 keeps its own audio.
+
+With Korean or Chinese text (kind 3) the setting does nothing: those
+games already take the Japanese voice folder, the Japanese sound effects
+and the Asia movie list, and `audio_kind` leaves kind 3 alone. A launcher
+that offers Voice there changes no file the game opens.
 
 Limits: only Japanese voices are an option for now (other languages are
 out of scope). The Japanese files must exist in your copy (the Steam
