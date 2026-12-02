@@ -989,16 +989,40 @@ pub mod bridge {
         submit(mem, obj, rec, req, MDL, call)
     }
 
-    /// `_CIfmod(x, y)` (the import thunk `0x009498e0`), an `fprem` loop:
-    /// the exact remainder with the sign of `x`; a NaN passes, an infinite
-    /// `x` gives the indefinite NaN.
-    pub(crate) fn fmod(x: f64, y: f64) -> f64 {
-        if x.is_nan() {
-            x
-        } else if x.is_infinite() {
-            f64::from_bits(0xfff8_0000_0000_0000)
-        } else {
-            x % y
+    /// `_CIfmod(x, y)` (the import thunk `0x009498e0`: MSVCR110's wrapper
+    /// around an `fprem` loop, run with every x87 exception masked): the
+    /// exact remainder with the sign of `x`. A NaN operand passes, quieted;
+    /// with two NaNs a quiet one beats a signalling one, else the larger
+    /// significand wins and a tie goes to the positive one.
+    /// `y` zero or infinite and `x` infinite give the indefinite NaN
+    /// (negative, quiet, no payload); the wrapper turns `fmod(x, inf)` into
+    /// the indefinite too, where `fprem` alone would leave `x`. (The oracle's
+    /// emulated `fprem` gives `+0` for an exact negative remainder, the CPU's
+    /// gives `-0`; this keeps the CPU's.)
+    #[must_use]
+    pub fn fmod(x: f64, y: f64) -> f64 {
+        const QUIET: u64 = 1 << 51;
+        const FRACTION: u64 = (1 << 52) - 1;
+        const INDEFINITE: u64 = 0xfff8_0000_0000_0000;
+        match (x.is_nan(), y.is_nan()) {
+            (true, true) => {
+                let (a, b) = (x.to_bits(), y.to_bits());
+                let (a_quiet, b_quiet) = (a & QUIET != 0, b & QUIET != 0);
+                let pick = if a_quiet != b_quiet {
+                    if a_quiet { a } else { b }
+                } else if a & FRACTION != b & FRACTION {
+                    if a & FRACTION > b & FRACTION { a } else { b }
+                } else if a >> 63 == 0 {
+                    a
+                } else {
+                    b
+                };
+                f64::from_bits(pick | QUIET)
+            }
+            (true, false) => f64::from_bits(x.to_bits() | QUIET),
+            (false, true) => f64::from_bits(y.to_bits() | QUIET),
+            _ if y == 0.0 || y.is_infinite() || x.is_infinite() => f64::from_bits(INDEFINITE),
+            _ => x % y,
         }
     }
 
