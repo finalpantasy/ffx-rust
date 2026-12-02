@@ -250,6 +250,12 @@ fn run() -> ExitCode {
     if !mod_roots.contains(&game.join("mods")) {
         mod_roots.push(game.join("mods"));
     }
+    // ffgriever's external file loader keeps its loose game files in
+    // `data/mods` (docs/mods.md, "Using existing FFX mods")
+    let loose = game.join("data").join("mods");
+    if !mod_roots.contains(&loose) {
+        mod_roots.push(loose);
+    }
     let launcher_defaults = std::env::var_os("FFX_LAUNCH_DEFAULT_MODS").is_some_and(|v| v == "1");
     let player_run =
         ffx_host::fixes::is_player_run(player || launcher_defaults, harness, replay.is_some());

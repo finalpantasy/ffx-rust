@@ -56,7 +56,28 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
             .filter(|p| p.is_dir())
             .collect();
         dirs.sort();
+        // loose game files (ffx_data/, ffx_ps2/ ... directly in a mods
+        // folder) are one mod, as ffx-host's `mods::discover` makes it
+        if dirs.iter().any(|d| is_archive_root(d)) {
+            let mut id = "loose-files".to_string();
+            let mut n = 1;
+            while found.iter().any(|f| f.id == id) {
+                n += 1;
+                id = format!("loose-files-{n}");
+            }
+            found.push(Mod {
+                id,
+                name: "Loose game files".into(),
+                description: format!("Game files in {}, by their archive paths", root.display()),
+                manifest_on: true,
+                groups: Vec::new(),
+                defaults: String::new(),
+            });
+        }
         for dir in dirs {
+            if is_archive_root(&dir) {
+                continue;
+            }
             let folder = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -90,8 +111,20 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
     found
 }
 
+/// Whether `dir` is named like the first folder of an archive path in
+/// `FFX_Data.vbf` (ffx-host's `mods::ARCHIVE_ROOTS`).
+fn is_archive_root(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.file_name().is_some_and(|n| {
+            matches!(
+                n.to_string_lossy().to_ascii_lowercase().as_str(),
+                "ffx_data" | "ffx_ps2" | "metamenu" | "version_config"
+            )
+        })
+}
+
 /// Where ffx-rust finds mods: `mods/` beside the launcher (where ffx-rust
-/// is), then the game folder's.
+/// is), then the game folder's, then its `data/mods` (loose game files).
 #[must_use]
 pub fn roots(game: Option<&Path>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = crate::system::exe_dir()
@@ -102,6 +135,10 @@ pub fn roots(game: Option<&Path>) -> Vec<PathBuf> {
         let m = g.join("mods");
         if !roots.contains(&m) {
             roots.push(m);
+        }
+        let loose = g.join("data").join("mods");
+        if !roots.contains(&loose) {
+            roots.push(loose);
         }
     }
     roots
@@ -238,8 +275,29 @@ fn settings_file(settings_dir: &Path, id: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::State;
+    use super::{State, discover};
     use ffx_mod_settings::Value;
+
+    #[test]
+    fn loose_game_files_are_one_mod_on_by_default() {
+        let root = std::env::temp_dir().join(format!("ffx-launcher-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // ffgriever's external file loader: <game>/data/mods/<archive path>
+        let efl = root.join("data/mods");
+        std::fs::create_dir_all(efl.join("ffx_data/gamedata")).unwrap();
+        std::fs::create_dir_all(efl.join("FFX_PS2/ffx")).unwrap();
+        std::fs::create_dir_all(efl.join("other-mod")).unwrap();
+        let found = discover(std::slice::from_ref(&efl));
+        let ids: Vec<&str> = found.iter().map(|m| m.id.as_str()).collect();
+        // the archive folders are no mods; the loose files are one, on; a
+        // folder of the player's own is off
+        assert_eq!(ids, ["loose-files", "other-mod"]);
+        assert_eq!(
+            found.iter().map(|m| m.manifest_on).collect::<Vec<_>>(),
+            [true, false]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn load_change_save() {

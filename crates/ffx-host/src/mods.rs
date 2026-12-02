@@ -71,17 +71,29 @@ pub struct Mod {
     pub manifest: Manifest,
     /// Whether it has a `mod.toml`.
     pub has_manifest: bool,
+    /// Whether it is a folder of loose game files (`ffx_data/...`,
+    /// `ffx_ps2/...` directly in a mods folder, as ffgriever's external
+    /// file loader's `data/mods` keeps them) rather than a mod's own
+    /// folder: one mod per such mods folder ([`LOOSE_ID`]).
+    pub loose: bool,
 }
 
 impl Mod {
     /// The folder its game files are in: `files/` when it has one, else
-    /// its own folder for a mod without code (the hook's file mods); a code
-    /// mod without `files/` has none.
+    /// Fahrenheit's `efl/x/` (the files for `FFX_Data.vbf`; its `efl/x2/`
+    /// is FFX-2's and is not read), else its own folder for a mod without
+    /// code (the hook's file mods); a code mod without `files/` has none.
     #[must_use]
     pub fn content(&self) -> Option<PathBuf> {
+        if self.loose {
+            return Some(self.dir.clone());
+        }
         let files = self.dir.join("files");
+        let fahrenheit = self.dir.join("efl").join("x");
         if files.is_dir() {
             Some(files)
+        } else if fahrenheit.is_dir() {
+            Some(fahrenheit)
         } else {
             self.manifest.assembly.is_none().then(|| self.dir.clone())
         }
@@ -125,7 +137,38 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
             .filter(|p| p.is_dir())
             .collect();
         dirs.sort();
+        if dirs.iter().any(|d| is_archive_root(d)) {
+            let mut id = LOOSE_ID.to_string();
+            let mut n = 1;
+            while found.contains_key(&id) {
+                n += 1;
+                id = format!("{LOOSE_ID}-{n}");
+            }
+            let manifest = Manifest {
+                id: Some(id.clone()),
+                name: Some("Loose game files".into()),
+                description: Some(format!(
+                    "Game files in {}, by their archive paths",
+                    root.display()
+                )),
+                enabled: Some(true),
+                ..Manifest::default()
+            };
+            found.insert(
+                id.clone(),
+                Mod {
+                    id,
+                    dir: root.clone(),
+                    manifest,
+                    has_manifest: true,
+                    loose: true,
+                },
+            );
+        }
         for dir in dirs {
+            if is_archive_root(&dir) {
+                continue;
+            }
             let folder = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -154,6 +197,7 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
                 dir,
                 manifest,
                 has_manifest,
+                loose: false,
             });
         }
     }
@@ -289,17 +333,36 @@ impl FileIndex {
             let Some(root) = m.content() else {
                 continue;
             };
-            let own = root == m.dir;
+            let own = !m.loose && root == m.dir;
+            // a loose folder: only its archive roots' trees are game files
             let mut paths = Vec::new();
-            walk(&root, &mut paths);
+            if m.loose {
+                let Ok(entries) = std::fs::read_dir(&root) else {
+                    continue;
+                };
+                let mut tops: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| is_archive_root(p))
+                    .collect();
+                tops.sort();
+                for top in tops {
+                    walk(&top, &mut paths);
+                }
+            } else {
+                walk(&root, &mut paths);
+            }
             for path in paths {
                 let Ok(rel) = path.strip_prefix(&root) else {
                     continue;
                 };
-                let key = normalize(&rel.to_string_lossy());
-                if own && !key.contains('/') && is_mod_file(&key) {
+                let rel = rel.to_string_lossy();
+                if own && !normalize(&rel).contains('/') && is_mod_file(&normalize(&rel)) {
                     continue;
                 }
+                let Some(key) = archive_key(&rel) else {
+                    continue;
+                };
                 let size = std::fs::metadata(&path).map_or(0, |md| md.len());
                 let file = ModFile {
                     path,
@@ -376,6 +439,55 @@ pub fn normalize(path: &str) -> String {
         .collect::<String>()
         .trim_start_matches('/')
         .to_string()
+}
+
+/// The id of a mods folder's loose game files ([`Mod::loose`]).
+pub const LOOSE_ID: &str = "loose-files";
+
+/// The first folders of the archive paths in `FFX_Data.vbf`
+/// (`ffx_data/gamedata/...`, `ffx_ps2/ffx/...`) and the two small trees it
+/// also holds (`docs/formats/vbf.md`).
+const ARCHIVE_ROOTS: [&str; 4] = ["ffx_data", "ffx_ps2", "metamenu", "version_config"];
+
+/// Whether `dir` is named like an archive's first folder.
+fn is_archive_root(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy().to_ascii_lowercase();
+            ARCHIVE_ROOTS.contains(&n.as_str())
+        })
+}
+
+/// Whether `parts` (a [`normalize`]d path's folders and file) starts an
+/// archive path: a root and the folder `FFX_Data.vbf` has under it
+/// (`ffx_data/gamedata`, `ffx_ps2/ffx` or `ffx_ps2/yonishi_data`,
+/// `metamenu/gamedata` or `metamenu/ps3data`, `version_config/<file>`).
+fn starts_archive(parts: &[&str]) -> bool {
+    match (parts.first().copied(), parts.get(1).copied()) {
+        (Some("ffx_data"), Some("gamedata"))
+        | (Some("ffx_ps2"), Some("ffx" | "yonishi_data"))
+        | (Some("metamenu"), Some("gamedata" | "ps3data")) => true,
+        (Some("version_config"), Some(_)) => parts.len() == 2,
+        _ => false,
+    }
+}
+
+/// The archive path of a mod file from its path under the mod's content
+/// folder ([`normalize`]d). Mods ship the tree with a wrapper folder in
+/// front (Fahrenheit's `efl/x/`, a VBF tool's output folder, which may be
+/// named `FFX_Data` itself, a game folder's `data/mods/`): the archive path
+/// starts at the first place that looks like one (`starts_archive`). `None`
+/// for Fahrenheit's `efl/x2/` (FFX-2's files). A path with no such place
+/// stays as it is.
+#[must_use]
+pub fn archive_key(rel: &str) -> Option<String> {
+    let key = normalize(rel);
+    let parts: Vec<&str> = key.split('/').collect();
+    if parts.len() > 2 && parts[0] == "efl" && parts[1] == "x2" {
+        return None;
+    }
+    let start = (0..parts.len()).find(|&i| starts_archive(&parts[i..]));
+    Some(start.map_or(key.clone(), |i| parts[i..].join("/")))
 }
 
 /// The files of the mods that run ([`setup`]); the hooks read it.
@@ -547,7 +659,9 @@ fn cd_file_size(e: &mut Exec, args: &Args, next: Next) -> Ret {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, FileIndex, Selection, discover, normalize, runs_other_mods, select};
+    use super::{
+        Config, FileIndex, Selection, archive_key, discover, normalize, runs_other_mods, select,
+    };
 
     fn write(path: &std::path::Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -561,6 +675,7 @@ mod tests {
             dir: std::path::PathBuf::new(),
             manifest: super::Manifest::default(),
             has_manifest: true,
+            loose: false,
         };
         assert!(!runs_other_mods(&[]));
         assert!(!runs_other_mods(&[one(crate::fixes::MOD_ID)]));
@@ -631,6 +746,140 @@ mod tests {
         assert_eq!(index.get("ffx_ps2/thing.bin").unwrap().size, 2);
         assert_eq!(index.get("ffx_ps2/other.bin").unwrap().owner, "a-files");
         assert!(index.get("readme.txt").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archive_keys_from_other_mods_layouts() {
+        // already at an archive root
+        assert_eq!(
+            archive_key(r"FFX_PS2\ffx\Master\a.bin").as_deref(),
+            Some("ffx_ps2/ffx/master/a.bin")
+        );
+        // Fahrenheit's efl/x, a VBF tool's output folder, a game folder's data/mods
+        for wrapped in [
+            "efl/x/ffx_ps2/ffx/master/a.bin",
+            "FFX_Data.vbf/ffx_ps2/ffx/master/a.bin",
+            "data/mods/FFX_PS2/ffx/master/a.bin",
+        ] {
+            assert_eq!(
+                archive_key(wrapped).as_deref(),
+                Some("ffx_ps2/ffx/master/a.bin"),
+                "{wrapped}"
+            );
+        }
+        // a VBF tool's output folder named like a root
+        assert_eq!(
+            archive_key("FFX_Data/ffx_data/gamedata/a.bin").as_deref(),
+            Some("ffx_data/gamedata/a.bin")
+        );
+        assert_eq!(
+            archive_key("x/version_config/japan.txt").as_deref(),
+            Some("version_config/japan.txt")
+        );
+        // FFX-2's files are not ours
+        assert_eq!(archive_key("efl/x2/ffx-2_data/gamedata/a.bin"), None);
+        // no archive root: unchanged (never matches a game file)
+        assert_eq!(
+            archive_key("readme/Notes.md").as_deref(),
+            Some("readme/notes.md")
+        );
+        // a root name alone is no archive path
+        assert_eq!(archive_key("a/ffx_data").as_deref(), Some("a/ffx_data"));
+    }
+
+    #[test]
+    fn mods_other_players_use_work_unchanged() {
+        let root = std::env::temp_dir().join(format!("ffx-mods-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // ffgriever's external file loader: <game>/data/mods/<archive path>
+        let efl = root.join("game/data/mods");
+        write(
+            &efl.join("ffx_data/GameData/PS3Data/Fonts/D3D11/tuffy.fgen.phyre"),
+            "font",
+        );
+        write(
+            &efl.join("FFX_PS2/ffx/master/new_uspc/battle/kernel/item.bin"),
+            "item",
+        );
+        write(&efl.join("readme.txt"), "not a game file");
+        // a folder of the player's own beside the archive roots is no game file
+        write(&efl.join("notes/todo.bin"), "x");
+        // a mods folder with the same flat layout
+        let flat = root.join("game/mods");
+        write(
+            &flat.join("ffx_ps2/ffx/master/new_uspc/battle/kernel/item.bin"),
+            "flat!",
+        );
+        // Fahrenheit: mods/<id>/{id}.manifest.json, its dll, efl/x and efl/x2
+        let fh = flat.join("fh.test-mod");
+        write(&fh.join("fh.test-mod.manifest.json"), "{}");
+        write(&fh.join("fh.test-mod.dll"), "code");
+        write(
+            &fh.join("efl/x/ffx_ps2/ffx/master/new_uspc/battle/kernel/cmd.bin"),
+            "cmd",
+        );
+        write(&fh.join("efl/x2/ffx-2_data/gamedata/two.bin"), "two");
+        // a VBF tool's output folder dropped into a mods folder
+        write(
+            &flat.join("unpacked/FFX_Data/ffx_ps2/ffx/master/new_uspc/x.bin"),
+            "u",
+        );
+        let found = discover(&[flat.clone(), efl.clone()]);
+        let ids: Vec<&str> = found.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "fh.test-mod",
+                "loose-files",
+                "loose-files-2",
+                "notes",
+                "unpacked"
+            ]
+        );
+        assert!(found.iter().find(|m| m.id == "loose-files").unwrap().loose);
+
+        // the loose folders run without being turned on; the rest are off
+        let on = select(&found, &Config::default(), &Selection::Enabled);
+        let ids: Vec<&str> = on.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["loose-files", "loose-files-2"]);
+        // all of them, as a player would turn them on
+        let all = select(
+            &found,
+            &Config {
+                order: ["loose-files", "loose-files-2", "fh.test-mod", "unpacked"]
+                    .map(String::from)
+                    .to_vec(),
+                disabled: Vec::new(),
+            },
+            &Selection::Enabled,
+        );
+        let index = FileIndex::build(&all);
+        let font = index
+            .get("ffx_data/gamedata/ps3data/fonts/d3d11/tuffy.fgen.phyre")
+            .unwrap();
+        assert_eq!((font.owner.as_str(), font.size), ("loose-files-2", 4));
+        // the efl folder (loaded second) replaces the flat one's item.bin
+        let item = index
+            .get("ffx_ps2/ffx/master/new_uspc/battle/kernel/item.bin")
+            .unwrap();
+        assert_eq!((item.owner.as_str(), item.size), ("loose-files-2", 4));
+        assert_eq!(
+            index
+                .get("ffx_ps2/ffx/master/new_uspc/battle/kernel/cmd.bin")
+                .unwrap()
+                .owner,
+            "fh.test-mod"
+        );
+        assert_eq!(
+            index
+                .get("ffx_ps2/ffx/master/new_uspc/x.bin")
+                .unwrap()
+                .owner,
+            "unpacked"
+        );
+        // no readme, no manifest, no dll, no efl/x2, nothing under notes/
+        assert_eq!(index.len(), 4);
         let _ = std::fs::remove_dir_all(&root);
     }
 
