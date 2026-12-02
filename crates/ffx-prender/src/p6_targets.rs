@@ -883,6 +883,47 @@ pub mod bridge {
         None
     }
 
+    /// The streams warned about: (the geometry's input entry `at`, the
+    /// stream's number, calls so far). The original prints the warning on
+    /// every call, and a mesh whose vertex data lacks a stream its material
+    /// reads (map 96's `124Shape` has Vertex and Normal blocks only, its
+    /// material wants Color and ST) is asked again for every draw: 1,500
+    /// lines in 10 s. The port prints it on the first call and then on the
+    /// 4th, 16th, 64th, ... (see `warning_due`), so a mesh is never silent
+    /// for good: a guest address reused after a map change, or a new fault
+    /// at an address that warned before, shows again within a few calls. The
+    /// return value (0x13: the mesh is not drawn) is the original's.
+    static WARNED: std::sync::Mutex<Vec<(u32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    /// The most (mesh, stream) pairs remembered; the oldest goes first.
+    const WARNED_MAX: usize = 256;
+
+    /// Whether this call, the one that finds no item for stream `n` of the
+    /// mesh at `at`, prints the warning: the 1st, 4th, 16th, 64th, ...
+    fn warning_due(at: u32, n: u32) -> bool {
+        let mut seen = WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = seen.iter_mut().find(|e| e.0 == at && e.1 == n) else {
+            if seen.len() >= WARNED_MAX {
+                seen.remove(0);
+            }
+            seen.push((at, n, 1));
+            return true;
+        };
+        entry.2 = entry.2.saturating_add(1);
+        entry.2.is_power_of_two() && entry.2.trailing_zeros() % 2 == 0
+    }
+
+    /// Forgets the streams warned about (for tests that compare the
+    /// warning with the original's, which prints it every time).
+    pub fn forget_stream_warnings() {
+        WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// A binding's three words at `buf + u16 [stream + 8]`: the block, the
     /// item and the block's `+0x10`.
     fn bind_stream(h: &mut impl Host, buf: u32, stream: u32, block: u32, item: u32) {
@@ -926,7 +967,9 @@ pub mod bridge {
     /// left takes the first item of its key in `[ctx + 0x18]` (when its
     /// key's flag byte is set and there is one) or `[ctx + 0x1c]`, a flagged
     /// one also storing the block's `+4` at `out`. 0, or 0x13 (with a
-    /// warning for a named stream) at the first stream with no item.
+    /// warning for a named stream, printed on the 1st, 4th, 16th, ... call
+    /// for a mesh and stream, see `WARNED`) at the first stream with no
+    /// item.
     ///
     /// `slots`: the caller's argument words, which the original reuses (the
     /// mask so far in the second, the bit and the flag in the fourth).
@@ -1016,10 +1059,12 @@ pub mod bridge {
                 };
                 let Some((block, item)) = find_item(h, src, d, None) else {
                     if d != 0 {
-                        let format = h.rebase(STREAM_WARNING);
-                        let text: u32 = h.read(d);
                         let n = (cur.wrapping_sub(streams) as i32 >> 4) as u32;
-                        h.call_sym(PRINTF, Conv::Cdecl, &[1, format, text, n]);
+                        if warning_due(at, n) {
+                            let format = h.rebase(STREAM_WARNING);
+                            let text: u32 = h.read(d);
+                            h.call_sym(PRINTF, Conv::Cdecl, &[1, format, text, n]);
+                        }
                     }
                     return 0x13;
                 };

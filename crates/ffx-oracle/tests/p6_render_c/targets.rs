@@ -9,7 +9,7 @@ use ffx_prender::p6_targets as tg;
 
 use super::encode::{answers, ring_check_stub};
 use super::small::{float_bits, run_framed};
-use super::{Out, Rng, Twins, object};
+use super::{G, Out, Rng, Twins, object};
 
 /// `GetRenderStateCache`'s guard word, its object's constructor and the
 /// CRT's `atexit` (the depth-stencil setter builds the cache inline).
@@ -595,8 +595,16 @@ fn mesh_commands_match_the_original() {
     }
 }
 
+/// Held by the tests that call the port's `populate_with_streams`: its
+/// warned list is process-wide, so two of them at once would count each
+/// other's calls.
+static WARNED_STREAMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn populate_with_streams_matches_the_original() {
+    let _only = WARNED_STREAMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (name, mut t) in Twins::all() {
         let mut rng = Rng(0x8a8a_0f08);
         t.stub(tg::PRINTF, false, 4, 0, 0);
@@ -717,6 +725,8 @@ fn populate_with_streams_matches_the_original() {
             let out = object(&mut t, &mut rng, 1, false);
             let mask = if rng.chance(3) { rng.next() } else { 0 };
             let args = [buf, ctx, out, mask];
+            // the original warns on every call; the port once per mesh
+            tg::bridge::forget_stream_warnings();
             run_framed(
                 &mut t,
                 &format!("{name} populate with streams #{i}"),
@@ -731,7 +741,131 @@ fn populate_with_streams_matches_the_original() {
             results[usize::from(e != 0)] += 1;
         }
         assert!(results.iter().all(|&n| n > 20), "{name}: {results:?}");
+        missing_color_block(name, &mut t, false);
+        missing_color_block(name, &mut t, true);
     }
+}
+
+/// The mesh slot 35's map 96 draws every frame: `124Shape` has a Vertex and
+/// a Normal block and nothing else, its material's four streams are Vertex,
+/// Normal, Color and ST (the layout of a live capture, 2026-12-01). The
+/// original takes this path too: it stops at stream 2 with 0x13 and warns
+/// "RDT Color for stream 2" on every call; the port returns the same and
+/// warns on the 1st, 4th, 16th, ... call of a mesh and stream. Run inside
+/// the test above, under `WARNED_STREAMS` (the port's warned list is
+/// process-wide, so no other test may call the port at the same time).
+/// `with_all_blocks` adds the Color and ST blocks the file lacks: the
+/// positive control, which both sides bind (return 0, no warning).
+fn missing_color_block(name: &str, t: &mut Twins, with_all_blocks: bool) {
+    let nblocks: usize = if with_all_blocks { 4 } else { 2 };
+    let text = |t: &mut Twins, s: &str| {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        t.alloc(&b)
+    };
+    // the keys: a record whose first word is the text and whose byte +8
+    // (the flag) is 0
+    let keys: Vec<u32> = ["Vertex", "Normal", "Color", "ST"]
+        .iter()
+        .map(|s| {
+            let k = t.zeros(16);
+            let p = text(t, s);
+            t.w32(k, p);
+            k
+        })
+        .collect();
+    let streams = t.zeros(16 * 4 + 4);
+    for (s, off) in [0x34u16, 0x10, 0x1c, 0x28].into_iter().enumerate() {
+        let at = streams + 16 * s as u32;
+        t.w32(at, keys[s]);
+        t.write(at + 8, &off.to_le_bytes());
+    }
+    let table = t.zeros(0x20);
+    t.w32(table + 0x14, 4 | 0x8000_0000);
+    t.w32(table + 0x18, streams);
+    // two geometry entries, neither with named inputs
+    let geo = t.zeros(36 * 2);
+    let holder = t.zeros(0x40);
+    t.w32(holder + 0x28, geo);
+    let items: Vec<u32> = (0..nblocks)
+        .map(|b| {
+            let it = t.zeros(12);
+            t.w32(it + 4, keys[b]);
+            it
+        })
+        .collect();
+    let blocks = t.zeros(0x40 * nblocks);
+    for (b, &it) in items.iter().enumerate() {
+        t.w32(blocks + 0x40 * b as u32 + 8, 1);
+        t.w32(blocks + 0x40 * b as u32 + 0xc, it);
+    }
+    let primary = t.zeros(0x40);
+    t.w32(primary + 0x28, nblocks as u32);
+    t.w32(primary + 0x2c, blocks);
+    let buf = t.zeros(0x40);
+    let out = t.zeros(4);
+    let slots = t.zeros(0x20);
+    let mut ctxs = [0u32; 2];
+    for (idx, c) in ctxs.iter_mut().enumerate() {
+        let ctx = t.zeros(0x80);
+        t.w32(ctx + 0x10, holder);
+        t.w32(ctx + 0x1c, primary);
+        t.w32(ctx + 0x20, idx as u32);
+        t.w32(ctx + 0x6c, table);
+        *c = ctx;
+    }
+    let prints = |t: &Twins| -> (u32, u32) { (Mem::read(&t.a, t.log), Mem::read(&t.b, t.log)) };
+    tg::bridge::forget_stream_warnings();
+    let args = [buf, ctxs[0], out, 0];
+    run_framed(
+        t,
+        &format!(
+            "{name} {}",
+            if with_all_blocks {
+                "all four blocks"
+            } else {
+                "missing Color block"
+            }
+        ),
+        0x005b_94b0,
+        Conv::Stdcall,
+        &args,
+        0x2c,
+        0,
+        |g, ebp| tg::bridge::populate_with_streams(g, ebp + 8, buf, ctxs[0], out, 0),
+    );
+    let top = t.b.stack_range().end - 0x400;
+    let mut call = |t: &mut Twins, ctx: u32| {
+        t.reset_log();
+        t.b.set_call_top(Some(top));
+        let r = tg::bridge::populate_with_streams(&mut G(&mut t.b), slots, buf, ctx, out, 0);
+        t.b.set_call_top(None);
+        r
+    };
+    if with_all_blocks {
+        // every stream finds its block: no warning on either side
+        assert_eq!(prints(t), (0, 0), "{name}: nothing to warn about");
+        assert_eq!(call(t, ctxs[0]), 0, "{name}: all four streams bind");
+        assert_eq!(prints(t).1, 0, "{name}: still quiet");
+        return;
+    }
+    assert_eq!(prints(t), (1, 1), "{name}: one warning each");
+    // the same mesh again: the port returns the same and is quiet on the
+    // 2nd and 3rd call, warns on the 4th (and then on the 16th)
+    for n in 2..=16u32 {
+        let r = call(t, ctxs[0]);
+        assert_eq!(r, 0x13, "{name}: the same mesh stops at the same stream");
+        let due = n == 4 || n == 16;
+        assert_eq!(
+            prints(t).1,
+            u32::from(due),
+            "{name}: call {n} of one mesh and stream"
+        );
+    }
+    // another mesh (geometry entry) is warned about at once
+    let r = call(t, ctxs[1]);
+    assert_eq!(r, 0x13, "{name}: another mesh");
+    assert_eq!(prints(t).1, 1, "{name}: another mesh is warned about");
 }
 
 /// `groupSegment`'s stand-in (thiscall, four words, `ret 0x10`): logs
