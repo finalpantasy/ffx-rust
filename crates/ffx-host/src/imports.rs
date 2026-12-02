@@ -390,16 +390,49 @@ fn recalloc(e: &mut Exec, args: &Args) -> Ret {
 }
 
 fn memset(e: &mut Exec, args: &Args) -> Ret {
-    #[allow(clippy::cast_possible_truncation)] // the byte, as memset takes it
-    e.mem()
-        .0
-        .fill_bytes(a(args, 0), a(args, 1) as u8, a(args, 2));
-    Ret::eax(a(args, 0))
+    let words = [a(args, 0), a(args, 1), a(args, 2)];
+    Ret::eax(BlockOp::Fill.run(e.mem().0, &words))
 }
 
 fn memcpy(e: &mut Exec, args: &Args) -> Ret {
-    e.mem().0.copy_within(a(args, 0), a(args, 1), a(args, 2));
-    Ret::eax(a(args, 0))
+    let words = [a(args, 0), a(args, 1), a(args, 2)];
+    Ret::eax(BlockOp::Copy.run(e.mem().0, &words))
+}
+
+/// Which of the C runtime's block functions an import's Rust side is, for
+/// [`crate::exec`]'s native call path (`FFX_HOST_FAST_IMPORTS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockOp {
+    /// `memset(dst, byte, n)`.
+    Fill,
+    /// `memcpy` and `memmove(dst, src, n)` (one body: overlap safe).
+    Copy,
+}
+
+impl BlockOp {
+    /// What `run` is, when it is [`memset`] or [`memcpy`].
+    pub(crate) fn of(run: ImportFn) -> Option<Self> {
+        let p = run as usize;
+        if p == memset as ImportFn as usize {
+            Some(Self::Fill)
+        } else if p == memcpy as ImportFn as usize {
+            Some(Self::Copy)
+        } else {
+            None
+        }
+    }
+
+    /// The call on the words `(dst, byte | src, n)` as the import does it:
+    /// the bytes moved in `arena`, `dst` returned.
+    #[inline]
+    pub(crate) fn run(self, arena: &crate::arena::Arena, stack: &[u32; 3]) -> u32 {
+        match self {
+            #[allow(clippy::cast_possible_truncation)] // the byte, as memset takes it
+            Self::Fill => arena.fill_bytes(stack[0], stack[1] as u8, stack[2]),
+            Self::Copy => arena.copy_within(stack[0], stack[1], stack[2]),
+        }
+        stack[0]
+    }
 }
 
 fn strlen_at(mem: &impl Mem, mut p: u32) -> u32 {

@@ -55,6 +55,7 @@ pub mod harness;
 pub mod hitch;
 pub mod iggy;
 pub mod image;
+pub mod import_prof;
 pub mod imports;
 pub mod input;
 pub mod leaf;

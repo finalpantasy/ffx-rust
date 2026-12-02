@@ -1552,6 +1552,29 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
         // each thread's call and memory path counters since its start
         // (`exec::spot::Count`)
         "calls" => Ok(format!("ok {}", shared.calls())),
+        // per-import call counts and bytes since the last reset
+        // (`crate::import_prof`, lane guestrender): `importprof on`,
+        // `importprof` (read, then start over), `importprof off`
+        "importprof" => match words.get(1).copied() {
+            Some("on") => {
+                crate::import_prof::set(true);
+                crate::import_prof::take(true);
+                Ok("ok".into())
+            }
+            Some("off") => {
+                crate::import_prof::set(false);
+                Ok("ok".into())
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let mut out = String::from("ok");
+                for (i, c, b) in crate::import_prof::take(true).into_iter().take(24) {
+                    let name = shared.import_name(i).unwrap_or("?");
+                    let _ = write!(out, " {name}={c}/{b}");
+                }
+                Ok(out)
+            }
+        },
         "pacing" => match words.as_slice() {
             ["pacing", "start"] => {
                 let mode = shared.clock.pacing.start(shared.clock.is_real())?;

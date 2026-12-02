@@ -387,6 +387,81 @@ fn import_thunks_run_their_import_without_unicorn() {
     assert_eq!(exec.stats.imports["MSVCR110.dll!memcpy"], 2);
 }
 
+/// A port's cdecl call of `memcpy`, `memmove` or `memset` through the
+/// router's direct path (run with `FFX_HOST_FAST_IMPORTS=1`) leaves the same bytes,
+/// result and import counts as the import's generic call from Rust: forward
+/// and backward overlaps, a zero length, a byte over 255. Calls it does not
+/// serve (another arity, an ordinary function) are declined.
+#[test]
+fn block_imports_called_directly_match_the_generic_path() {
+    use ffx_bridge::Mem as _;
+    use ffx_bridge::route::{Conv, Float, Router as _};
+    const MEMCPY_THUNK: u32 = 0x0094_9256;
+    const MEMSET_THUNK: u32 = 0x0094_964c;
+    let Some(exe) = exe() else { return };
+    let mut exec = ffx_host::boot(&exe).unwrap();
+    let base = exec.alloc(0x200);
+    let seed: Vec<u8> = (0..0x100u32).map(|i| (i * 7 + i / 3) as u8).collect();
+    let snapshot = |exec: &Exec| {
+        let mut got = vec![0u8; 0x100];
+        exec.mem().read_bytes(base, &mut got);
+        got
+    };
+    // (dst offset, src offset or fill byte, n): forward overlap, backward
+    // overlap, disjoint, none, the same place, a fill byte over 255
+    let memcpys = [
+        (0x10u32, 0u32, 0x40u32),
+        (0, 0x10, 0x40),
+        (0x80, 0, 0x20),
+        (0x30, 0x10, 0),
+        (0x20, 0x20, 0x20),
+    ];
+    for (d, s, n) in memcpys {
+        exec.mem().write_bytes(base, &seed);
+        let g = exec
+            .call_cdecl(MEMCPY_THUNK, &[base + d, base + s, n])
+            .unwrap();
+        let (want, imports) = (snapshot(&exec), exec.stats.imports["MSVCR110.dll!memcpy"]);
+        exec.mem().write_bytes(base, &seed);
+        let raw = exec
+            .call_direct(
+                MEMCPY_THUNK,
+                Conv::Cdecl,
+                &[base + d, base + s, n],
+                Float::None,
+            )
+            .expect("served directly");
+        assert_eq!(raw.eax, g);
+        assert_eq!(snapshot(&exec), want, "memcpy {d:#x} {s:#x} {n:#x}");
+        assert_eq!(exec.stats.imports["MSVCR110.dll!memcpy"], imports + 1);
+    }
+    for (d, byte, n) in [(0x10u32, 0xabu32, 0x20u32), (0, 0x1ff, 0x40), (0x40, 7, 0)] {
+        exec.mem().write_bytes(base, &seed);
+        let g = exec.call_cdecl(MEMSET_THUNK, &[base + d, byte, n]).unwrap();
+        let want = snapshot(&exec);
+        exec.mem().write_bytes(base, &seed);
+        let raw = exec
+            .call_direct(MEMSET_THUNK, Conv::Cdecl, &[base + d, byte, n], Float::F32)
+            .expect("served directly");
+        assert_eq!(raw.eax, g);
+        assert_eq!(snapshot(&exec), want, "memset {d:#x} {byte:#x} {n:#x}");
+    }
+    // not these: another arity, another convention, an ordinary function
+    let words = [base, base, 4];
+    assert!(
+        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, &words[..2], Float::None)
+            .is_none()
+    );
+    assert!(
+        exec.call_direct(MEMCPY_THUNK, Conv::Stdcall, &words, Float::None)
+            .is_none()
+    );
+    assert!(
+        exec.call_direct(0x0094_9620, Conv::Cdecl, &words, Float::None)
+            .is_none()
+    );
+}
+
 /// On the real clock the start-up logos (`OpeningScreen.swf`) end with the
 /// movie's `Finish` callback, which a build without Ruffle (no `swf`
 /// feature) never sends: the start-up loop then never ends (0 updates,

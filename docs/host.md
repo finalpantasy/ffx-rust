@@ -733,6 +733,39 @@ python3 -I ../../tools/host-profile.py /tmp/s.pc.tsv --top 40
 The test prints `speed: N updates, M flips in S s` and runs without the
 recording, as `ffx-rust.exe` does (`FFX_NOU_RECORD=1` keeps it).
 
+**Import counts** (2026-12-02, lane guestrender). `FFX_HOST_IMPORT_PROF=1`
+(or the harness's `importprof on`) counts every import call and, for the
+C runtime's block functions, the bytes they move, by import index
+(`src/import_prof.rs`; one relaxed load per call when off). The harness's
+`importprof` replies with the top 24 (`DLL!name=calls/bytes`) since the last
+reset and starts over. At slot 29 (map 18, 4K Vulkan, FPS mod at 144) a
+10 s window of all threads held 15.0 M `memcpy` calls moving 939 MB (62
+bytes a call, about 37 k a flip), 129 k `memset` calls (212 bytes), 3.7 M
+`InterlockedExchangeAdd` (worker threads) and fewer than 0.5 M of every
+other import.
+
+**Block functions called directly** (`FFX_HOST_FAST_IMPORTS=1` turns it on, off by
+default until D3D12 is measured). A port's cdecl call of `memcpy`, `memmove` or `memset`
+(`crt_memcpy_thunk` `0x00949256`, `crt_memset_thunk` `0x0094964c` and the
+import stubs) used to go through `route::call` into `Exec::call_in`: the
+words copied into `Args`, a port lookup, a thunk walk, the import call from
+Rust with its words written to the game stack (`Exec::on_game_stack`: the
+cdecl call carries twelve words, `StackWords` 12 a call) and a restore of
+`esp`. `Router::call_direct` now serves these on the words as they are
+(`Exec::call_block`): the same arena `copy_within` / `fill_bytes` the
+import's Rust side runs (`imports::BlockOp`), the destination returned in
+`eax`, the stop checks and the call, import and per-import counters kept.
+Milestones on an import (`stop_at`), a port at the address and the test
+reference path take the generic call. The sampler no longer shows an import
+frame for them (their time is charged to the calling port).
+
+Measured with the standalone harness, quiet runs on a loaded machine
+(`FFX_HOST_FAST_IMPORTS=0` against `1`, medians of interleaved pairs, 4K
+Vulkan): slot 29 (5 pairs) `render_busy` 18.99 -> 15.68 ms, flips/s 52.6
+-> 63.7, p99 27.4 -> 21.2 ms; slot 3 (3 pairs) `render_busy` 18.05 ->
+17.36 ms. The spread between runs is as large as the gain at slot 3 and the
+D3D12 runs are not in, which is why it stays opt-in.
+
 On Windows x64 there is no `SIGPROF`: a sampler thread suspends each
 game thread every `FFX_HOST_SAMPLE_US` microseconds (1000 by default),
 walks its stack with the unwind tables and writes

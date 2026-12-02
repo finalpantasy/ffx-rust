@@ -136,10 +136,13 @@ const FAILED: u32 = 9;
 fn com(h: &mut impl Host, ecx: u32, obj: u32, slot: u32, args: &[u32]) -> u32 {
     let vt: u32 = h.read(obj);
     let f: u32 = h.read(vt + 4 * slot);
-    let mut words = Vec::with_capacity(args.len() + 1);
-    words.push(obj);
-    words.extend_from_slice(args);
-    h.call(f, Conv::Thiscall(ecx), &words) // call width: 4 (three arguments at most)
+    // (on the stack: a heap block at every COM call was a tenth of the
+    // render thread's allocator time; `Host::call` passes sixteen words at most)
+    let mut buf = [0u32; 16];
+    let n = (args.len() + 1).min(16);
+    buf[0] = obj;
+    buf[1..n].copy_from_slice(&args[..n - 1]);
+    h.call(f, Conv::Thiscall(ecx), &buf[..n]) // call width: 4 (three arguments at most)
 }
 
 pub mod bridge {

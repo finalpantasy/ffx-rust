@@ -97,6 +97,12 @@ XInput is not used: the game creates XInput devices only for controllers
 found while enumerating DirectInput devices at start-up
 (`0x006240e0`), so without one it never calls `XInputGetState`.
 
+**Import counts.** The standalone harness's `importprof [on|off]` command
+(or `FFX_HOST_IMPORT_PROF=1` at start) counts calls and, for `memcpy`,
+`memmove` and `memset`, bytes per import. A bare `importprof` replies with
+the top 24 as `DLL!name=calls/bytes` and resets them. See `docs/host.md`,
+"Import counts".
+
 ## Input facts
 
 `Input_BuildPadMap` (`0x006315c0`) pairs each of the 81 bindings

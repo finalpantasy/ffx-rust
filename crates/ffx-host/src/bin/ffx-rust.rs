@@ -293,6 +293,8 @@ fn run() -> ExitCode {
         eprintln!("harness: {e}");
         return ExitCode::FAILURE;
     }
+    // the per-import counters (FFX_HOST_IMPORT_PROF; the harness's `importprof`)
+    ffx_host::import_prof::init_from_env();
     // the sampler (FFX_HOST_SAMPLE; the harness's `sample reset|stop`)
     if harness {
         ffx_host::sample::start_global(exec.shared());
