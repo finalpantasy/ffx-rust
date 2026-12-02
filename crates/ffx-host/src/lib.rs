@@ -47,6 +47,7 @@ pub mod crypt;
 pub mod d3d11;
 pub mod devsave;
 pub mod dll;
+pub mod edge_prof;
 pub mod exec;
 pub mod files;
 pub mod fixes;

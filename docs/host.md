@@ -1089,6 +1089,42 @@ does the trap path, so D3D time is still charged to a Trap and not to the
 caller's port; the frame's `esp` is the last one read (the direct path reads
 none), so profiles from before and after stay comparable.
 
+### Direct calls between ported functions (`FFX_HOST_DIRECT_CALLS=1`)
+
+A `ported!` function calling another one went `route::call` -> the
+thread-local word pool -> `Args` -> `Router::call` -> `Exec::call` ->
+`call_routed` (a second hash lookup of the address, the re-entry check, the
+counters) and then the shim. `Router::call_direct` now also answers for these
+calls (`Exec::call_port_direct`), when the switch is on:
+
+- The target must be a plain `Port::Routed` entry. The table is fixed after
+  start-up, so that decision is made once, by the entry itself: a mod hook
+  turns the entry into `Port::Chain`, a wrapper into `Port::Exec`, and
+  `FFX_HOOK_DISABLE` / `FFX_HOOK_ONLY` leave it out of the table. Those, and
+  imports, traps, game code and any run with `FFX_HOST_WATCH` set, return
+  `None` and take the generic route unchanged.
+- What the generic call does is kept: the halt checks before and after, the
+  call, port and route counters, the port's hit count, the spot's entry and
+  exit (so `call.Caller` in mods sees the same innermost entry), the frames
+  and `esp` after the call, the unwind of a panic and of a slot error. What
+  goes is the thread-local pool, the second router pass and the re-entry
+  check: the words come from the executor's own spare buffers.
+- Calls served this way are counted as `direct` in the spot sampler's
+  counters (`calls` harness command).
+- `FFX_HOST_DIRECT_CALLS` is off by default. `Router::call_direct` gained the
+  `ecx` and `edx` arguments for this.
+
+Tests (`exec/fastpath_tests.rs`, no game files): `direct_*` run the same
+ported-to-ported calls on a fast executor with the switch on and on a
+`reference` one, and compare results, calls seen and state; 
+`a_hooked_target_is_still_routed` hooks the target and checks the call goes
+through the chain with the switch on. `bench_call_and_memory_paths` (ignored)
+has a `direct_*` arm for ns per call.
+
+`edgeprof` (harness command, `FFX_HOST_EDGE_PROF=1` or `edgeprof on`) counts
+calls per edge (caller, callee, thread) so the hottest port-to-port edges can
+be picked for typed direct calls.
+
 ## The wgpu back end
 
 `src/gfx/wgpu.rs` (2026-11-28, M6 native) is a `Backend` on wgpu 30 (the

@@ -230,6 +230,10 @@ public sealed class FpsUnlock : Mod {
   costs one call into .NET per call of the function. The caller is the
   host entry the thread was in before the hooked one (`exec::spot`, the
   ports it is inside).
+  With `FFX_HOST_DIRECT_CALLS=1` (docs/host.md, "Direct calls between ported
+  functions") ported-to-ported calls skip the router, but only for plain
+  ported entries: a hooked address is a chain, so its calls still reach the
+  mod. `a_hooked_target_is_still_routed` tests it.
 - **The boundary:** a panic in a call from .NET (the executor's stop
   unwinds as one) is caught where it enters .NET, reported to the mod
   and raised again once the hook returned, so it never unwinds through

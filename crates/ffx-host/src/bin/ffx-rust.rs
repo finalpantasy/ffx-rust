@@ -293,6 +293,8 @@ fn run() -> ExitCode {
         eprintln!("harness: {e}");
         return ExitCode::FAILURE;
     }
+    // the per-edge call counters (FFX_HOST_EDGE_PROF; the harness's `edgeprof`)
+    ffx_host::edge_prof::init_from_env();
     // the sampler (FFX_HOST_SAMPLE; the harness's `sample reset|stop`)
     if harness {
         ffx_host::sample::start_global(exec.shared());
