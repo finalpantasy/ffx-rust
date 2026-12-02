@@ -301,9 +301,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&t);
         std::fs::create_dir_all(t.join("Square Enix")).unwrap();
         let p = settings_path(&t, true);
+        // on a case-insensitive file system (Windows, macOS) the existing
+        // folder answers to any spelling, so `SQUARE ENIX` comes back as
+        // such: compare without case there
+        let spelled = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
         assert_eq!(
-            p,
-            t.join("Square Enix/FINAL FANTASY X&X-2 HD Remaster/GameSetting.ini")
+            spelled(&p),
+            spelled(&t.join("Square Enix/FINAL FANTASY X&X-2 HD Remaster/GameSetting.ini"))
         );
         assert!(p.parent().unwrap().is_dir());
         std::fs::write(p.parent().unwrap().join("gamesetting.INI"), b"").unwrap();
