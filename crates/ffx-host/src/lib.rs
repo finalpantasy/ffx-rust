@@ -51,6 +51,7 @@ pub mod exec;
 pub mod files;
 pub mod fixes;
 pub mod gfx;
+pub mod hardstop;
 pub mod harness;
 pub mod hitch;
 pub mod iggy;

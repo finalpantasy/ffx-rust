@@ -24,10 +24,14 @@ pub fn documents() -> Option<std::path::PathBuf> {
 }
 
 /// A message box with `text` under `title`, an OK button and the warning
-/// or the error icon; returns when the player closed it.
+/// or the error icon; returns when the player closed it. It has no owner
+/// window, so it is topmost and in the foreground (`MB_TOPMOST`,
+/// `MB_SETFOREGROUND`): over the game's borderless or full-screen window
+/// too, which may be the one thing on the screen (a box behind it would
+/// leave the program waiting with nothing to see).
 pub fn message_box(title: &str, text: &str, warning: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MB_ICONERROR, MB_ICONWARNING, MB_OK, MessageBoxW,
+        MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
     };
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let text = wide(text);
@@ -43,7 +47,7 @@ pub fn message_box(title: &str, text: &str, warning: bool) {
             std::ptr::null_mut(),
             text.as_ptr(),
             title.as_ptr(),
-            MB_OK | icon,
+            MB_OK | MB_TOPMOST | MB_SETFOREGROUND | icon,
         );
     }
 }

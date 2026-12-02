@@ -177,5 +177,7 @@ pub fn table() -> Table {
     crate::cloth::register(&mut t);
     crate::crt::register(&mut t);
     crate::crt_start::register(&mut t);
+    #[cfg(feature = "hardstop-test")]
+    crate::hardstop::force::register(&mut t);
     t
 }

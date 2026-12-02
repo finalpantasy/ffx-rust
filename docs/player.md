@@ -244,6 +244,51 @@ Not yet, in this version:
 - Only FINAL FANTASY X. X-2 and Last Mission aren't part of it.
 - Mods for the normal game don't work in ffx-rust.
 
+## When the game stops by itself
+
+Some parts of the original program have no Rust version yet, and a run
+that reaches one cannot go on. The same goes for an internal error of
+ffx-rust (a Rust panic) or a start-up failure. Then ffx-rust does three
+things and ends with exit code 3:
+
+1. It writes a **crash report**, `ffx-rust-crash-<date>-<time>.txt` (UTC),
+   next to `ffx-rust.exe`; if that folder can't be written to, in the game
+   folder, then beside `GameSetting.ini`, then in your temporary folder.
+   It holds the version and commit, the graphics back end and window size,
+   the map id and story progress, the missing function's name and address
+   (or the error, with the panic's place and backtrace), where in the game
+   it was called from, and the last 60 notes of the log (not every console
+   message is one). Folders of your
+   computer and your user and computer names are replaced (`<home>`,
+   `<game>`, `<user>`), so the file is safe to attach to a bug report.
+   The five newest reports stay; older ones are removed.
+2. It shows a **message** that says what happened, whether a save was
+   being written, and where the report is.
+3. It **does not save the game for you.** After an error the game's state
+   may be inconsistent, and saving it could replace a good save.
+
+**Your saves are safe.** With the "Safe save writes" setting (on by
+default), a save or `GameSetting.ini` is written to `<name>.tmp` beside
+it and replaces the old file only when the game finishes the write. A stop
+in the middle of a write leaves the old save whole (and a `.tmp` file,
+which the next save removes). With that setting off, a stop in the middle
+of a write can leave that one save incomplete; the message says so, and
+your other saves are not touched either way. The report lists any write
+that was in progress. One narrow case is the exception: when Windows
+won't let the finished file replace the old one (an antivirus scan or a
+backup tool holds it), ffx-rust retries for about 2 seconds and then
+copies the new data over the old file, and a stop in that copy can leave
+the save incomplete. An internal error (a Rust panic) that leaves the
+whole program gives up the list of writes, and the message then says it
+could not check, instead of calling the saves safe.
+
+A failure of a game thread other than the main one ends that thread only
+and the game may go on; it gets a report too, but no message.
+
+`FFX_CRASH_REPORT_DIR` names another folder for the report. Runs of the
+test harness, `--replay` and runs with command-line arguments for
+development write no report, show no message and exit as before.
+
 ## Reporting a problem
 
 Each run writes a report, `ffx-rust.log`, next to `ffx-rust.exe` (the run
@@ -254,6 +299,8 @@ written to, the report goes to your Windows temporary folder (type
 When something goes wrong, report it at
 <https://github.com/yutamago/ffx-rust/issues> with:
 
+- the `ffx-rust-crash-*.txt` report, if the game stopped by itself (see
+  above),
 - `ffx-rust.log` of that run (attach the file),
 - what you were doing and how long into the game it happened,
 - a screenshot of any message.

@@ -95,11 +95,39 @@ pub fn note(line: &str) {
     if std::env::var_os("FFX_HOST_NOTES").is_some() {
         eprintln!("{line}");
     }
+    keep_recent(line);
     if let Ok(mut n) = NOTE.lock()
         && n.len() < NOTES
     {
         n.push(line.to_owned());
     }
+}
+
+/// The last notes, kept in a player's run for the hard-stop report
+/// (`crate::hardstop`): the first [`NOTES`] stop there, the last ones are
+/// what the report needs.
+static RECENT: Mutex<std::collections::VecDeque<String>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn keep_recent(line: &str) {
+    if !crate::hardstop::armed() {
+        return;
+    }
+    if let Ok(mut r) = RECENT.lock() {
+        if r.len() >= crate::hardstop::LOG_LINES {
+            r.pop_front();
+        }
+        r.push_back(line.to_owned());
+    }
+}
+
+/// The last notes of a player's run, oldest first (empty otherwise).
+#[must_use]
+pub fn recent() -> Vec<String> {
+    RECENT
+        .lock()
+        .map(|r| r.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// An input note: a note that also reaches stderr without
