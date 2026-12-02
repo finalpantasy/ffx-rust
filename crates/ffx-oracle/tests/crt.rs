@@ -636,3 +636,74 @@ fn sprintf_s_overflow_as_msvcr110() {
         }
     }
 }
+
+/// `_CIfmod` (`0x009498e0`, an `fprem` loop) against `ffx_vfx::mdl::bridge::fmod`
+/// on the edge inputs: signed zeros, infinities, NaNs of each sign, denormals.
+/// The wrapper gives the indefinite NaN (negative) for `y` zero or infinite and
+/// infinite `x`,
+/// and follows the NaN-operand rules otherwise.
+#[test]
+fn ci_fmod_edge_cases_match_the_original() {
+    let mut bad = Vec::new();
+    // the real MSVCR110 (the default runtime); the native stub's bare
+    // `fprem` lacks the wrapper's special cases
+    for (runtime, mut o) in both().into_iter().filter(|(n, _)| *n == "dll") {
+        // fld qword [esp+4]; fld qword [esp+0xc]; call 0x009498e0; ret
+        let cave = 0x0083_9d61;
+        let mut code = vec![0xdd, 0x44, 0x24, 0x04, 0xdd, 0x44, 0x24, 0x0c, 0xe8];
+        let rel = 0x0094_98e0u32.wrapping_sub(cave + 13);
+        code.extend(rel.to_le_bytes());
+        code.push(0xc3);
+        o.write(cave, &code).unwrap();
+        let vals = [
+            0.0f64,
+            -0.0,
+            1.0,
+            -1.0,
+            7.5,
+            -7.5,
+            f64::from_bits(0xbfe0_096e_2000_0000),
+            2.0,
+            1e300,
+            -1e300,
+            5e-324,
+            -5e-324,
+            f64::MIN_POSITIVE,
+            32768.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(0x7ff8_0000_0000_0000),
+            f64::from_bits(0xfff8_0000_0000_0000),
+            f64::from_bits(0x7ff8_0000_0000_0001),
+            f64::from_bits(0xfff8_0000_0000_0002),
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            f64::from_bits(0xfff0_0000_0000_0003),
+        ];
+        for &x in &vals {
+            for &y in &vals {
+                let (xb, yb) = (x.to_bits(), y.to_bits());
+                #[allow(clippy::cast_possible_truncation)]
+                let args = [xb as u32, (xb >> 32) as u32, yb as u32, (yb >> 32) as u32];
+                let r = o.call(cave, Conv::Cdecl, &args).unwrap();
+                let want = r.st0.unwrap().to_bits();
+                let got = ffx_vfx::mdl::bridge::fmod(x, y).to_bits();
+                // the emulated fprem's +0 for an exact negative remainder is
+                // not the CPU's -0, which the port keeps
+                let zero_sign = want == 0 && got == 1 << 63;
+                if got != want && !zero_sign {
+                    bad.push(format!("{runtime}: fmod({xb:#018x}, {yb:#018x}): original {want:#018x}, port {got:#018x}"));
+                }
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} mismatches:
+{}",
+        bad.len(),
+        bad.join(
+            "
+"
+        )
+    );
+}
