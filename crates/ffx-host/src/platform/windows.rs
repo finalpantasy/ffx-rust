@@ -833,7 +833,10 @@ pub fn attach_console() {
 /// run before kept as `ffx-rust.previous.log`), or to the temporary folder
 /// when that folder can't be written to, as `ffx-launch.exe`'s report is
 /// (docs/player.md, "Reporting a problem"). A start that has handles (a
-/// terminal, `ffx-launch.exe --rust`, a harness) keeps them. Call after
+/// terminal, `ffx-launch.exe --rust`, a harness) keeps them. Only the error
+/// handle is checked: with it present nothing changes, and with it missing
+/// the error handle always goes to the report, and so does the output
+/// handle when that is missing too. Call after
 /// [`attach_console`]. Returns the log's path when it took over.
 #[must_use]
 pub fn log_to_file_when_silent() -> Option<std::path::PathBuf> {

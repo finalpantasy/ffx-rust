@@ -221,7 +221,7 @@ never resets your achievements or statistics.
   shows in the top right corner. **F8** opens the mod window: turn the
   counter or the whole mod off there (changes apply at once).
 - **Game fixes** (on): corrections for defects of the original game, listed
-  at <https://github.com/yutamago/ffx-rust/blob/main/docs/fixes.md>. Turn
+  in `docs/fixes.md` of the project's source. Turn
   one off in the launcher (SETTING, Mod settings) or in the F8 window; it
   applies from your next game.
 - **Spira VR** (off): see "In a VR headset".
@@ -241,18 +241,27 @@ look very close to the normal game's, but not identical.
 
 Not yet, or not checked, in this version:
 
-- **Keyboard, mouse and controller.** They work in the project's tests,
-  which send the presses to the game's window. Nobody has reported
-  playing with real hardware yet. If a key or button does nothing, say so
-  in your report.
-- **Sound** has been checked muted and by comparing the output with the
-  original's; nobody has listened to a long session yet.
+- **Speed.** Many scenes may still run too slowly, because parts of the
+  game still go through a slow stand-in that is being replaced. No frame
+  rate has been measured in a typical scene yet.
+- **Controls.** The keyboard, the mouse and controllers are not checked on
+  real hardware. In the project's tests, presses sent to the game's window
+  work; nobody has reported playing with real hardware, and no key press
+  has been checked to change the game's state in a normal start. If a key
+  or button does nothing, say so in your report.
+- **Sound** may crackle or drop out while the game runs slowly. It has
+  been checked muted and by comparing the output with the original's;
+  nobody has listened to a long session.
 - Some thin lines in the PC menus (the volume bars, a pop-up's frame)
   look slightly different.
 - **Full Screen** mode does not change your screen's resolution. The game
   stays in a window.
 - **Closing the window** ends the game straight away, without the usual
   question, and doesn't open the Steam launcher.
+- A game started outside the test tools can stop with an "error" message
+  while loading. One start on a hidden desktop stayed up for 90 seconds;
+  repeated clean starts have not been checked, so this is not known to be
+  fixed. If it happens, send the log (see "Reporting a problem").
 - Only FINAL FANTASY X. X-2 and Last Mission aren't part of it.
 - Mods for the normal game don't work in ffx-rust.
 

@@ -482,6 +482,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("gamesetting.ini"), b"Language=es\r\n").unwrap();
         assert!(!write_first_language(&t, "en"));
-        assert!(!t.join("SQUARE ENIX").exists() || t.join("Square Enix").exists());
+        // no second folder next to the one that was found
+        let names: Vec<_> = std::fs::read_dir(&t)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["Square Enix"]);
     }
 }
