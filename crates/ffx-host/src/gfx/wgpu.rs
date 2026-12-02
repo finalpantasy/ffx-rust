@@ -48,9 +48,11 @@
 )]
 
 mod formats;
+mod pipecache;
 mod present;
 #[cfg(test)]
 mod regress;
+mod warm;
 #[cfg(feature = "xr")]
 mod xr;
 /// A build without VR (feature `xr`): what `open` would get from the
@@ -135,6 +137,7 @@ fn wanted_features() -> w::Features {
         | w::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
         | w::Features::RG11B10UFLOAT_RENDERABLE
         | w::Features::TEXTURE_FORMAT_16BIT_NORM
+        | w::Features::PIPELINE_CACHE
 }
 
 /// A window handle for wgpu, from the platform's.
@@ -370,6 +373,9 @@ impl Default for Bound {
 /// A vertex and pixel shader pair, linked and translated.
 struct Linked {
     serial: u64,
+    /// The shaders' bytecode (what a recorded pipeline is made again from).
+    vs_code: Arc<[u8]>,
+    ps_code: Option<Arc<[u8]>>,
     vs: wgsl::Shader,
     ps: Option<wgsl::Shader>,
     vs_module: w::ShaderModule,
@@ -401,6 +407,362 @@ struct PipelineKey {
     colors: Vec<Option<w::TextureFormat>>,
     depth_format: Option<w::TextureFormat>,
     samples: u32,
+}
+
+/// A vertex and pixel shader pair, translated and made into modules on
+/// `device` (on any thread).
+fn link_shaders(
+    device: &w::Device,
+    vb: &Arc<[u8]>,
+    p: Option<&Arc<[u8]>>,
+    serial: u64,
+) -> Result<Linked, String> {
+    let limits = device.limits();
+    let vc = Container::parse(vb).map_err(|e| e.to_string())?;
+    let pc = match p {
+        Some(b) => Some(Container::parse(b).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let varyings = match &pc {
+        Some(pc) => wgsl::link(&vc, pc),
+        None => wgsl::own_varyings(&vc),
+    }
+    .map_err(|e| e.to_string())?;
+    let vs = wgsl::translate(&vc, &varyings, 0).map_err(|e| e.to_string())?;
+    let ps = match &pc {
+        Some(pc) => Some(wgsl::translate(pc, &varyings, 1).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let vertex_id = vc
+        .inputs()
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|s| s.system == 6);
+    let scope = device.push_error_scope(w::ErrorFilter::Validation);
+    let vs_module = device.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("vs"),
+        source: w::ShaderSource::Wgsl(vs.wgsl.clone().into()),
+    });
+    let ps_module = ps.as_ref().map(|ps| {
+        device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("ps"),
+            source: w::ShaderSource::Wgsl(ps.wgsl.clone().into()),
+        })
+    });
+    let buffers = vs.buffers.len() + ps.as_ref().map_or(0, |p| p.buffers.len());
+    let dynamic = buffers as u32 <= limits.max_dynamic_uniform_buffers_per_pipeline_layout;
+    let empty = wgsl::Shader {
+        wgsl: String::new(),
+        vertex: false,
+        buffers: Vec::new(),
+        textures: Vec::new(),
+        samplers: Vec::new(),
+        inputs: Vec::new(),
+        targets: Vec::new(),
+        writes_depth: false,
+    };
+    let g0 = group_layout(device, &vs, w::ShaderStages::VERTEX, dynamic);
+    let g1 = group_layout(
+        &device,
+        ps.as_ref().unwrap_or(&empty),
+        w::ShaderStages::FRAGMENT,
+        dynamic,
+    );
+    let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&g0), Some(&g1)],
+        immediate_size: 0,
+    });
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        return Err(e.to_string());
+    }
+    Ok(Linked {
+        serial,
+        vs_code: vb.clone(),
+        ps_code: p.cloned(),
+        vs,
+        ps,
+        vs_module,
+        ps_module,
+        alpha_test: Mutex::new(None),
+        layout,
+        groups: [g0, g1],
+        dynamic,
+        vertex_id,
+    })
+}
+
+/// What a pipeline is made of besides the shaders and the attachments:
+/// the bound state (owned, so a recorded pipeline can be made again).
+#[derive(Clone)]
+struct Cfg {
+    blend: Option<(Vec<u8>, u32)>,
+    depth: Option<(Vec<u8>, u32)>,
+    raster: Option<(Vec<u8>, u32)>,
+    elements: Vec<Element>,
+    layout_key: u32,
+    topology: u32,
+    /// The index buffer's format code (42 is 32-bit).
+    index_code: u32,
+    sample_mask: u32,
+}
+
+/// A pipeline made, and what was wrong but did not stop it.
+struct Compiled {
+    pipeline: Result<w::RenderPipeline, String>,
+    notes: Vec<String>,
+}
+
+/// The pipeline for `cfg` over `linked` with these attachments, made on
+/// `device` (on any thread).
+#[allow(clippy::too_many_arguments)] // the pipeline's inputs
+fn compile_pipeline(
+    device: &w::Device,
+    cache: Option<&w::PipelineCache>,
+    linked: &Linked,
+    cfg: &Cfg,
+    strides: [u32; VERTEX_SLOTS],
+    colors: &[Option<w::TextureFormat>],
+    depth_format: Option<w::TextureFormat>,
+    samples: u32,
+    indexed: bool,
+) -> Compiled {
+    let mut notes = Vec::new();
+    let pipeline = (|| -> Result<w::RenderPipeline, String> {
+        let Some(topology) = formats::topology(cfg.topology) else {
+            return Err(format!("topology {}", cfg.topology));
+        };
+        let strip = matches!(
+            topology,
+            w::PrimitiveTopology::TriangleStrip | w::PrimitiveTopology::LineStrip
+        ) && indexed;
+        let (blend, depth, raster) = (&cfg.blend, &cfg.depth, &cfg.raster);
+        let elements = &cfg.elements;
+        let limits = device.limits();
+        let features = device.features();
+        // vertex buffers: the attributes the shader reads, per slot
+        let mut offsets = [0u32; VERTEX_SLOTS];
+        let mut placed = Vec::new();
+        for e in elements {
+            let slot = (e.slot as usize).min(VERTEX_SLOTS - 1);
+            let offset = if e.offset == u32::MAX {
+                offsets[slot]
+            } else {
+                e.offset
+            };
+            match formats::vertex_format(e.format) {
+                Some(f) => {
+                    offsets[slot] = offset + f.size() as u32;
+                    placed.push((e, offset, f));
+                }
+                None => notes.push(format!("vertex format {}", e.format)),
+            }
+        }
+        let mut per_slot: Vec<(u32, bool, Vec<w::VertexAttribute>)> = Vec::new();
+        let mut missing = Vec::new();
+        for input in &linked.vs.inputs {
+            let Some((e, offset, format)) = placed.iter().find(|(e, _, _)| {
+                e.semantic.eq_ignore_ascii_case(&input.semantic) && e.index == input.index
+            }) else {
+                missing.push(format!("{}{}", input.semantic, input.index));
+                continue;
+            };
+            let i = match per_slot.iter().position(|p| p.0 == e.slot) {
+                Some(i) => i,
+                None => {
+                    per_slot.push((e.slot, e.per_instance, Vec::new()));
+                    per_slot.len() - 1
+                }
+            };
+            // Direct3D lets an element run past the stride; wgpu doesn't:
+            // keep the components that fit
+            let stride = strides.get(e.slot as usize).copied().unwrap_or(0);
+            let format = shrink_format(*format, stride.saturating_sub(*offset));
+            per_slot[i].2.push(w::VertexAttribute {
+                format,
+                offset: u64::from(*offset),
+                shader_location: input.location,
+            });
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "vertex inputs missing from the layout: {}",
+                missing.join(",")
+            ));
+        }
+        per_slot.sort_by_key(|p| p.0);
+        let slots = per_slot.iter().map(|p| p.0 + 1).max().unwrap_or(0);
+        if slots > limits.max_vertex_buffers {
+            return Err(format!(
+                "vertex slot {slots} past the adapter's {}",
+                limits.max_vertex_buffers
+            ));
+        }
+        let buffers: Vec<Option<w::VertexBufferLayout>> = (0..slots)
+            .map(|slot| {
+                let p = per_slot.iter().find(|p| p.0 == slot);
+                Some(w::VertexBufferLayout {
+                    array_stride: u64::from(strides.get(slot as usize).copied().unwrap_or(0)),
+                    step_mode: if p.is_some_and(|p| p.1) {
+                        w::VertexStepMode::Instance
+                    } else {
+                        w::VertexStepMode::Vertex
+                    },
+                    attributes: p.map_or(&[][..], |p| &p.2),
+                })
+            })
+            .collect();
+        let bdesc = blend.as_ref().map(|b| b.0.as_slice());
+        let written: Vec<u32> = linked
+            .ps
+            .as_ref()
+            .map_or(Vec::new(), |p| p.targets.iter().map(|t| t.0).collect());
+        let targets: Vec<Option<w::ColorTargetState>> = colors
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                f.map(|format| {
+                    let (blend, mask) = formats::blend(bdesc, i);
+                    let float = matches!(
+                        format.sample_type(None, None),
+                        Some(w::TextureSampleType::Float { .. })
+                    );
+                    w::ColorTargetState {
+                        format,
+                        blend: blend.filter(|_| float),
+                        write_mask: if written.contains(&(i as u32)) {
+                            mask
+                        } else {
+                            w::ColorWrites::empty()
+                        },
+                    }
+                })
+            })
+            .collect();
+        let rdesc = raster.as_ref().map(|r| r.0.as_slice());
+        let (cull, front, mut bias, _) = formats::raster(rdesc);
+        let (wire, depth_clip) = formats::raster_extra(rdesc);
+        if !matches!(
+            topology,
+            w::PrimitiveTopology::TriangleList | w::PrimitiveTopology::TriangleStrip
+        ) {
+            bias = w::DepthBiasState::default();
+        }
+        let depth_stencil = depth_format
+            .map(|f| formats::depth_stencil(depth.as_ref().map(|d| d.0.as_slice()), f, bias));
+        let a2c = formats::alpha_to_coverage(bdesc);
+        let fragment_module = match (&linked.ps_module, samples == 1 && a2c) {
+            (None, _) => None,
+            (Some(m), false) => Some(m.clone()),
+            (Some(_), true) => {
+                // Alpha to coverage on a single-sampled target: Direct3D 11
+                // covers the one sample when the output alpha is at least
+                // 0.5 (the backgrounds' cut-outs, kami0100's book;
+                // docs/m6.md); wgpu allows it only with multisampling.
+                let mut cached = linked
+                    .alpha_test
+                    .lock()
+                    .map_err(|_| "alpha test lock".to_string())?;
+                if cached.is_none() {
+                    let source = linked
+                        .ps
+                        .as_ref()
+                        .ok_or("no pixel shader")?
+                        .wgsl
+                        .replacen(
+                        "    run();\n    var out: Out;",
+                        "    run();\n    if (bitcast<vec4<f32>>(o0).w < 0.5) { discard; }\n    var out: Out;",
+                        1,
+                    );
+                    *cached = Some(device.create_shader_module(w::ShaderModuleDescriptor {
+                        label: Some("ps, alpha to coverage as a test"),
+                        source: w::ShaderSource::Wgsl(source.into()),
+                    }));
+                }
+                cached.clone()
+            }
+        };
+        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&linked.layout),
+            vertex: w::VertexState {
+                module: &linked.vs_module,
+                entry_point: Some("main"),
+                compilation_options: w::PipelineCompilationOptions::default(),
+                buffers: &buffers,
+            },
+            primitive: w::PrimitiveState {
+                topology,
+                strip_index_format: strip.then_some(if cfg.index_code == 42 {
+                    w::IndexFormat::Uint32
+                } else {
+                    w::IndexFormat::Uint16
+                }),
+                front_face: front,
+                cull_mode: cull,
+                unclipped_depth: !depth_clip && features.contains(w::Features::DEPTH_CLIP_CONTROL),
+                polygon_mode: if wire && features.contains(w::Features::POLYGON_MODE_LINE) {
+                    w::PolygonMode::Line
+                } else {
+                    w::PolygonMode::Fill
+                },
+                conservative: false,
+            },
+            depth_stencil,
+            multisample: w::MultisampleState {
+                count: samples,
+                mask: u64::from(cfg.sample_mask),
+                alpha_to_coverage_enabled: samples > 1 && a2c,
+            },
+            fragment: fragment_module.as_ref().map(|m| w::FragmentState {
+                module: m,
+                entry_point: Some("main"),
+                compilation_options: w::PipelineCompilationOptions::default(),
+                targets: &targets,
+            }),
+            multiview_mask: None,
+            cache,
+        });
+        match pollster::block_on(scope.pop()) {
+            Some(e) => Err(format!("pipeline: {e}")),
+            None => Ok(pipeline),
+        }
+    })();
+    Compiled { pipeline, notes }
+}
+
+/// The key of a pipeline in the back end's table; `None` for a topology
+/// there is no pipeline for.
+#[allow(clippy::too_many_arguments)] // the pipeline's inputs
+fn pipeline_key(
+    linked: &Linked,
+    cfg: &Cfg,
+    strides: [u32; VERTEX_SLOTS],
+    colors: &[Option<w::TextureFormat>],
+    depth_format: Option<w::TextureFormat>,
+    samples: u32,
+    indexed: bool,
+) -> Option<PipelineKey> {
+    let topology = formats::topology(cfg.topology)?;
+    let strip = matches!(
+        topology,
+        w::PrimitiveTopology::TriangleStrip | w::PrimitiveTopology::LineStrip
+    ) && indexed;
+    Some(PipelineKey {
+        linked: linked.serial,
+        layout: cfg.layout_key,
+        strides,
+        topology: cfg.topology,
+        strip_index: strip.then_some(cfg.index_code),
+        blend: cfg.blend.as_ref().map_or(0, |b| b.1),
+        depth: cfg.depth.as_ref().map_or(0, |b| b.1),
+        raster: cfg.raster.as_ref().map_or(0, |b| b.1),
+        sample_mask: cfg.sample_mask,
+        colors: colors.to_vec(),
+        depth_format,
+        samples,
+    })
 }
 
 /// Where a draw reads vertices or indices.
@@ -790,6 +1152,8 @@ struct Dev {
         w::Sampler,
     )>,
     info: String,
+    /// The driver's pipeline cache (Vulkan; [`warm`]).
+    pipeline_cache: Option<Arc<w::PipelineCache>>,
 }
 
 /// The wgpu back end.
@@ -812,6 +1176,12 @@ pub struct Wgpu {
     intern: HashMap<(u8, Vec<u8>), u32>,
     linked: IdMap<(u64, u64), Option<Arc<Linked>>>,
     pipelines: HashMap<PipelineKey, Option<Arc<w::RenderPipeline>>>,
+    /// First uses counted, the disk caches and the warm-up worker.
+    stats: warm::PipeStats,
+    warm: Option<warm::Warm>,
+    /// The folder of the disk caches, when not the user's cache folder
+    /// (the tests').
+    cache_dir: Option<std::path::PathBuf>,
     samplers: IdMap<(u32, bool), (Arc<w::Sampler>, u64)>,
     dummies: HashMap<(u8, u8), (Arc<w::TextureView>, u64)>,
     bind_groups: HashMap<BindKey, Arc<w::BindGroup>>,
@@ -878,6 +1248,9 @@ impl Wgpu {
             intern: HashMap::new(),
             linked: IdMap::default(),
             pipelines: HashMap::new(),
+            stats: warm::PipeStats::default(),
+            warm: None,
+            cache_dir: None,
             samplers: IdMap::default(),
             dummies: HashMap::new(),
             bind_groups: HashMap::new(),
@@ -1063,7 +1436,9 @@ impl Wgpu {
             config: None,
             blit: None,
             info,
+            pipeline_cache: None,
         });
+        self.open_caches(&ai);
         self.swap_desc = desc.0;
         Ok(())
     }
@@ -1969,79 +2344,9 @@ impl Wgpu {
         let vb = v.bytecode.clone();
         let serial = self.serial();
         let device = self.device()?.clone();
-        let limits = device.limits();
-        let result = (|| -> Result<Linked, String> {
-            let vc = Container::parse(&vb).map_err(|e| e.to_string())?;
-            let pc = match &p {
-                Some((_, b)) => Some(Container::parse(b).map_err(|e| e.to_string())?),
-                None => None,
-            };
-            let varyings = match &pc {
-                Some(pc) => wgsl::link(&vc, pc),
-                None => wgsl::own_varyings(&vc),
-            }
-            .map_err(|e| e.to_string())?;
-            let vs = wgsl::translate(&vc, &varyings, 0).map_err(|e| e.to_string())?;
-            let ps = match &pc {
-                Some(pc) => Some(wgsl::translate(pc, &varyings, 1).map_err(|e| e.to_string())?),
-                None => None,
-            };
-            let vertex_id = vc
-                .inputs()
-                .map_err(|e| e.to_string())?
-                .iter()
-                .any(|s| s.system == 6);
-            let scope = device.push_error_scope(w::ErrorFilter::Validation);
-            let vs_module = device.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("vs"),
-                source: w::ShaderSource::Wgsl(vs.wgsl.clone().into()),
-            });
-            let ps_module = ps.as_ref().map(|ps| {
-                device.create_shader_module(w::ShaderModuleDescriptor {
-                    label: Some("ps"),
-                    source: w::ShaderSource::Wgsl(ps.wgsl.clone().into()),
-                })
-            });
-            let buffers = vs.buffers.len() + ps.as_ref().map_or(0, |p| p.buffers.len());
-            let dynamic = buffers as u32 <= limits.max_dynamic_uniform_buffers_per_pipeline_layout;
-            let empty = wgsl::Shader {
-                wgsl: String::new(),
-                vertex: false,
-                buffers: Vec::new(),
-                textures: Vec::new(),
-                samplers: Vec::new(),
-                inputs: Vec::new(),
-                targets: Vec::new(),
-                writes_depth: false,
-            };
-            let g0 = group_layout(&device, &vs, w::ShaderStages::VERTEX, dynamic);
-            let g1 = group_layout(
-                &device,
-                ps.as_ref().unwrap_or(&empty),
-                w::ShaderStages::FRAGMENT,
-                dynamic,
-            );
-            let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[Some(&g0), Some(&g1)],
-                immediate_size: 0,
-            });
-            if let Some(e) = pollster::block_on(scope.pop()) {
-                return Err(e.to_string());
-            }
-            Ok(Linked {
-                serial,
-                vs,
-                ps,
-                vs_module,
-                ps_module,
-                alpha_test: Mutex::new(None),
-                layout,
-                groups: [g0, g1],
-                dynamic,
-                vertex_id,
-            })
-        })();
+        let started = std::time::Instant::now();
+        let result = link_shaders(&device, &vb, p.as_ref().map(|p| &p.1), serial);
+        self.stats.linked(started.elapsed());
         let linked = match result {
             Ok(l) => Some(Arc::new(l)),
             Err(e) => {
@@ -2095,242 +2400,95 @@ impl Wgpu {
                 return p;
             }
         }
-        let b = self.bound.clone();
-        let blend = self
-            .state(b.blend, StateKind::Blend)
-            .map(|(d, k)| (d.to_vec(), k));
-        let depth = self
-            .state(b.depth, StateKind::Depth)
-            .map(|(d, k)| (d.to_vec(), k));
-        let raster = self
-            .state(b.raster, StateKind::Raster)
-            .map(|(d, k)| (d.to_vec(), k));
+        let cfg = self.cfg_from_bound();
+        self.build_pipeline(
+            linked,
+            &cfg,
+            strides,
+            colors,
+            depth_format,
+            samples,
+            indexed,
+        )
+    }
+
+    /// What is bound for the next pipeline, owned.
+    fn cfg_from_bound(&self) -> Cfg {
+        let b = &self.bound;
+        let state = |id: u32, kind: StateKind| self.state(id, kind).map(|(d, k)| (d.to_vec(), k));
         let (elements, layout_key) = match self.objects.get(&b.layout) {
             Some(Obj::Layout(e, k)) => (e.clone(), *k),
             _ => (Vec::new(), 0),
         };
-        let topology_code = b.topology;
-        let Some(topology) = formats::topology(topology_code) else {
-            self.fail(format!("topology {topology_code}"));
-            return None;
-        };
-        let strip = matches!(
-            topology,
-            w::PrimitiveTopology::TriangleStrip | w::PrimitiveTopology::LineStrip
-        ) && indexed;
-        let key = PipelineKey {
-            linked: linked.serial,
-            layout: layout_key,
-            strides,
-            topology: topology_code,
-            strip_index: strip.then_some(b.index.1),
-            blend: blend.as_ref().map_or(0, |b| b.1),
-            depth: depth.as_ref().map_or(0, |b| b.1),
-            raster: raster.as_ref().map_or(0, |b| b.1),
+        Cfg {
+            blend: state(b.blend, StateKind::Blend),
+            depth: state(b.depth, StateKind::Depth),
+            raster: state(b.raster, StateKind::Raster),
+            elements,
+            layout_key,
+            topology: b.topology,
+            index_code: b.index.1,
             sample_mask: b.sample_mask,
-            colors: colors.to_vec(),
-            depth_format,
-            samples,
-        };
+        }
+    }
+
+    /// Makes (once) the pipeline for `cfg` over `linked`, and notes it for
+    /// the warm-up list.
+    #[allow(clippy::too_many_arguments)] // the pipeline's inputs
+    fn build_pipeline(
+        &mut self,
+        linked: &Arc<Linked>,
+        cfg: &Cfg,
+        strides: [u32; VERTEX_SLOTS],
+        colors: &[Option<w::TextureFormat>],
+        depth_format: Option<w::TextureFormat>,
+        samples: u32,
+        indexed: bool,
+    ) -> Option<Arc<w::RenderPipeline>> {
+        if formats::topology(cfg.topology).is_none() {
+            self.fail(format!("topology {}", cfg.topology));
+            return None;
+        }
+        let key = pipeline_key(linked, cfg, strides, colors, depth_format, samples, indexed)?;
         if let Some(p) = self.pipelines.get(&key) {
             return p.clone();
         }
-        let device = self.device()?.clone();
-        let limits = device.limits();
-        let features = device.features();
-        // vertex buffers: the attributes the shader reads, per slot
-        let mut offsets = [0u32; VERTEX_SLOTS];
-        let mut placed = Vec::new();
-        for e in &elements {
-            let slot = (e.slot as usize).min(VERTEX_SLOTS - 1);
-            let offset = if e.offset == u32::MAX {
-                offsets[slot]
-            } else {
-                e.offset
-            };
-            match formats::vertex_format(e.format) {
-                Some(f) => {
-                    offsets[slot] = offset + f.size() as u32;
-                    placed.push((e, offset, f));
-                }
-                None => self.fail(format!("vertex format {}", e.format)),
+        let dev = self.dev.as_ref()?;
+        let device = dev.device.clone();
+        let cache = dev.pipeline_cache.clone();
+        let started = std::time::Instant::now();
+        let made = compile_pipeline(
+            &device,
+            cache.as_deref(),
+            linked,
+            cfg,
+            strides,
+            colors,
+            depth_format,
+            samples,
+            indexed,
+        );
+        self.stats.pipeline(started.elapsed());
+        for note in made.notes {
+            self.fail(note);
+        }
+        let result = match made.pipeline {
+            Ok(p) => {
+                self.record_pipeline(
+                    linked,
+                    cfg,
+                    &strides,
+                    colors,
+                    depth_format,
+                    samples,
+                    indexed,
+                );
+                Some(Arc::new(p))
             }
-        }
-        let mut per_slot: Vec<(u32, bool, Vec<w::VertexAttribute>)> = Vec::new();
-        let mut missing = Vec::new();
-        for input in &linked.vs.inputs {
-            let Some((e, offset, format)) = placed.iter().find(|(e, _, _)| {
-                e.semantic.eq_ignore_ascii_case(&input.semantic) && e.index == input.index
-            }) else {
-                missing.push(format!("{}{}", input.semantic, input.index));
-                continue;
-            };
-            let i = match per_slot.iter().position(|p| p.0 == e.slot) {
-                Some(i) => i,
-                None => {
-                    per_slot.push((e.slot, e.per_instance, Vec::new()));
-                    per_slot.len() - 1
-                }
-            };
-            // Direct3D lets an element run past the stride; wgpu doesn't:
-            // keep the components that fit
-            let stride = strides.get(e.slot as usize).copied().unwrap_or(0);
-            let format = shrink_format(*format, stride.saturating_sub(*offset));
-            per_slot[i].2.push(w::VertexAttribute {
-                format,
-                offset: u64::from(*offset),
-                shader_location: input.location,
-            });
-        }
-        let fail = |this: &mut Self, what: String| {
-            this.fail(what);
-            this.pipelines.insert(key.clone(), None);
-            None
-        };
-        if !missing.is_empty() {
-            return fail(
-                self,
-                format!(
-                    "vertex inputs missing from the layout: {}",
-                    missing.join(",")
-                ),
-            );
-        }
-        per_slot.sort_by_key(|p| p.0);
-        let slots = per_slot.iter().map(|p| p.0 + 1).max().unwrap_or(0);
-        if slots > limits.max_vertex_buffers {
-            return fail(
-                self,
-                format!(
-                    "vertex slot {slots} past the adapter's {}",
-                    limits.max_vertex_buffers
-                ),
-            );
-        }
-        let buffers: Vec<Option<w::VertexBufferLayout>> = (0..slots)
-            .map(|slot| {
-                let p = per_slot.iter().find(|p| p.0 == slot);
-                Some(w::VertexBufferLayout {
-                    array_stride: u64::from(strides.get(slot as usize).copied().unwrap_or(0)),
-                    step_mode: if p.is_some_and(|p| p.1) {
-                        w::VertexStepMode::Instance
-                    } else {
-                        w::VertexStepMode::Vertex
-                    },
-                    attributes: p.map_or(&[][..], |p| &p.2),
-                })
-            })
-            .collect();
-        let bdesc = blend.as_ref().map(|b| b.0.as_slice());
-        let written: Vec<u32> = linked
-            .ps
-            .as_ref()
-            .map_or(Vec::new(), |p| p.targets.iter().map(|t| t.0).collect());
-        let targets: Vec<Option<w::ColorTargetState>> = colors
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                f.map(|format| {
-                    let (blend, mask) = formats::blend(bdesc, i);
-                    let float = matches!(
-                        format.sample_type(None, None),
-                        Some(w::TextureSampleType::Float { .. })
-                    );
-                    w::ColorTargetState {
-                        format,
-                        blend: blend.filter(|_| float),
-                        write_mask: if written.contains(&(i as u32)) {
-                            mask
-                        } else {
-                            w::ColorWrites::empty()
-                        },
-                    }
-                })
-            })
-            .collect();
-        let rdesc = raster.as_ref().map(|r| r.0.as_slice());
-        let (cull, front, mut bias, _) = formats::raster(rdesc);
-        let (wire, depth_clip) = formats::raster_extra(rdesc);
-        if !matches!(
-            topology,
-            w::PrimitiveTopology::TriangleList | w::PrimitiveTopology::TriangleStrip
-        ) {
-            bias = w::DepthBiasState::default();
-        }
-        let depth_stencil = depth_format
-            .map(|f| formats::depth_stencil(depth.as_ref().map(|d| d.0.as_slice()), f, bias));
-        let a2c = formats::alpha_to_coverage(bdesc);
-        let fragment_module = match (&linked.ps_module, samples == 1 && a2c) {
-            (None, _) => None,
-            (Some(m), false) => Some(m.clone()),
-            (Some(_), true) => {
-                // Alpha to coverage on a single-sampled target: Direct3D 11
-                // covers the one sample when the output alpha is at least
-                // 0.5 (the backgrounds' cut-outs, kami0100's book;
-                // docs/m6.md); wgpu allows it only with multisampling.
-                let mut cached = linked.alpha_test.lock().ok()?;
-                if cached.is_none() {
-                    let source = linked.ps.as_ref()?.wgsl.replacen(
-                        "    run();\n    var out: Out;",
-                        "    run();\n    if (bitcast<vec4<f32>>(o0).w < 0.5) { discard; }\n    var out: Out;",
-                        1,
-                    );
-                    *cached = Some(device.create_shader_module(w::ShaderModuleDescriptor {
-                        label: Some("ps, alpha to coverage as a test"),
-                        source: w::ShaderSource::Wgsl(source.into()),
-                    }));
-                }
-                cached.clone()
-            }
-        };
-        let scope = device.push_error_scope(w::ErrorFilter::Validation);
-        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: None,
-            layout: Some(&linked.layout),
-            vertex: w::VertexState {
-                module: &linked.vs_module,
-                entry_point: Some("main"),
-                compilation_options: w::PipelineCompilationOptions::default(),
-                buffers: &buffers,
-            },
-            primitive: w::PrimitiveState {
-                topology,
-                strip_index_format: strip.then_some(if b.index.1 == 42 {
-                    w::IndexFormat::Uint32
-                } else {
-                    w::IndexFormat::Uint16
-                }),
-                front_face: front,
-                cull_mode: cull,
-                unclipped_depth: !depth_clip && features.contains(w::Features::DEPTH_CLIP_CONTROL),
-                polygon_mode: if wire && features.contains(w::Features::POLYGON_MODE_LINE) {
-                    w::PolygonMode::Line
-                } else {
-                    w::PolygonMode::Fill
-                },
-                conservative: false,
-            },
-            depth_stencil,
-            multisample: w::MultisampleState {
-                count: samples,
-                mask: u64::from(b.sample_mask),
-                alpha_to_coverage_enabled: samples > 1 && a2c,
-            },
-            fragment: fragment_module.as_ref().map(|m| w::FragmentState {
-                module: m,
-                entry_point: Some("main"),
-                compilation_options: w::PipelineCompilationOptions::default(),
-                targets: &targets,
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let result = match pollster::block_on(scope.pop()) {
-            Some(e) => {
-                self.fail(format!("pipeline: {e}"));
+            Err(e) => {
+                self.fail(e);
                 None
             }
-            None => Some(Arc::new(pipeline)),
         };
         self.pipelines.insert(key, result.clone());
         result
@@ -4637,6 +4795,7 @@ impl Backend for Wgpu {
     }
 
     fn present(&mut self, sync: u32, _flags: u32) -> u32 {
+        self.frame_end();
         // in VR the headset paces the frames (xrWaitFrame), not the window
         self.sync = if self.xr_running() { 0 } else { sync };
         if !self.limit_in_flight() || run_overdue(&self.run) {
@@ -4795,7 +4954,13 @@ mod tests {
     /// A device on any adapter (lavapipe on a machine without a GPU);
     /// `None` skips the test where there is none.
     fn device() -> Option<Wgpu> {
+        device_in(None)
+    }
+
+    /// The same, with the disk caches in `dir` (none: not used).
+    fn device_in(dir: Option<std::path::PathBuf>) -> Option<Wgpu> {
         let mut g = Wgpu::new(None);
+        g.cache_dir = dir;
         let mut desc = [0u32; 15];
         desc[0] = 16;
         desc[1] = 8;
@@ -5209,6 +5374,11 @@ mod tests {
     /// a texture's view 11, a depth view 21) and two textures of that size
     /// to sample (views 41 and 51); `None` without an adapter.
     fn scene() -> Option<Wgpu> {
+        scene_in(None)
+    }
+
+    /// [`scene`] with the disk caches in `dir`.
+    fn scene_in(dir: Option<std::path::PathBuf>) -> Option<Wgpu> {
         use super::super::composite::{PS_DXBC, VS_DXBC, blend_desc, raster_desc};
         fn view(class: usize, resource: u32) -> Create<'static> {
             Create::View {
@@ -5225,7 +5395,7 @@ mod tests {
             };
             assert_eq!(g.create(id, &t), S_OK);
         }
-        let mut g = device()?;
+        let mut g = device_in(dir)?;
         assert_eq!(g.back_buffer(1), S_OK);
         assert_eq!(g.create(2, &view(class::RTV, 1)), S_OK);
         texture(&mut g, 10, [16, 8, 1, 1, 28, 1, 0, 0, 0x28, 0, 0], &[]);
@@ -5277,6 +5447,106 @@ mod tests {
         g.op(&Op::Shader(b'p', 31));
         g.op(&Op::Resources(b'p', 0, &[41]));
         Some(g)
+    }
+
+    /// A folder of its own for a test's disk caches.
+    fn cache_folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ffx-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn files(dir: &std::path::Path, prefix: &str) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|d| {
+                d.filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_second_run_has_the_first_runs_pipelines_made_before_its_first_draw() {
+        let dir = cache_folder("warm-test");
+        let draw = |g: &mut Wgpu| {
+            g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+            g.flush();
+        };
+        let Some(mut g) = scene_in(Some(dir.clone())) else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        draw(&mut g);
+        assert_eq!(
+            g.stats.first_uses(),
+            1,
+            "the first run makes it in the frame"
+        );
+        drop(g);
+        assert_eq!(files(&dir, "warmup-").len(), 1, "the list is written");
+
+        let mut g = scene_in(Some(dir.clone())).expect("the adapter is still there");
+        for _ in 0..600 {
+            g.frame_end();
+            if g.stats.adopted() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(g.stats.adopted(), 1, "the worker's pipeline is taken in");
+        let before = g.stats.first_uses();
+        draw(&mut g);
+        assert_eq!(g.stats.first_uses(), before, "the draw finds it made");
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_cache_file_is_ignored_and_the_draw_still_works() {
+        let dir = cache_folder("warm-bad-test");
+        let Some(g) = scene_in(Some(dir.clone())) else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        drop(g);
+        // the list from a run that drew, then every cache file flipped
+        let mut g = scene_in(Some(dir.clone())).unwrap();
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.flush();
+        drop(g);
+        let all = files(&dir, "");
+        assert!(all.first().is_some(), "cache files written");
+        for path in &all {
+            let mut bytes = std::fs::read(path).unwrap();
+            let n = bytes.len();
+            for i in (0..n).step_by(7) {
+                bytes[i] ^= 0x5a;
+            }
+            std::fs::write(path, &bytes).unwrap();
+        }
+        // and one cut short, one empty
+        if let Some(first) = all.first() {
+            std::fs::write(first, b"FFX").unwrap();
+        }
+        if let Some(last) = all.last() {
+            std::fs::write(last, b"").unwrap();
+        }
+        let mut g = scene_in(Some(dir.clone())).unwrap();
+        g.frame_end();
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.flush();
+        assert_eq!(
+            g.stats.first_uses(),
+            1,
+            "made in the frame, as with no cache"
+        );
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+        drop(g);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
