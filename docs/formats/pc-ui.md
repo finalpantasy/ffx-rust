@@ -756,6 +756,46 @@ Mismatches found (round 2, 2026-10-27, measured: `tools/swf-pilot/measure.sh`):
   save list 3,373 -> 179, its pop-up 8,863 -> 3,960. Left: thin outlines
   (the Audio page's volume bars, the pop-up's frame), `GDraw`'s 1-pixel
   analytic edge fringe that Ruffle's tessellator has no counterpart for.
+- **Vector movies** (2026-12-02, claude/ruffle). `chocobo.swf` (the
+  autosave icon, 50x50 at 1220,660) has no bitmap: 11 `DefineShape`s with
+  one radial-gradient fill each, 3 morph shapes, no stroke, no text, drawn
+  at 0.3144 scale in 8 frames of one sprite. devsave-109-sin shot 2 caught
+  it (1,092 pixels, 306 off by more than 24 levels, x 1226..1262, y
+  661..707; the animation frame, tick count (58) and position (+0,+0,
+  found by matching) agree with the original, so it is rasterization).
+  Offline (`iggy-replay` on the original's Iggy log, `--dump chocobo`; the
+  scene under the icon recovered from the Rust frame), pixels off by more
+  than 24 levels / mean absolute level per channel over the 63x77 box:
+  stage quality `low` (what `GDraw`-like plays with) 307 / 3.06; `medium`
+  (2 samples) 257 / 2.56; `high` and `best` (4) 207 / 2.14; `8x8` and
+  `16x16` (8: Ruffle's most) 184 / 1.99; supersampling with `low` 2x 226 /
+  2.39, 4x 226 / 2.34, 8x 240 / 2.36; with `high` 2x 202 / 2.18, 4x 232 /
+  2.29; with `8x8` 2x 205 / 2.16; no mipmaps 320 / 3.19 (no bitmaps, so
+  only the host's noise). Exact coverage (8x8 supersampled box filter) is
+  not the best: the original is darker than exact coverage along the
+  edges (mean signed -1.6 levels over the box, blue in the residual map
+  against the original), and 8 samples happen to be nearer. What is left
+  (1,092 pixels still differ, 461 by more than 8 levels) is the two
+  anti-aliasing methods, not a setting. Not proven, but what the fringe
+  predicts: `GDraw` draws each shape alone with the 1-pixel fringe above
+  (the 8-bit target rounds after each), so a pixel along an edge where two
+  shapes meet is covered half by the first and half by the second, and a
+  quarter of it shows what is under both (here the dark backdrop); Ruffle
+  resolves its samples of all the shapes at once and has no such seam.
+  That is the darkening along the edges, and a feature under a pixel wide
+  gets its fringes crossed (outer copy outwards, inner inwards) and less
+  than full alpha. Making Ruffle do the same means drawing every shape's
+  mesh with doubled edge vertices (the boundary offset by half a pixel in
+  the vertex shader, alpha from the 2x1 ramp) without MSAA: a change in
+  `ruffle_render`'s tessellator and `ruffle_render_wgpu`'s shape pipeline
+  (the fork), not a switch. `display_object` is private in `ruffle_core`,
+  so the per-shape layers (to test the seam) could not be tried from
+  `ffx-swf`.
+  `Render::gdraw_for` (host and `iggy-replay --vector-aa`) draws a movie
+  that is shapes only with 8 samples, 307 -> 184 and 3.06 -> 1.99; of the
+  19 movies only `chocobo.swf` is (the 9 icon movies have one or two
+  bitmaps each, the menus hundreds, `box*.swf` fonts and text). Set
+  `FFX_HOST_IGGY_VECTOR_AA=0` to play it with one sample.
 - **The movies' interfaces** (`swf-abc`, an example of `ffx-swf`, lists
   them from the player's archive; "The 19 movies" below).
 

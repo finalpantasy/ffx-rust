@@ -15,6 +15,14 @@
 //! renders and reads back every draw, not only the screenshots' (a draw's
 //! real cost).
 //!
+//! `--dump <name part>` writes the image of every draw of the movies whose
+//! name contains it (`<out>/dump/<movie>-<draw n>-u<update>.png`, straight
+//! alpha): how a movie's animation looks frame by frame.
+//!
+//! `--vector-aa` draws each movie without a bitmap with 8 samples
+//! (`Render::gdraw_for`, what `ffx-host` plays with), the others as
+//! `--gdraw` does.
+//!
 //! `--gdraw` is what `ffx-host` plays with (`stage::gdraw_like`,
 //! `Render::gdraw`): every switch below and stage quality `low`; put
 //! `--quality` after it to override.
@@ -48,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ffx_swf::log::{Event, shot_name};
-use ffx_swf::stage::{GameFont, Gpu, Stage};
+use ffx_swf::stage::{GameFont, Gpu, Render, Stage};
 use image::RgbaImage;
 
 fn fnv(data: &[u8]) -> u64 {
@@ -100,6 +108,8 @@ fn main() -> Result<()> {
     let mut no_font = false;
     let mut slow_ms: Option<f64> = None;
     let mut draw_all = false;
+    let mut dump: Option<String> = None;
+    let mut vector_aa = false;
     let mut render = ffx_swf::stage::Render::default();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -122,6 +132,8 @@ fn main() -> Result<()> {
             }
             "--slow" => slow_ms = args.next().and_then(|v| v.parse().ok()),
             "--draw-all" => draw_all = true,
+            "--dump" => dump = args.next(),
+            "--vector-aa" => vector_aa = true,
             "--quality" => render.quality = args.next(),
             "--ss" => render.ss = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             _ => bail!("unknown argument {a}"),
@@ -171,6 +183,7 @@ fn main() -> Result<()> {
     let mut kept: HashMap<u32, Vec<(u32, RgbaImage)>> = HashMap::new();
     let mut unknown: Vec<String> = Vec::new();
     let start = Instant::now();
+    let mut n_dump = 0u32;
     let mut first_update: Option<u32> = None;
     for e in &events {
         let t0 = Instant::now();
@@ -207,7 +220,11 @@ fn main() -> Result<()> {
                     &format!("file:///{name}"),
                     (1280, 720),
                     font.as_ref(),
-                    &render,
+                    &if vector_aa {
+                        Render::gdraw_for(data)
+                    } else {
+                        render.clone()
+                    },
                 )?;
                 if let Some(a) = answers.remove(player) {
                     stage.answers.borrow_mut().queued = a;
@@ -240,6 +257,19 @@ fn main() -> Result<()> {
             Event::Draw { player, update } => {
                 if draw_all && let Some((_, s)) = stages.get_mut(player) {
                     s.capture_premultiplied()?;
+                }
+                if let Some(d) = &dump
+                    && let Some((name, s)) = stages.get_mut(player)
+                    && name.contains(d.as_str())
+                {
+                    let img = s.capture()?;
+                    let dir = out.join("dump");
+                    std::fs::create_dir_all(&dir)?;
+                    n_dump += 1;
+                    img.save(dir.join(format!(
+                        "{name}-{n_dump:04}-u{}.png",
+                        update.map_or(-1, i64::from)
+                    )))?;
                 }
                 if let Some(u) = update
                     && shots.contains(u)

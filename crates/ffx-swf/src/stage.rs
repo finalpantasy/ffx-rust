@@ -277,6 +277,60 @@ impl Render {
             ss: 0,
         }
     }
+
+    /// [`Render::gdraw`] for a movie of vector shapes only (no bitmap, no
+    /// text and no font: [`shapes_only`]): drawn with 8 samples. `GDraw`
+    /// has no MSAA, but it feathers every shape's edge over one pixel
+    /// (docs/formats/pc-ui.md "How Iggy draws"), which is smooth where one
+    /// sample is a staircase: the autosave chocobo (`chocobo.swf`, 11
+    /// gradient-filled shapes) is 3.06 levels off the original per pixel
+    /// with one sample and 1.99 with 8, the pixels off by more than 24
+    /// levels 307 against 184 (docs/formats/pc-ui.md "Vector movies").
+    /// Movies with bitmaps (the menus' glyphs) keep one sample: there it
+    /// measured better than 4 (WP12); text is left as it was, not
+    /// measured. `data` is the `.swf` as the game reads it; one that does
+    /// not parse draws as [`Render::gdraw`].
+    #[must_use]
+    pub fn gdraw_for(data: &[u8]) -> Self {
+        if swf::decompress_swf(data).is_ok_and(|s| shapes_only(&s.data)) {
+            Self {
+                quality: Some("8x8".to_owned()),
+                ss: 0,
+            }
+        } else {
+            Self::gdraw()
+        }
+    }
+}
+
+/// Whether a decompressed tag stream is shapes only: no top-level
+/// `DefineBits` (6), `DefineBitsLossless` (20), `DefineBitsJPEG2` (21),
+/// `DefineBitsJPEG3` (35), `DefineBitsLossless2` (36), `DefineBitsJPEG4`
+/// (90), no text (`DefineText` 11, `DefineText2` 33, `DefineEditText` 37)
+/// and no font (`DefineFont` 10, `DefineFont2` 48, `DefineFont3` 75,
+/// `DefineFont4` 91). Sprites hold no definitions. A tag stream that ends
+/// early counts as shapes only if what was read is.
+fn shapes_only(data: &[u8]) -> bool {
+    let mut at = 0usize;
+    while let Some(head) = data.get(at..at + 2) {
+        let head = u16::from_le_bytes([head[0], head[1]]);
+        at += 2;
+        let code = head >> 6;
+        let mut len = usize::from(head & 0x3f);
+        if len == 0x3f {
+            let Some(l) = data.get(at..at + 4) else {
+                return true;
+            };
+            len = u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize;
+            at += 4;
+        }
+        match code {
+            0 => return true,
+            6 | 10 | 11 | 20 | 21 | 33 | 35 | 36 | 37 | 48 | 75 | 90 | 91 => return false,
+            _ => at = at.saturating_add(len),
+        }
+    }
+    true
 }
 
 /// One movie in a Ruffle player.
@@ -488,7 +542,7 @@ impl Stage {
 
 #[cfg(test)]
 mod tests {
-    use super::find_font_tag;
+    use super::{find_font_tag, shapes_only};
 
     /// A tag header: short form below 63 bytes, else the long form.
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -530,5 +584,39 @@ mod tests {
         cut.truncate(4);
         assert_eq!(find_font_tag(&cut), None);
         assert_eq!(find_font_tag(&tag(1, &[])), None);
+    }
+
+    #[test]
+    fn a_movie_of_shapes_is_told_from_one_with_bitmaps_text_or_fonts() {
+        let shapes = [tag(69, &[1, 0, 0, 0]), tag(2, &[0; 40]), tag(39, &[0; 70])].concat();
+        let end = tag(0, &[]);
+        assert!(shapes_only(&[shapes.clone(), end.clone()].concat()));
+        // cut short: what was read decides
+        assert!(shapes_only(&shapes));
+        for code in [6, 10, 11, 20, 21, 33, 35, 36, 37, 48, 75, 90, 91] {
+            let big = vec![1u8; 300];
+            let data = [shapes.clone(), tag(code, &big), end.clone()].concat();
+            assert!(!shapes_only(&data), "tag {code}");
+        }
+        // a definition after the End tag is not read
+        assert!(shapes_only(&[end, tag(20, &[0; 8])].concat()));
+    }
+
+    /// The game's 19 movies: only the autosave chocobo is shapes only
+    /// (`FFX_GAME_DIR`; skipped without it).
+    #[test]
+    fn of_the_games_movies_only_the_chocobo_is_shapes_only() {
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            return;
+        };
+        let vbf = std::path::Path::new(&dir).join("data/FFX_Data.vbf");
+        let Ok(movies) = crate::flash_movies(&vbf) else {
+            return;
+        };
+        assert_eq!(movies.len(), 19);
+        for (name, data) in &movies {
+            let eight = super::Render::gdraw_for(data).quality.as_deref() == Some("8x8");
+            assert_eq!(eight, name == "chocobo.swf", "{name}");
+        }
     }
 }

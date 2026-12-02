@@ -311,7 +311,11 @@ impl Stages {
         // registers keeps it for the others
         let own = GameFont::from_swf(swf).ok();
         let url = format!("file:///{p:08x}.swf");
-        let render = Render::gdraw();
+        let render = if vector_aa_off() {
+            Render::gdraw()
+        } else {
+            Render::gdraw_for(swf)
+        };
         // a movie without a font is no candidate of its own (its stage is
         // built once, with the kept font: building it to find out cost a
         // second stage a create)
@@ -392,4 +396,12 @@ fn stage_thread(inbox: Receiver<ToStage>) {
         let (req, from, reply) = next;
         st.serve(req, from, &reply);
     }
+}
+
+/// `FFX_HOST_IGGY_VECTOR_AA=0` draws every movie with one sample as
+/// before ([`Render::gdraw`]), for comparing the replays' screenshots with
+/// and without the 8 samples of movies of vector shapes
+/// ([`Render::gdraw_for`]).
+fn vector_aa_off() -> bool {
+    std::env::var_os("FFX_HOST_IGGY_VECTOR_AA").is_some_and(|v| v == "0")
 }
