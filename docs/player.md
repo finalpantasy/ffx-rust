@@ -19,9 +19,10 @@ below before you start, and keep a copy of your saves.
 - FINAL FANTASY X/X-2 HD Remaster, installed through Steam.
 - Windows 10 or 11, 64-bit. Test packages for Linux (x64 and ARM64) and
   macOS (Apple silicon) exist too: see "On Linux and macOS" below.
-- The .NET 10 runtime, for the mods' code (FPS unlock is one). The
-  installer installs it when it's missing; without it the game runs, the
-  code mods don't.
+- The .NET 10 runtime (x64), for the mods' code (FPS unlock is one). It is
+  not in the package: install the ".NET Runtime 10" from Microsoft's .NET
+  download page (dotnet.microsoft.com). Without it the game runs at its own
+  30 frames a second and the code mods don't run.
 - For achievements: Steam running and signed in.
 
 ## Installing
@@ -168,7 +169,7 @@ Mac version):
 ## In a VR headset (Steam Frame and others)
 
 The Linux and Windows packages can play the game in a VR headset through
-OpenXR, with the mod Spira VR (docs/spira-vr.md): you look around with
+OpenXR, with the mod Spira VR (<https://github.com/yutamago/ffx-rust/blob/main/docs/spira-vr.md>): you look around with
 your head and play with a controller, and the menus are on a screen in
 front of you. It is made for Valve's Steam Frame (the Linux ARM64
 package) and works with any OpenXR runtime that has Vulkan (SteamVR,
@@ -213,6 +214,22 @@ Without Steam, or without `steam_api64.dll`, the game runs anyway, with
 no achievements (if the file is missing, a message says so). ffx-rust
 never resets your achievements or statistics.
 
+## What is on when you start
+
+- **FPS unlock** (a mod, on): the picture is drawn at your monitor's rate
+  while the game's world keeps its 30 steps a second. A frame counter
+  shows in the top right corner. **F8** opens the mod window: turn the
+  counter or the whole mod off there (changes apply at once).
+- **Game fixes** (on): corrections for defects of the original game, listed
+  at <https://github.com/yutamago/ffx-rust/blob/main/docs/fixes.md>. Turn
+  one off in the launcher (SETTING, Mod settings) or in the F8 window; it
+  applies from your next game.
+- **Spira VR** (off): see "In a VR headset".
+- **Settings.** With no `GameSetting.ini` yet, the first start writes your
+  system's language into it, so the game is not in Japanese, and the
+  game fills in the rest as the normal game does: a 1280x720 window,
+  low picture quality, sound on. Change them in the launcher's SETTING.
+
 ## What works and what doesn't yet
 
 ffx-rust is being finished. In the project's tests it plays the game's
@@ -222,23 +239,20 @@ the same pictures and results as the normal game. The PC menus (settings,
 save and load) are drawn by a different player for their animations and
 look very close to the normal game's, but not identical.
 
-Not yet, in this version:
+Not yet, or not checked, in this version:
 
-- **Speed.** Many scenes run far too slowly (a few frames per second),
-  because parts of the game still go through a slow stand-in that is
-  being replaced.
-- **Controls.** The keyboard, the mouse and controllers do not reach the
-  game yet. You can watch it start, but you can't play it. This is the next
-  thing being worked on.
-- **Sound** may crackle or drop out while the game runs slowly.
+- **Keyboard, mouse and controller.** They work in the project's tests,
+  which send the presses to the game's window. Nobody has reported
+  playing with real hardware yet. If a key or button does nothing, say so
+  in your report.
+- **Sound** has been checked muted and by comparing the output with the
+  original's; nobody has listened to a long session yet.
 - Some thin lines in the PC menus (the volume bars, a pop-up's frame)
   look slightly different.
 - **Full Screen** mode does not change your screen's resolution. The game
   stays in a window.
 - **Closing the window** ends the game straight away, without the usual
   question, and doesn't open the Steam launcher.
-- A game started outside the test tools can stop with an "error" message
-  while loading. This is known and being looked into.
 - Only FINAL FANTASY X. X-2 and Last Mission aren't part of it.
 - Mods for the normal game don't work in ffx-rust.
 

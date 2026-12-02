@@ -19,6 +19,9 @@ HERE = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("release_files", HERE / "release-files.py")
 rf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rf)
+bm_spec = importlib.util.spec_from_file_location("build_mods", HERE / "build-mods.py")
+bm = importlib.util.module_from_spec(bm_spec)
+bm_spec.loader.exec_module(bm)
 
 
 def fake_run(calls):
@@ -101,6 +104,49 @@ class DependencyNoticePrivacy(unittest.TestCase):
     def test_notice_hash_cannot_exempt_other_files(self):
         with self.assertRaises(argparse.ArgumentTypeError):
             rf.notice_hash(f"README.txt={hashlib.sha256(self.credit).hexdigest()}")
+
+
+class BundledMods(unittest.TestCase):
+    def test_the_game_fixes_ship_with_every_package(self):
+        # the launcher's and the F8 window's switches for the fixes are this mod's
+        need = rf.bundled_mod_files()
+        self.assertIn("mods/ffx-rust.fixes/mod.toml", need)
+        self.assertIn("mods/ffx-rust.fixes/settings.default.toml", need)
+
+    def test_the_code_mods_ship_their_assembly(self):
+        need = rf.bundled_mod_files()
+        self.assertIn("mods/yuta.fps-unlock/yuta.fps-unlock.dll", need)
+        self.assertIn("mods/yuta.fps-unlock/settings.default.toml", need)
+
+    def test_a_package_without_a_bundled_mod_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with (
+                mock.patch.object(rf, "package", return_value=set()),
+                mock.patch.object(rf, "bundled_mod_files", return_value=["mods/m/mod.toml"]),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(rf.check(root, False, []), 1)
+                self.assertIn("mods/m/mod.toml: missing", out.getvalue())
+                (root / "mods/m").mkdir(parents=True)
+                (root / "mods/m/mod.toml").write_text("id = 'm'")
+                self.assertEqual(rf.check(root, False, []), 0)
+
+    def test_a_mod_without_a_project_is_copied_as_it_is(self):
+        def fake_build(project, out):
+            pathlib.Path(out).mkdir(parents=True, exist_ok=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = pathlib.Path(tmp) / "stage"
+            with (
+                mock.patch.object(bm, "build", fake_build),
+                mock.patch.object(bm, "bundled", return_value=["ffx-rust.fixes"]),
+                mock.patch.object(bm.sys, "argv", ["build-mods.py", str(stage)]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                bm.main()
+            files = sorted(p.name for p in (stage / "mods/ffx-rust.fixes").iterdir())
+            self.assertEqual(files, ["mod.toml", "settings.default.toml"])
 
 
 if __name__ == "__main__":

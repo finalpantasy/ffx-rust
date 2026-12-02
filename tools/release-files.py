@@ -41,6 +41,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -86,6 +87,28 @@ MOD_FILE = re.compile(r"^mods/[a-z0-9][a-z0-9._-]*/(mod\.toml|settings\.default\
 def bundled(rel):
     """Whether `rel` is a file of a bundled mod."""
     return MOD_FILE.match(rel) is not None
+
+
+def bundled_mod_files():
+    """The files a package must hold for its bundled mods
+    (tools/release/bundled-mods.txt): each mod's manifest, the settings
+    defaults its source folder has and the assembly its manifest names. A
+    package without them starts, but the launcher and the F8 window miss
+    the mod (ffx-rust.fixes) or the mod does not run."""
+    lines = (REPO / "tools/release/bundled-mods.txt").read_text(encoding="utf-8").splitlines()
+    need = []
+    for folder in (l.strip() for l in lines if l.strip() and not l.lstrip().startswith("#")):
+        src = REPO / "mods" / folder
+        manifest = tomllib.loads((src / "mod.toml").read_text(encoding="utf-8"))
+        base = f"mods/{manifest.get('id') or folder}"
+        need.append(f"{base}/mod.toml")
+        if (src / "settings.default.toml").is_file():
+            need.append(f"{base}/settings.default.toml")
+        if manifest.get("assembly"):
+            need.append(f"{base}/{manifest['assembly']}")
+    return need
+
+
 # Steam's library by target (the Steamworks SDK's redistributable) and its notice
 STEAM_LIBRARY = {
     WINDOWS: "steam_api64.dll",
@@ -348,6 +371,9 @@ def check(root, dev, names, target=WINDOWS, steam=True, notice_hashes=()):
         problems += [f"{rel}: {p}" for p in sorted(found)]
     for need in sorted(allowed - present - DEV_ONLY):
         problems.append(f"{need}: missing")
+    for need in bundled_mod_files():
+        if need not in present:
+            problems.append(f"{need}: missing (a bundled mod's file, tools/release/bundled-mods.txt)")
     if dev:
         for need in sorted(DEV_ONLY - present):
             problems.append(f"{need}: missing (a --dev package carries Unicorn's licence)")

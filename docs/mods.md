@@ -286,7 +286,8 @@ public sealed class FpsUnlock : Mod {
 - `modding/`: the SDK, built by `tools/build-mods.py` (`dotnet build -c
   Release`, deterministic, no PDBs, build paths mapped to `/ffx-rust`).
 - `mods/<id>/`: the bundled mods (`tools/release/bundled-mods.txt`, folders
-  under `mods/`), built the same way, without a copy of the SDK.
+  under `mods/`), built the same way, without a copy of the SDK. A folder
+  with no project (`ffx-rust.fixes`) is copied as it is.
 
 The .NET runtime is not in the package: the installer provides it.
 
