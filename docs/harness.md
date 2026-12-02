@@ -2684,6 +2684,36 @@ home `DIR/<step>/home` (default DIR `~/ffx-work/saves-roundtrip/<time>`):
   `saves-read-<n>.bmp`) and, for `ffx-rust.exe`, its `ffx-rust.log` are in
   `DIR/<step>/`.
 
+## Replays on Windows
+
+The replay scripts (`tools/replays/run-all.sh`, `tools/scene-gate*.sh`,
+`tools/run-game.sh`) also run natively from Git Bash, against Windows paths,
+with no WSL:
+
+```bash
+. tools/windows-env.sh          # FFX_BASH, FFX_PYTHON, the wslpath shim (tools/windows/wslpath, cygpath)
+export FFX_GAME_DIR='F:\Steam\steamapps\common\FINAL FANTASY FFX&FFX-2 HD Remaster'
+export FFX_INSTANCES_DIR=/f/ffx-replays/instances   # on the game's drive: the instances are hard links
+export FFX_HARNESS_DIR=... FFX_GAME_SLOT_DIR=...    # the harness's own folders (default ~/ffx-work/...)
+export FFX_SNAP_DIR='A:\ffx-replays\snap'           # Windows form: run folders (default %TEMP%\ffx-snap)
+export FFX_REPLAY_SHOTS=... FFX_REPLAY_SHOTS_EXTRA=... FFX_REPLAY_AUDIO=... FFX_CAPTURES=...  # the recordings
+export FFX_NO_BUILD=1 FFX_HOOK_DLL=... FFX_HOST_EXE=... FFX_LAUNCH_EXE=... FFX_REPLAY_BIN=...  # prebuilt binaries
+FFX_REPLAY_SERIAL=1 tools/replays/run-all.sh [--record] <replay>...
+```
+
+Every variable has the old WSL path as its default, so nothing changes
+there. `ffx-harness` on Windows runs `run-game.sh` with `FFX_BASH`, takes the
+Documents folder and `windows_path` from Windows directly (no `wslpath`), and
+its game slots use the same file locks. The 32-bit `dinput8.dll` is built with
+`cargo build --release --target i686-pc-windows-msvc -p ffx-dinput8` (add
+`--no-default-features` for a hook without the Unicorn overlay runner, which
+is enough for `original` recordings) and `ffx-launch.exe` and `ffx-rust.exe`
+with the plain x86_64 MSVC target, so the paths above point into
+`target/<triple>/release` or `target/release`. A game started from a script
+opens its window on whatever desktop the script runs on: start the whole
+script on a hidden desktop (`CreateDesktopW`, never switched to) when no
+window may show.
+
 ## Tests
 
 `crates/ffx-harness` launches the game (`Game::launch`, background mode)
