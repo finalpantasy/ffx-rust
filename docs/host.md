@@ -1121,6 +1121,21 @@ ported-to-ported calls on a fast executor with the switch on and on a
 through the chain with the switch on. `bench_call_and_memory_paths` (ignored)
 has a `direct_*` arm for ns per call.
 
+Measured (2026-12-02): edge counts over a 10 s window at slot 29 (map 18):
+the main thread makes about 78,000 port-to-port calls a flip and the render
+thread about 36,000; the top edges are the `PMatrix4_*` helpers called from
+`PMeshInstance_computeJointMatrix` and `PRendererBase_generateN...`
+(Rotate3 9.5k, TransformPoint3 3.7k, Copy 3.5k, MulThis 3.3k, FromAxes 3.2k a
+flip) and `Phyre_Vec3Min`/`Max` from `PBounds_transformBox` (2.9k each).
+In-game A/B at slot 29, four interleaved off/on runs each (`--quiet`, 10 s
+window, Vulkan): main_busy 10.45 ms off (range 9.69 to 11.09) against 11.38 ms
+on (10.40 to 12.97); render_busy 18.5 ms off (16.6 to 19.3) against 19.8 ms on
+(18.4 to 23.8). The on runs are not faster; the spread between runs of one arm
+(1.4 ms main) is as large as the gap, so this resolves no gain, and the
+switch stays off by default. The 2.6 ms a flip of dispatch is mostly the
+spot, counter and unwind work that the direct path keeps, not the lookup it
+removes.
+
 `edgeprof` (harness command, `FFX_HOST_EDGE_PROF=1` or `edgeprof on`) counts
 calls per edge (caller, callee, thread) so the hottest port-to-port edges can
 be picked for typed direct calls.
