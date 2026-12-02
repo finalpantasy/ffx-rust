@@ -344,10 +344,7 @@ mod tests {
         game_at(&game);
         // (Windows finds `SteamApps` as `steamapps`: the same folder)
         let same = |found: Option<PathBuf>| {
-            found.is_some_and(|p| {
-                std::fs::canonicalize(&p).ok() == std::fs::canonicalize(&game).ok()
-                    && p.join("FFX.exe").is_file()
-            })
+            found.is_some_and(|p| crate::files::same_file(&p, &game) && p.join("FFX.exe").is_file())
         };
         assert!(same(steam_install(&root)), "{:?}", steam_install(&root));
         assert!(same(find_game(
