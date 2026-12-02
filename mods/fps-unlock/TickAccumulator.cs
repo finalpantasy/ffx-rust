@@ -68,7 +68,7 @@ public sealed class TickAccumulator {
         double whole = Math.Floor(due + Slack);
         if (whole >= maxTicks) {
             // Too much for one frame: run the most allowed and keep only the part of a tick.
-            Dropped += Math.Max(0, Math.Floor(due) - maxTicks);
+            Dropped += Math.Max(0, whole - maxTicks);
             if (!double.IsFinite(Dropped)) Dropped = 0;
             Carry = Math.Max(0, due - Math.Floor(due)) / rate;
             if (Carry * rate >= 1 - Slack) Carry = 0;

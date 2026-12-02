@@ -15,6 +15,8 @@
 /app/src-tauri/gen/
 __pycache__/
 /.claude/worktrees/
+/tools/fps-unlock-tests/bin/
+/tools/fps-unlock-tests/obj/
 # the mods' .NET builds (mods/*/bin, obj)
 mods/**/bin/
 mods/**/obj/
