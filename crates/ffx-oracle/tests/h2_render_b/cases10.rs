@@ -8,7 +8,8 @@ use ffx_prender::h2_more10::bridge as h10;
 /// The skeleton bounds: the bounds object (none now and then), the
 /// mesh's bone count (0 to 3, junk in bit 31) and bone boxes (or none),
 /// its joint count, the allocation (failing now and then), the boxes'
-/// joint indices, the vector helpers' results (pool vectors).
+/// joint indices. The box transform and the vector helpers are the
+/// game's own code in the original and run for real.
 fn prep_skeleton_bounds(e: &mut Env, rng: &mut Rng, a: &mut [u32]) {
     let this = e.pool + POOL_PTRS;
     a[0] = this;
@@ -33,17 +34,13 @@ fn prep_skeleton_bounds(e: &mut Env, rng: &mut Rng, a: &mut [u32]) {
     }
     let block = if rng.chance(8) { 0 } else { e.ptr(rng) };
     e.set_ret(0x0042_fb80, block);
-    for sym in [0x004f_8580, 0x004f_84f0] {
-        let v = e.ptr(rng);
-        e.set_ret(sym, v);
-    }
 }
 
 /// The box transform: `lo`, `hi`, the outputs and the matrix in the
-/// pool (floats from the pool's random words, quiet); the point
-/// transform and the vector helpers as stand-ins that log their words
-/// (out of the pool's pointer range) and return their out pointer, so
-/// that the pairing of the eight corners shows.
+/// pool (floats from the pool's random words, quiet). The original runs
+/// its real callees (the point transform and the vector helpers), so the
+/// port's register arithmetic is compared with them end to end, the
+/// pairing of the eight corners included.
 fn prep_box(e: &mut Env, rng: &mut Rng, a: &mut [u32]) {
     let base = e.pool + 4 * rng.below(0x300);
     for (k, arg) in a.iter_mut().take(5).enumerate() {
@@ -56,37 +53,6 @@ fn prep_box(e: &mut Env, rng: &mut Rng, a: &mut [u32]) {
             let v = (rng.below(20_000) as f32 - 10_000.0) / 7.0;
             e.w32(base + 4 * k, v.to_bits());
         }
-    }
-    let log = e.pool + POOL_PTRS + 0x1800;
-    e.w32(log, 0);
-    for sym in [0x004c_9eb0u32, 0x004f_8580, 0x004f_84f0] {
-        let words: u8 = if sym == 0x004c_9eb0 { 2 } else { 3 };
-        e.custom(sym, |_| {
-            let mut c = vec![0xa1];
-            c.extend(log.to_le_bytes()); // mov eax, [n]
-            c.extend([0xc1, 0xe0, 0x04]); // shl eax, 4
-            c.push(0x05);
-            c.extend((log + 0x10).to_le_bytes()); // add eax, log + 0x10
-            if words == 2 {
-                c.extend([0x89, 0x08]); // mov [eax], ecx (the thiscall only)
-            }
-            for i in 0..words {
-                c.extend([0x8b, 0x54, 0x24, 4 + 4 * i]); // mov edx, [esp+4+4i]
-                c.extend([0x89, 0x50, 4 + 4 * i]); // mov [eax+4+4i], edx
-            }
-            c.extend([0xff, 0x05]);
-            c.extend(log.to_le_bytes()); // inc dword [n]
-            // the helpers return their out pointer; the point transform its
-            // input (so that the first corner is of like size)
-            let ret_arg = if words == 2 { 0x08 } else { 0x04 };
-            c.extend([0x8b, 0x44, 0x24, ret_arg]); // mov eax, [esp+ret_arg]
-            if words == 2 {
-                c.extend([0xc2, 0x08, 0x00]); // thiscall: ret 8
-            } else {
-                c.push(0xc3);
-            }
-            c
-        });
     }
 }
 
@@ -140,11 +106,10 @@ pub static CASES: &[Case] = &[
         callees: &[],
         prep: prep_box,
         port: |g, a| {
-            let frame = g.frame();
-            h10::transform_box(g, a[0], a[1], a[2], a[3], a[4], frame);
+            h10::transform_box(g, a[0], a[1], a[2], a[3], a[4]);
             0
         },
-        frame: 0x130,
+        frame: 0,
         gap: 0,
         writes: &[],
     },
@@ -157,11 +122,10 @@ pub static CASES: &[Case] = &[
         callees: &[],
         prep: prep_box,
         port: |g, a| {
-            let frame = g.frame();
-            h10::transform_box(g, a[0], a[1], a[2], a[3], a[4], frame);
+            h10::transform_box(g, a[0], a[1], a[2], a[3], a[4]);
             0
         },
-        frame: 0x130,
+        frame: 0,
         gap: 0,
         writes: &[],
     },
@@ -174,9 +138,6 @@ pub static CASES: &[Case] = &[
         callees: &[
             (0x0042_fb80, 2, 0, false),
             (0x004f_6f70, 1, 1, true),
-            (0x004f_63d0, 5, 0, false),
-            (0x004f_8580, 3, 0, false),
-            (0x004f_84f0, 3, 0, false),
             (0x0050_0bd0, 2, 2, true),
             (0x0042_fb20, 1, 0, false),
         ],

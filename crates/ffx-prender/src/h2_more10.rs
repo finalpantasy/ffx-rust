@@ -10,16 +10,10 @@ use crate::descriptor::PHYRE_FREE;
 /// `updateBoundsFromSkeleton`'s callees and constants.
 const MALLOC_ALIGNED: u32 = 0x0042_fb80;
 const JOINTS_FROM_IDENTITY: u32 = 0x004f_6f70;
-const TRANSFORM_BOX: u32 = 0x004f_63d0;
-const VEC3_MIN: u32 = 0x004f_8580;
-const VEC3_MAX: u32 = 0x004f_84f0;
 const SET_MIN_AND_MAX: u32 = 0x0050_0bd0;
 /// The bounds' starting minimum (`FLT_MAX`) and maximum (`-FLT_MAX`).
 const START_MIN: u32 = 0x00b1_7504;
 const START_MAX: u32 = 0x00b1_f2d0;
-/// `PMatrix4::transformPoint3(this; out, in)` (thiscall), the box's
-/// first corner.
-const TRANSFORM3: u32 = 0x004c_9eb0;
 
 /// A float word through the FPU (`fld`/`fstp`: a signalling NaN comes
 /// out quiet).
@@ -37,19 +31,81 @@ fn sum(a: [u32; 3], b: [u32; 3]) -> [u32; 3] {
     [add(a[0], b[0]), add(a[1], b[1]), add(a[2], b[2])]
 }
 
-/// A vector helper `f(out; a, b)` (cdecl): its result pointer.
-fn pair(h: &mut impl Host, f: u32, out: u32, a: u32, b: u32) -> u32 {
-    h.call_sym(f, Conv::Cdecl, &[out, a, b])
+/// `fld`/`fstp` of a float's three lanes.
+fn fpu3(v: [u32; 3]) -> [u32; 3] {
+    v.map(fpu)
+}
+
+/// `fstp dword` of `a * b` (`f32` bits).
+fn prod(a: u32, b: u32) -> u32 {
+    x87::store(x87::mul(x87::load(a), x87::load(b)))
+}
+
+/// The point `v` through the 4x4 matrix `m` as `0x004c9eb0` computes it:
+/// each coordinate `(v0 * m[c] + v1 * m[4 + c]) + v2 * m[8 + c]` with
+/// every product and partial sum stored as `f32` (the rotation, summed
+/// from the last product backwards), then the translation `m[12 + c]`
+/// added. Lanes quiet, as the box transform reads them back.
+fn transform_point(m: &[u32; 16], v: [u32; 3]) -> [u32; 3] {
+    let v = fpu3(v);
+    std::array::from_fn(|c| {
+        let rot = add(
+            prod(v[2], m[8 + c]),
+            add(prod(v[1], m[4 + c]), prod(v[0], m[c])),
+        );
+        fpu(add(m[12 + c], rot))
+    })
+}
+
+/// `0x004f84f0`/`0x004f8580`'s lanes: `a` unless `b` wins (`b` for an
+/// unordered pair); the maximum (`max`) or the minimum.
+fn select3(a: [u32; 3], b: [u32; 3], max: bool) -> [u32; 3] {
+    std::array::from_fn(|k| {
+        let (x, y) = (x87::load(a[k]), x87::load(b[k]));
+        let a_wins = if max { y < x } else { y > x };
+        x87::store(if a_wins { x } else { y })
+    })
+}
+
+/// The box `lo`..`hi` through the matrix `m` (`0x004f63d0`): the axes
+/// `m.row(k) * hi[k]`, the corner `m * lo`, the seven other corners as
+/// `f32`-rounded sums, and the minimum and maximum of the eight in the
+/// original's pairing (the pairing decides which of two unordered
+/// lanes survives). Returns `(minimum, maximum)`.
+#[must_use]
+pub fn box_extent(m: &[u32; 16], lo: [u32; 3], hi: [u32; 3]) -> ([u32; 3], [u32; 3]) {
+    let hi = fpu3(hi);
+    let axes: [[u32; 3]; 3] = std::array::from_fn(|k| {
+        let s = x87::load(hi[k]);
+        std::array::from_fn(|j| x87::store(x87::mul(x87::load(m[4 * k + j]), s)))
+    });
+    let p = transform_point(m, lo);
+    let [c0, c1, c2] = axes;
+    let q0 = sum(p, c0);
+    let q1 = sum(p, c1);
+    let q01 = sum(q0, c1);
+    let q2 = sum(p, c2);
+    let q02 = sum(q0, c2);
+    let q12 = sum(q1, c2);
+    let q012 = sum(q01, c2);
+    let pick = |max: bool| {
+        let r3 = select3(select3(q2, q02, max), select3(q12, q012, max), max);
+        let r6 = select3(select3(p, q0, max), select3(q1, q01, max), max);
+        fpu3(select3(r6, r3, max))
+    };
+    (pick(false), pick(true))
 }
 
 pub mod bridge {
     //! The originals over game memory.
 
+    use super::box_extent;
     use super::{
         Conv, Host, JOINTS_FROM_IDENTITY, MALLOC_ALIGNED, PHYRE_FREE, SET_MIN_AND_MAX, START_MAX,
-        START_MIN, TRANSFORM_BOX, TRANSFORM3, VEC3_MAX, VEC3_MIN, fpu, pair, sum, x87,
+        START_MIN, fpu, x87,
     };
     use super::{DEPTH_ZERO_ONE, FROM_3X4, MATRIX_COPY, MULTIPLY, TO_WORLD_3X4};
+    use crate::h2_more2::bridge::vec3_select;
 
     /// The bytes of `updateBoundsFromSkeleton`'s frame below its
     /// exception registration (`ebp - 0xac` up to `ebp - 0xc`).
@@ -126,17 +182,13 @@ pub mod bridge {
                 for (k, off) in [0x6c, 0x68, 0x64].into_iter().enumerate() {
                     h.write(local(off), fpu(min[k]));
                 }
-                h.call_sym(
-                    TRANSFORM_BOX,
-                    Conv::Cdecl,
-                    &[local(0x6c), local(0x54), local(0x7c), local(0x8c), m],
-                );
-                let lo = pair(h, VEC3_MIN, local(0x9c), local(0x44), local(0x7c));
+                transform_box(h, local(0x6c), local(0x54), local(0x7c), local(0x8c), m);
+                let lo = vec3_select(h, local(0x9c), local(0x44), local(0x7c), false);
                 for (k, off) in [0x44, 0x40, 0x3c].into_iter().enumerate() {
                     let w: u32 = h.read(lo + 4 * k as u32);
                     h.write(local(off), fpu(w));
                 }
-                let hi = pair(h, VEC3_MAX, local(0xac), local(0x2c), local(0x8c));
+                let hi = vec3_select(h, local(0xac), local(0x2c), local(0x8c), true);
                 for (k, off) in [0x2c, 0x28, 0x24].into_iter().enumerate() {
                     let w: u32 = h.read(hi + 4 * k as u32);
                     h.write(local(off), fpu(w));
@@ -156,102 +208,21 @@ pub mod bridge {
         result
     }
 
-    /// The bytes of the box transform's frame (`ebp - 0x130` up to
-    /// `ebp`).
-    pub const BOX_FRAME: u32 = 0x130;
-
     /// `transformBox(lo, hi, out_lo, out_hi, m)` (`0x004f63d0`, and its
-    /// copy `0x004ffe40`; cdecl): the box `lo`..`hi` through matrix `m`:
-    /// the axes `m.row(k) * hi[k]` (each `hi[k]` through the FPU, by way
-    /// of the original's argument slot), the corner `m * lo`
-    /// (`transformPoint3`), the other seven corners as sums of the corner
-    /// and the axes (each sum rounded to `f32` and stored before it is
-    /// used again, as the original does), then `out_lo` = the minimum
-    /// and `out_hi` = the maximum of the eight by the vector helpers, in
-    /// the original's pairing. All in the frame at the original's slots;
-    /// `frame` is its `ebp - 0x130`.
-    #[allow(clippy::too_many_lines, clippy::similar_names)]
-    pub fn transform_box(
-        h: &mut impl Host,
-        lo: u32,
-        hi: u32,
-        out_lo: u32,
-        out_hi: u32,
-        m: u32,
-        frame: u32,
-    ) {
-        let local = |off: u32| frame + 0x130 - off;
-        // the axes: row k of m times hi[k] at ebp-0x20, -0x30, -0x40
-        let mut axes = [[0u32; 3]; 3];
-        for (k, slot) in [(0u32, 0x20u32), (1, 0x30), (2, 0x40)] {
-            let s = x87::load(fpu(h.read(hi + 4 * k)));
-            for j in 0..3u32 {
-                let mw = x87::load(h.read(m + 0x10 * k + 4 * j));
-                let c = x87::store(x87::mul(mw, s));
-                axes[k as usize][j as usize] = c;
-                h.write(local(slot - 4 * j), c);
-            }
-        }
-        // the raw words the original parks at ebp-0x10..-0x4 (row 2's
-        // left last)
-        for j in 0..4u32 {
-            let w: u32 = h.read(m + 0x20 + 4 * j);
-            h.write(local(0x10 - 4 * j), w);
-        }
-        // the first corner: m * lo
-        for j in 0..3u32 {
-            let w: u32 = h.read(lo + 4 * j);
-            h.write(local(0x60 - 4 * j), fpu(w));
-        }
-        let r = h.call_sym(TRANSFORM3, Conv::Thiscall(m), &[local(0x70), local(0x60)]);
-        let mut p = [0u32; 3];
-        for (j, v) in (0u32..).zip(p.iter_mut()) {
-            *v = fpu(h.read(r + 4 * j));
-            h.write(local(0x50 - 4 * j), *v);
-        }
-        let [c0, c1, c2] = axes;
-        let q0 = sum(p, c0);
-        let q1 = sum(p, c1);
-        let q01 = sum(q0, c1);
-        let q2 = sum(p, c2);
-        let q02 = sum(q0, c2);
-        let q12 = sum(q1, c2);
-        let q012 = sum(q01, c2);
-        for (slot, v) in [
-            (0x10, q0),
-            (0x20, q1),
-            (0x30, q01),
-            (0x60, q2),
-            (0x70, q02),
-            (0x80, q12),
-            (0x40, q012),
-        ] {
-            for (j, w) in (0u32..).zip(v) {
-                h.write(local(slot - 4 * j), w);
-            }
-        }
-        let r1 = pair(h, VEC3_MIN, local(0xe0), local(0x80), local(0x40));
-        let r2 = pair(h, VEC3_MIN, local(0xc0), local(0x60), local(0x70));
-        let r3 = pair(h, VEC3_MIN, local(0x120), r2, r1);
-        let r4 = pair(h, VEC3_MIN, local(0x100), local(0x20), local(0x30));
-        let r5 = pair(h, VEC3_MIN, local(0x90), local(0x50), local(0x10));
-        let r6 = pair(h, VEC3_MIN, local(0xb0), r5, r4);
-        let r7 = pair(h, VEC3_MIN, local(0xa0), r6, r3);
-        for j in 0..3u32 {
-            let w: u32 = h.read(r7 + 4 * j);
-            h.write(out_lo + 4 * j, fpu(w));
-        }
-        let m1 = pair(h, VEC3_MAX, local(0xa0), local(0x80), local(0x40));
-        let m2 = pair(h, VEC3_MAX, local(0xb0), local(0x60), local(0x70));
-        let m3 = pair(h, VEC3_MAX, local(0x90), m2, m1);
-        let m4 = pair(h, VEC3_MAX, local(0xd0), local(0x20), local(0x30));
-        let m5 = pair(h, VEC3_MAX, local(0xf0), local(0x50), local(0x10));
-        let m6 = pair(h, VEC3_MAX, local(0x110), m5, m4);
-        let m7 = pair(h, VEC3_MAX, local(0x130), m6, m3);
-        for j in 0..3u32 {
-            let w: u32 = h.read(m7 + 4 * j);
-            h.write(out_hi + 4 * j, fpu(w));
-        }
+    /// copy `0x004ffe40`; cdecl): the box `lo`..`hi` through matrix `m`,
+    /// `out_lo` = the minimum and `out_hi` = the maximum of the eight
+    /// corners ([`box_extent`]). The original called `transformPoint3` and
+    /// the vector minimum and maximum (fifteen calls) with its operands
+    /// parked in its frame; here they are computed in registers: the
+    /// frame is the original's own and nothing reads it after the
+    /// return (the callees in between were the game's pure helpers, which
+    /// a port's caller can not tell from these). The inputs are all read
+    /// before either output is written, as in the original.
+    pub fn transform_box(h: &mut impl Host, lo: u32, hi: u32, out_lo: u32, out_hi: u32, m: u32) {
+        let mm: [u32; 16] = h.read(m);
+        let (min, max) = box_extent(&mm, h.read(lo), h.read(hi));
+        h.write(out_lo, min);
+        h.write(out_hi, max);
     }
 
     /// The bytes of the scene key initialize's frame (`ebp - 0x94` up to
