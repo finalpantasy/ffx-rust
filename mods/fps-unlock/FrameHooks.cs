@@ -54,6 +54,7 @@ internal sealed unsafe class FrameHooks {
     private readonly ModContext _log;
     private readonly Func<FrameSettings> _settings;
     private readonly FrameDirector _director = new();
+    private readonly PcMenuInputEdges _pcMenuInputEdges = new();
     private readonly ScaleGuard _guard;
     private readonly CameraHistory _camera = new();
     private readonly EffectRecorder _effects = new();
@@ -190,6 +191,8 @@ internal sealed unsafe class FrameHooks {
         Hook(ctx.Hook(OtDraw, MainLoop, h_ot_draw), "op_ot_draw");
         Hook(ctx.Hook(MainLoop, h_main_loop), "Sg_MainLoop");
         Hook(ctx.Hook(FrameSync, h_frame_sync), "Sg_FrameSync");
+        Hook(ctx.Hook(0x006ef320, h_pc_menu_input_poll), "SaveData_PollRepeatInput");
+        Hook(ctx.Hook(0x00630cf0, h_pc_menu_input_press), "inputIsPressButton (save/load scope)");
         Hook(ctx.Hook(ControlMain, h_control_main), "Sg_ControlMain");
         Hook(ctx.Hook(EffectProcess, h_effect_process), "MsEffectProcess");
         Hook(ctx.Hook(CameraProcess, h_camera_process), "MsCameraProcess");
@@ -232,6 +235,7 @@ internal sealed unsafe class FrameHooks {
 
     private void Fail(string where, string why) {
         if (Interlocked.Exchange(ref _failed, 1) != 0) return;
+        if (OnGameThread) _pcMenuInputEdges.Reset();
         _log.Error($"{where} failed; the mod passes everything through to the game from now on: {why}");
         Status = $"stopped: {where} failed (see the log)";
         try {
@@ -392,6 +396,36 @@ internal sealed unsafe class FrameHooks {
         }
         ApplyMute(_frame.Kind != FrameKind.Vanilla && _frame.Mute);
         Status = _frame.Kind == FrameKind.Vanilla ? "off: the game's own timing" : "running";
+        _pcMenuInputEdges.Observe(Ffx.U32(0x00ce72e8), Ffx.U32(0x0133c930) != 0,
+            s.Enabled && _frame.Kind != FrameKind.Vanilla, _frame.Kind == FrameKind.Repeat,
+            Ffx.U32(0x00ccb170), Ffx.U32(0x00ccb174));
+    }
+
+    private void h_pc_menu_input_poll(ref Call call) {
+        if (!OnGameThread) {
+            call.Next();
+            return;
+        }
+        bool enabled = !Failed && _settings().Enabled;
+        bool scoped = _pcMenuInputEdges.BeginPoll(Ffx.U32(0x00ce72e8), Ffx.U32(0x0133c930) != 0, enabled);
+        try {
+            call.Next();
+        }
+        finally {
+            if (scoped) _pcMenuInputEdges.EndPoll(Ffx.U32(0x00ce72e8), Ffx.U32(0x0133c930) != 0,
+                !Failed && _settings().Enabled);
+        }
+    }
+
+    private void h_pc_menu_input_press(ref Call call) {
+        call.Next();
+        if (!OnGameThread || !_pcMenuInputEdges.InPoll || call.Caller != 0x006ef320 || call.Words < 1) return;
+        // The cdecl wrapper's first stack word is its mask. Preserve the
+        // complete original result unless a saved edge changes false to true.
+        bool native = (call.Eax & 0xff) != 0;
+        bool result = _pcMenuInputEdges.Press(Ffx.U32(0x00ce72e8), Ffx.U32(0x0133c930) != 0,
+            !Failed && _settings().Enabled, call.Arg(0), native);
+        if (!native && result) call.Eax = 1;
     }
 
     /// <summary>Why the time scale stays ×1 now, or null. Calls into the game (<c>Sg_CanSpeedUp</c> and the booster's checks), so only when the scale is not 1.</summary>
