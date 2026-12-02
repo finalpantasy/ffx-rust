@@ -186,6 +186,21 @@ fn launcher_path(options: &Options) -> PathBuf {
         .unwrap_or_else(|| options.repo.join("tools/run-game.sh"))
 }
 
+/// The command that runs `launcher`. On Windows a shell script is run by
+/// `FFX_BASH` (default `bash`; Git Bash's, since `bash` alone may be WSL's):
+/// the replays run from Git Bash against Windows paths (docs/harness.md,
+/// "Replays on Windows").
+fn launcher_command(launcher: &Path) -> Command {
+    if cfg!(windows) && launcher.extension().is_some_and(|e| e == "sh") {
+        let bash = std::env::var_os("FFX_BASH").unwrap_or_else(|| "bash".into());
+        let mut cmd = Command::new(bash);
+        cmd.arg(launcher);
+        cmd
+    } else {
+        Command::new(launcher)
+    }
+}
+
 /// The first slot's harness port (`FFX_HARNESS_PORT`, default 27100); slot
 /// `n` listens on this + `n`.
 #[must_use]
@@ -374,6 +389,14 @@ pub fn user_documents() -> Result<PathBuf> {
         ])
         .output()?;
     let windows = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if cfg!(windows) {
+        // A native Windows build (Git Bash): the path is the Windows one.
+        return if windows.is_empty() {
+            Err(Error::Launch("cannot find the Documents folder".into()))
+        } else {
+            Ok(PathBuf::from(windows))
+        };
+    }
     let out = Command::new("wslpath").arg(&windows).output()?;
     if !out.status.success() || windows.is_empty() {
         return Err(Error::Launch("cannot find the Documents folder".into()));
@@ -615,6 +638,12 @@ fn test_display(settings: &Path) -> Result<()> {
 /// # Errors
 /// Fails when `wslpath` does.
 pub fn windows_path(path: &Path) -> Result<String> {
+    if cfg!(windows) {
+        // A native Windows build (Git Bash): already a Windows path.
+        let text = path.display().to_string();
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        return Ok(text.replace('/', "\\"));
+    }
     let out = Command::new("wslpath").arg("-w").arg(path).output()?;
     if !out.status.success() {
         return Err(Error::Launch(format!(
@@ -646,7 +675,7 @@ impl Game {
             .unwrap_or_else(|| base_port().saturating_add(u16::try_from(number).unwrap_or(0)));
         Self::end_orphan(port)?;
         let launcher = launcher_path(options);
-        let mut cmd = Command::new(&launcher);
+        let mut cmd = launcher_command(&launcher);
         cmd.arg("--instance").arg(number.to_string());
         cmd.arg("--harness").arg(port.to_string());
         for dir in &options.mods {

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# wslpath for Git Bash (tools/windows-env.sh puts this folder on PATH): the
+# scripts' `wslpath [-w|-u] PATH` through cygpath, so they run against
+# Windows paths. WSL has its own wslpath; this one is never on its PATH.
+mode=u
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -w) mode=w ;;
+        -u) mode=u ;;
+        -a|-m) ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+    shift
+done
+exec cygpath -"$mode" -- "$1"
