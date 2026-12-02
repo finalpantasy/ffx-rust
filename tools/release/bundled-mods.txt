@@ -3,5 +3,6 @@
 # tools/build-mods.py builds each into the package's mods/<id> (a folder with
 # no .csproj, such as ffx-rust.fixes, is copied: its mod.toml and settings).
 ffx-rust.fixes
+ffx-rust.restored
 fps-unlock
 spira-vr

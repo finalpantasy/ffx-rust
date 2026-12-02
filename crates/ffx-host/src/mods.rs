@@ -392,7 +392,8 @@ pub struct Loaded {
 
 impl Loaded {
     /// Whether a mod other than the built-in game fixes
-    /// ([`crate::fixes::MOD_ID`]) runs. The fixes mod ships in every
+    /// ([`crate::fixes::MOD_ID`]) and the restored content switches
+    /// ([`crate::restored::MOD_ID`], no code) runs. The fixes mod ships in every
     /// package and runs in every player's run, so "a mod runs" for the
     /// overlay and the .NET side means this, not `!mods.is_empty()`.
     #[must_use]
@@ -404,7 +405,8 @@ impl Loaded {
 /// Whether `mods` holds a mod other than the game fixes.
 #[must_use]
 pub fn runs_other_mods(mods: &[Mod]) -> bool {
-    mods.iter().any(|m| m.id != crate::fixes::MOD_ID)
+    mods.iter()
+        .any(|m| m.id != crate::fixes::MOD_ID && m.id != crate::restored::MOD_ID)
 }
 
 /// Finds and selects the mods ([`discover`], [`Config::read`],

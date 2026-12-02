@@ -262,6 +262,9 @@ fn run() -> ExitCode {
     // the game fixes (docs/fixes.md): on in a player's run whatever mods
     // run; off in the harness and replays unless FFX_FIXES says
     ffx_host::fixes::load(&mod_roots, settings.as_deref(), player_run);
+    // restored content (docs/restored-content.md): off unless the player
+    // turned it on (or FFX_RESTORED names it)
+    ffx_host::restored::load(&mod_roots, settings.as_deref(), player_run);
     let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
     // VR's world/UI split (crate::gfx::split): its hooks when a mod asked
     // for VR in its Load or FFX_XR=split

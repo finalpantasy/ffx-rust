@@ -71,6 +71,7 @@ pub mod ports;
 pub mod replay;
 pub mod report;
 pub mod requests;
+pub mod restored;
 pub mod rsrc;
 pub mod sample;
 pub mod stacks;
