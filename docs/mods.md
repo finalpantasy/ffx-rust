@@ -335,8 +335,10 @@ Mods, GitHub and GitLab (survey of 2026-12-02).
    `ffx-rust.log` says what it replaced: `mods: <n> game files replaced`,
    then `mods: <path> from <mod>` for each file the game opens.
 2. **Two mods with the same file.** The one that loads later wins and the
-   log says so. Mods load in the order of `mods.toml`, then by id; the
-   loose files in `data/mods` are the mod `loose-files`.
+   log says so. Mods load in the order of `mods.toml`, then the loose
+   files of `data/mods` (the mod `loose-files`), then the other mods by id:
+   a mod folder of its own wins over loose files unless `mods.toml`
+   orders it otherwise.
 3. **To turn them off.** Uncheck "Loose game files" in the launcher or the
    F8 window, or start with `FFX_NO_MODS=1`. Removing the files does the
    same.
@@ -348,6 +350,22 @@ Mods, GitHub and GitLab (survey of 2026-12-02).
 
 With none of these folders present nothing changes: no hook is installed
 and the game reads only its own archive.
+
+### ffgriever's loader settings
+
+The loader's own settings are in `config/ff10-file-loader.ini` beside its
+DLL (read from its public source, 2026-12-02; `hook.ini` belongs to the
+module loader that hosts it). What each means in ffx-rust:
+
+| Setting | In the loader | In ffx-rust |
+|---|---|---|
+| `[Paths]` (any keys) | folders searched in order for a file, the first that has it wins; relative ones from the game folder; default `data/mods` | `data/mods` is always read. Other folders: put each in `mods/<name>/` beside ffx-rust. Order is `mods.toml`'s; the loose files of `data/mods` load first, so a mod folder of its own wins over them |
+| `[Logging] logAccess` | logs each file read from a folder or from the VBF | `ffx-rust.log` always names each replaced file (`mods: <path> from <mod>`). `FFX_HOOK_LOG_OPENS` is the 32-bit hook's |
+| `[General] allowNoVbf` | removes the check that `FFX_Data.vbf` exists, so the game starts from unpacked files alone | Not supported: ffx-rust reads the archive for every file a mod does not replace |
+
+The loader matches a path with the file system, so case does not matter on
+Windows. ffx-rust lowers ASCII case and turns `\` into `/` in both the mod's
+path and the game's, so a folder written `FFX_Data\GameData` matches.
 
 ### Cheat Engine
 

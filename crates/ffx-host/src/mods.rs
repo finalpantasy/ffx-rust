@@ -293,10 +293,14 @@ pub fn select(found: &[Mod], config: &Config, selection: &Selection) -> Vec<Mod>
                 .filter_map(|id| by_id(id))
                 .filter(|m| !off(m))
                 .collect();
-            for m in found {
-                let listed = config.order.contains(&m.id);
-                if !listed && !off(m) && m.default_on() {
-                    out.push(m.clone());
+            // loose game files (the external file loader's folder) load
+            // first, so a mod folder of its own wins over them
+            for loose in [true, false] {
+                for m in found.iter().filter(|m| m.loose == loose) {
+                    let listed = config.order.contains(&m.id);
+                    if !listed && !off(m) && m.default_on() {
+                        out.push(m.clone());
+                    }
                 }
             }
             out
@@ -880,6 +884,34 @@ mod tests {
         );
         // no readme, no manifest, no dll, no efl/x2, nothing under notes/
         assert_eq!(index.len(), 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_mod_folder_wins_over_loose_files_by_default() {
+        let root = std::env::temp_dir().join(format!("ffx-mods-prec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // the external file loader's folder, with mixed case, and a mod
+        // that sorts before "loose-files" by id
+        let efl = root.join("data/mods");
+        write(&efl.join("FFX_PS2/FFX/Master/new_uspc/a.BIN"), "loose");
+        let mods = root.join("mods");
+        write(
+            &mods.join("aa/mod.toml"),
+            "id = \"aa\"
+",
+        );
+        write(
+            &mods.join("aa/files/ffx_ps2/ffx/master/new_uspc/a.bin"),
+            "mod!",
+        );
+        let found = discover(&[mods, efl]);
+        let run = select(&found, &Config::default(), &Selection::Enabled);
+        let ids: Vec<&str> = run.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["loose-files", "aa"]);
+        let index = FileIndex::build(&run);
+        let f = index.get("ffx_ps2/ffx/master/new_uspc/a.bin").unwrap();
+        assert_eq!((f.owner.as_str(), f.size), ("aa", 4));
         let _ = std::fs::remove_dir_all(&root);
     }
 
