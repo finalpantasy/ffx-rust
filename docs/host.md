@@ -1293,6 +1293,49 @@ sandbox's resolution to the headless window's 1920 x 1080 (else the game's
 `FFX_HOST_GFX_SHOT_EVERY` presents, default 100) saves the back buffer as
 PNG during a run. Results: docs/m6.md, "The wgpu back end".
 
+### Passes and resolves (2026-12-02)
+
+Measured at 4K on Vulkan with 8x MSAA (`FFX_HOST_GFX_PROF=1` GPU timestamps
+per pass, on a branch that keeps the profiler) the GPU part of a frame was
+about 6.3 ms of a 6.94 ms budget at the field save's slots 29 and 3. What
+the game's calls cost on the GPU:
+
+- The game resolves every multisampled target in a command of its own, and
+  often twice in a row with nothing between. A resolve as a pass of its own
+  loads the whole 8x target back from memory to write the one-sample copy.
+- It clears a multisampled target, clears the depth, and resolves the target
+  at once (to clear what the target resolves to): three passes for a clear.
+- One pass is a heavy post-processing draw, and the 8x scene draws dominate
+  the rest; nothing about the pass setup changes those.
+
+`Wgpu::flush` therefore ends a pass with the resolves that follow it
+(`pass_resolves`): a resolve of a whole attachment (one mip, one layer, the
+same format) is the attachment's `resolve_target`, taken off the command
+list, when no draw of the pass samples the resolve's destination (a pass
+that samples its own resolve target is invalid) and only as a run directly
+after the pass's draws, so the order of resolves holds. A clear of a
+multisampled target followed by its resolve (with only other clears between)
+is one pass with a `resolve_target` as well (`clear_resolve`). `resolve`
+drops a resolve identical to the one before it (same source, destination and
+arguments) at record time. At slots 29 and 3 this takes the frame from 66 and
+63 passes to 53 and 50, and the frame's first-to-last GPU time by 0.5 to
+0.9 ms (paired with the old setup in one process, on a busy GPU: the
+difference between the pairs varied by 0.1 to 0.3 ms). The pictures do not
+change: the same texels are written in the same order (the wgpu tests read
+them back). Screenshots of the field save at slot 29 on Vulkan, before and
+after, differ in 6 to 8 percent of the pixels, and so do two before
+screenshots of each other: the scene moves, so the pairs cannot show a
+difference that small.
+
+`FFX_HOST_WGPU_RESOLVE_PASSES=1` turns all three off (a pass for each
+resolve, no dedupe), for a comparison.
+
+Tried and dropped: `StoreOp::Discard` for the multisampled colors and the
+depth (they are not read after the resolve) gave no change in GPU time on
+Vulkan, so the draws keep `Store`. Dropping a resolve that is overwritten
+before anything reads it (`drop_dead_resolves`) found none in these scenes
+and is not in the code.
+
 ## The clock
 
 **Real or virtual** (m5-perf2). On the real clock (`Options::real_clock`,
