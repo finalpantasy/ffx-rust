@@ -61,11 +61,9 @@ fn atomic_wanted(fix: bool, harness: bool) -> bool {
 const RENAME_TRIES: u32 = 20;
 const RENAME_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Puts the finished `tmp` in place of `fin`: a rename, retried `tries`
-/// times `wait` apart; if it never goes through, `tmp`'s bytes are copied
-/// over `fin` in place, which is what the original's `"wb"` write did (and
-/// the old file is then no longer whole while the copy runs). `tmp` is
-/// removed either way. An error: neither worked, the old file is kept.
+/// Puts the finished `tmp` in place of `fin` by renaming it, retrying
+/// `tries` times with `wait` between attempts. On failure it leaves both
+/// files untouched and returns the last rename error.
 fn replace_file(
     tmp: &Path,
     fin: &Path,
@@ -83,26 +81,40 @@ fn replace_file(
             return Ok(());
         }
     }
-    let copied = std::fs::copy(tmp, fin).map(|_| ());
-    let _ = std::fs::remove_file(tmp);
-    match copied {
-        Ok(()) => {
-            crate::log::note(&format!(
-                "files: {} replaced in place after the rename failed ({})",
-                fin.display(),
-                last.err().map_or_else(String::new, |e| e.to_string())
-            ));
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
+    last
 }
 
-/// `<path>.tmp`, beside the file.
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(".tmp");
-    PathBuf::from(s)
+/// A pending save is tied to one open handle. If commit fails, its
+/// complete temp remains on disk for recovery and the path is logged.
+#[derive(Debug)]
+struct PendingSave {
+    tmp: PathBuf,
+    final_path: PathBuf,
+    write_failed: bool,
+}
+
+/// Creates a unique dot-prefixed temp beside the destination. `create_new`
+/// prevents two concurrent handles from sharing or truncating one another's
+/// bytes. These names do not match the legacy `ffx_*.tmp` sweep, so a full
+/// temp retained after a failed commit survives process restart for recovery.
+fn new_save_temp(path: &Path) -> Option<(std::fs::File, PathBuf)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name()?.to_string_lossy();
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{name}.{}.{id}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Some((file, tmp)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Open files by handle.
@@ -113,14 +125,22 @@ pub struct Files {
     /// opens).
     pub documents: Option<PathBuf>,
     open: HashMap<u32, std::fs::File>,
-    /// Handles written through a temporary file (`save-atomic-write`):
-    /// the `.tmp` path and the final path it replaces at close.
-    atomic: HashMap<u32, (PathBuf, PathBuf)>,
+    /// Atomic save temps and their commit state, keyed by open handle.
+    atomic: HashMap<u32, PendingSave>,
     /// Folders already swept of stray `.tmp` files.
     swept: Vec<PathBuf>,
     next: u32,
     /// Every path opened (or tried), for the report.
     pub log: Vec<(String, bool)>,
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        for (handle, pending) in self.atomic.drain() {
+            self.open.remove(&handle);
+            let _ = std::fs::remove_file(pending.tmp);
+        }
+    }
 }
 
 impl Files {
@@ -193,8 +213,8 @@ impl Files {
     /// which truncates the final file at once (`SaveDataManager_debugSave_Internal`
     /// `0x006f0510`, `SaveDataMachine_WriteFile` `0x006f0860`,
     /// `Settings_Save` `0x00401d80`), so a crash before `fclose` leaves an
-    /// empty or partial file. With `atomic` such an open writes `<name>.tmp`
-    /// beside it and [`Files::close`] moves it over the final file.
+    /// empty or partial file. With `atomic` such an open gets a unique
+    /// dot-prefixed temp beside the final file; [`Files::close`] commits it.
     pub fn open_with(
         &mut self,
         name: &str,
@@ -207,6 +227,7 @@ impl Files {
             .as_ref()
             .filter(|(p, docs)| atomic && atomic_target(p, *docs, write, disposition))
             .map(|(p, _)| p.clone());
+        let mut pending = None;
         let found = resolved.and_then(|(p, docs)| {
             if !docs {
                 return (!write && matches!(disposition, 3 | 4))
@@ -225,7 +246,13 @@ impl Files {
             match &swap {
                 Some(fin) => {
                     self.sweep(fin);
-                    o.open(tmp_path(fin)).ok()
+                    let (file, tmp) = new_save_temp(fin)?;
+                    pending = Some(PendingSave {
+                        tmp,
+                        final_path: fin.clone(),
+                        write_failed: false,
+                    });
+                    Some(file)
                 }
                 None => o.open(&p).ok(),
             }
@@ -242,14 +269,15 @@ impl Files {
         let f = found?;
         self.next += 4;
         self.open.insert(self.next, f);
-        if let Some(fin) = swap {
-            self.atomic.insert(self.next, (tmp_path(&fin), fin));
+        if let Some(pending) = pending {
+            self.atomic.insert(self.next, pending);
         }
         Some(self.next)
     }
 
-    /// Deletes the stray `.tmp` files of an interrupted write in the folder
-    /// of `fin`, once per folder.
+    /// Deletes legacy `ffx_*.tmp` files from interrupted writes once per
+    /// folder. Dot-prefixed unique temps are intentionally left alone: a full
+    /// temp retained after a failed commit remains available for recovery.
     fn sweep(&mut self, fin: &Path) {
         let Some(dir) = fin.parent() else { return };
         if self.swept.iter().any(|d| d == dir) {
@@ -281,7 +309,12 @@ impl Files {
     pub fn write(&mut self, h: u32, data: &[u8]) -> Option<usize> {
         use std::io::Write as _;
         let f = self.open.get_mut(&h)?;
-        f.write_all(data).ok()?;
+        if f.write_all(data).is_err() {
+            if let Some(pending) = self.atomic.get_mut(&h) {
+                pending.write_failed = true;
+            }
+            return None;
+        }
         Some(data.len())
     }
 
@@ -351,32 +384,54 @@ impl Files {
 
     /// Closes a handle (unknown handles are fine: events, threads).
     ///
-    /// A file written through a temporary file (`save-atomic-write`) is
-    /// flushed to disk and moved over the final file ([`replace_file`]: the
-    /// rename retried for about 2 s, then a copy in place); if even that
-    /// fails the temporary file is removed and the old file stays.
-    pub fn close(&mut self, h: u32) {
+    /// Atomic saves commit only after all writes, the flush, and the final
+    /// rename succeed. A failed write or flush removes the partial temp. A
+    /// failed rename preserves the old save and retains the complete temp;
+    /// its path is written to the log for recovery. Dropping an unclosed
+    /// handle removes its temp. Returns false when an atomic save did not
+    /// commit.
+    pub fn close(&mut self, h: u32) -> bool {
         let file = self.open.remove(&h);
-        let Some((tmp, fin)) = self.atomic.remove(&h) else {
-            return;
+        let Some(pending) = self.atomic.remove(&h) else {
+            return true;
         };
-        let synced = file.is_some_and(|f| f.sync_all().is_ok());
+        if pending.write_failed {
+            drop(file);
+            let _ = std::fs::remove_file(&pending.tmp);
+            crate::log::note(&format!(
+                "files: {} not committed after a short or failed write",
+                pending.final_path.display()
+            ));
+            return false;
+        }
+        let synced = file.as_ref().is_some_and(|f| f.sync_all().is_ok());
         if !synced {
-            let _ = std::fs::remove_file(&tmp);
+            drop(file);
+            let _ = std::fs::remove_file(&pending.tmp);
             crate::log::note(&format!(
                 "files: {} not flushed; the old file is kept",
-                fin.display()
+                pending.final_path.display()
             ));
-            return;
+            return false;
         }
-        if let Err(e) = replace_file(&tmp, &fin, RENAME_TRIES, RENAME_WAIT, |a, b| {
-            std::fs::rename(a, b)
-        }) {
+        drop(file);
+        if let Err(e) = replace_file(
+            &pending.tmp,
+            &pending.final_path,
+            RENAME_TRIES,
+            RENAME_WAIT,
+            |a, b| std::fs::rename(a, b),
+        ) {
+            // `pending` was removed from the map before the failure path, so
+            // `Drop` cannot delete the complete temp needed for recovery.
             crate::log::note(&format!(
-                "files: {} not replaced ({e}); the old file is kept",
-                fin.display()
+                "files: {} not replaced ({e}); old save kept; complete pending save at {}",
+                pending.final_path.display(),
+                pending.tmp.display()
             ));
+            return false;
         }
+        true
     }
 
     /// `GetFileAttributes`: `FILE_ATTRIBUTE_DIRECTORY` (0x10),
@@ -451,20 +506,67 @@ mod tests {
     const SAVE: &str = "C:\\FFXDocuments\\ffx_001";
 
     #[test]
+    fn overlapping_save_handles_publish_only_their_own_bytes() {
+        let d = saves_dir("atomic-overlap");
+        let save = d.join("docs/ffx_001");
+        std::fs::write(&save, b"old!").unwrap();
+        let mut first_host = files_in(&d);
+        let first = first_host.open_with(SAVE, true, 2, true).unwrap();
+        let first_temp = first_host.atomic[&first].tmp.clone();
+        first_host.write(first, b"AA").unwrap();
+        let mut second_host = files_in(&d);
+        let second = second_host.open_with(SAVE, true, 2, true).unwrap();
+        let second_temp = second_host.atomic[&second].tmp.clone();
+        assert_ne!(first_temp, second_temp, "each handle gets its own temp");
+        second_host.write(second, b"BB").unwrap();
+        first_host.write(first, b"aa").unwrap();
+        assert_eq!(std::fs::read(&save).unwrap(), b"old!");
+        assert!(first_host.close(first));
+        assert_eq!(std::fs::read(&save).unwrap(), b"AAaa");
+        second_host.write(second, b"bb").unwrap();
+        assert_eq!(std::fs::read(&save).unwrap(), b"AAaa");
+        assert!(second_host.close(second));
+        assert_eq!(std::fs::read(&save).unwrap(), b"BBbb");
+        assert!(!first_temp.exists());
+        assert!(!second_temp.exists());
+        assert_eq!(std::fs::read_dir(d.join("docs")).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn atomic_write_keeps_the_old_file_until_close() {
         let d = saves_dir("atomic-keep");
         let save = d.join("docs/ffx_001");
+        let legacy_temp = d.join("docs/ffx_002.tmp");
+        let orphaned_temp = d.join("docs/.ffx_003.100.0.tmp");
         std::fs::write(&save, b"old save").unwrap();
-        // an interrupted write of an earlier run
-        std::fs::write(d.join("docs/ffx_002.tmp"), b"half").unwrap();
+        std::fs::write(&legacy_temp, b"legacy partial").unwrap();
+        std::fs::write(&orphaned_temp, b"complete pending save").unwrap();
         let mut f = files_in(&d);
         let h = f.open_with(SAVE, true, 2, true).unwrap();
+        let pending_temp = f.atomic[&h].tmp.clone();
+        assert!(
+            pending_temp
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".ffx_001.")
+        );
         assert_eq!(f.write(h, b"new").unwrap(), 3);
-        // the process dies here: the handle is dropped without close
         assert_eq!(std::fs::read(&save).unwrap(), b"old save");
-        assert!(!d.join("docs/ffx_002.tmp").exists(), "stray .tmp swept");
-        drop(f);
+        assert!(!legacy_temp.exists(), "legacy `.tmp` sweep still runs");
+        assert!(
+            orphaned_temp.exists(),
+            "unique pending temps survive the legacy sweep"
+        );
+        assert!(pending_temp.exists());
+        drop(f); // unclosed handles discard only their own partial temp
         assert_eq!(std::fs::read(&save).unwrap(), b"old save");
+        assert!(!pending_temp.exists());
+        assert!(
+            orphaned_temp.exists(),
+            "an orphan is left available for recovery"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -475,62 +577,66 @@ mod tests {
         std::fs::write(&save, b"old save").unwrap();
         let mut f = files_in(&d);
         let h = f.open_with(SAVE, true, 2, true).unwrap();
+        let pending_temp = f.atomic[&h].tmp.clone();
         f.write(h, b"new save, longer").unwrap();
-        f.close(h);
+        assert!(f.close(h));
         assert_eq!(std::fs::read(&save).unwrap(), b"new save, longer");
-        assert!(!d.join("docs/ffx_001.tmp").exists());
+        assert!(!pending_temp.exists());
         // GameSetting.ini, any case; no old file
         let h = f
-            .open_with("C:\\FFXDocuments\\GameSetting.ini", true, 2, true)
+            .open_with(r"C:\FFXDocuments\GameSetting.ini", true, 2, true)
             .unwrap();
+        let ini_temp = f.atomic[&h].tmp.clone();
         f.write(h, b"ini").unwrap();
-        f.close(h);
+        assert!(f.close(h));
         assert_eq!(
             std::fs::read(d.join("docs/GameSetting.ini")).unwrap(),
             b"ini"
         );
+        assert!(!ini_temp.exists());
         assert_eq!(std::fs::read_dir(d.join("docs")).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn a_failed_replace_keeps_the_old_file() {
+    fn a_failed_replace_keeps_the_pending_write() {
         let d = saves_dir("atomic-fail");
         let save = d.join("docs/ffx_001");
         std::fs::write(&save, b"old save").unwrap();
         let mut f = files_in(&d);
         let h = f.open_with(SAVE, true, 2, true).unwrap();
-        f.write(h, b"new").unwrap();
-        // the final path becomes a non-empty directory: the rename fails
+        let pending_temp = f.atomic[&h].tmp.clone();
+        f.write(h, b"new complete save").unwrap();
         std::fs::remove_file(&save).unwrap();
         std::fs::create_dir(&save).unwrap();
         std::fs::write(save.join("x"), b"x").unwrap();
-        f.close(h);
+        assert!(!f.close(h));
         assert!(save.is_dir());
-        assert!(!d.join("docs/ffx_001.tmp").exists());
+        assert_eq!(std::fs::read(&pending_temp).unwrap(), b"new complete save");
+        drop(f); // the failed close removed this handle from pending cleanup
+        assert_eq!(std::fs::read(&pending_temp).unwrap(), b"new complete save");
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn a_blocked_rename_falls_back_to_a_copy_in_place() {
+    fn a_blocked_rename_keeps_the_old_file_and_pending_write() {
         use std::time::Duration;
-        let d = saves_dir("atomic-copy");
+        let d = saves_dir("atomic-replace");
         let (tmp, fin) = (d.join("docs/ffx_001.tmp"), d.join("docs/ffx_001"));
         std::fs::write(&fin, b"old save").unwrap();
-        std::fs::write(&tmp, b"new save").unwrap();
+        std::fs::write(&tmp, b"new complete save").unwrap();
         let mut calls = 0;
-        let r = replace_file(&tmp, &fin, 3, Duration::ZERO, |_, _| {
+        let result = replace_file(&tmp, &fin, 3, Duration::ZERO, |_, _| {
             calls += 1;
             Err(std::io::ErrorKind::PermissionDenied.into())
         });
-        assert!(r.is_ok());
+        assert!(result.is_err());
         assert_eq!(calls, 3, "the rename is retried");
-        assert_eq!(std::fs::read(&fin).unwrap(), b"new save");
-        assert!(!tmp.exists());
-        // a rename that works on the third try needs no copy
-        std::fs::write(&tmp, b"third").unwrap();
+        assert_eq!(std::fs::read(&fin).unwrap(), b"old save");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"new complete save");
+
         let mut calls = 0;
-        let r = replace_file(&tmp, &fin, 5, Duration::ZERO, |a, b| {
+        let result = replace_file(&tmp, &fin, 5, Duration::ZERO, |a, b| {
             calls += 1;
             if calls < 3 {
                 Err(std::io::ErrorKind::PermissionDenied.into())
@@ -538,19 +644,23 @@ mod tests {
                 std::fs::rename(a, b)
             }
         });
-        assert!(r.is_ok());
+        assert!(result.is_ok());
         assert_eq!(calls, 3);
-        assert_eq!(std::fs::read(&fin).unwrap(), b"third");
+        assert_eq!(std::fs::read(&fin).unwrap(), b"new complete save");
         assert!(!tmp.exists());
-        // neither works (the final path is a non-empty directory): an error
-        std::fs::write(&tmp, b"lost").unwrap();
+
+        std::fs::write(&tmp, b"pending").unwrap();
         std::fs::remove_file(&fin).unwrap();
         std::fs::create_dir(&fin).unwrap();
         std::fs::write(fin.join("x"), b"x").unwrap();
-        let r = replace_file(&tmp, &fin, 2, Duration::ZERO, |a, b| std::fs::rename(a, b));
-        assert!(r.is_err());
+        assert!(
+            replace_file(&tmp, &fin, 1, Duration::ZERO, |a, b| {
+                std::fs::rename(a, b)
+            })
+            .is_err()
+        );
         assert!(fin.is_dir());
-        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"pending");
         let _ = std::fs::remove_dir_all(&d);
     }
 
