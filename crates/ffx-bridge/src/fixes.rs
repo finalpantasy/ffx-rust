@@ -45,11 +45,14 @@ pub enum Fix {
     /// `xinput-slot-order`: the game's pad index follows the connected
     /// controllers, not the `XInput` slot numbers.
     XinputSlotOrder,
+    /// `bribe-gil-overflow`: a bribe of 16,777,216 gil or more keeps its
+    /// chance instead of wrapping.
+    BribeGilOverflow,
 }
 
 impl Fix {
     /// Every fix, in bit order.
-    pub const ALL: [Fix; 8] = [
+    pub const ALL: [Fix; 9] = [
         Fix::FarplaneVideo,
         Fix::BattleOver16Hits,
         Fix::RumbleGraded,
@@ -58,6 +61,7 @@ impl Fix {
         Fix::SaveWriteFailure,
         Fix::SaveAtomicWrite,
         Fix::XinputSlotOrder,
+        Fix::BribeGilOverflow,
     ];
 
     /// The id players and `FFX_FIXES` use (the settings key).
@@ -72,6 +76,7 @@ impl Fix {
             Fix::SaveWriteFailure => "save-write-failure",
             Fix::SaveAtomicWrite => "save-atomic-write",
             Fix::XinputSlotOrder => "xinput-slot-order",
+            Fix::BribeGilOverflow => "bribe-gil-overflow",
         }
     }
 
