@@ -108,16 +108,16 @@ fn wfopen(e: &mut Exec, args: &Args) -> Ret {
     open(e, args, true)
 }
 
-/// `fclose(f)`: the file closed; 0 (EOF for NULL).
+/// `fclose(f)`: the file closed; EOF when an atomic save did not commit.
 fn fclose(e: &mut Exec, args: &Args) -> Ret {
     let f = a(args, 0);
     if f == 0 {
         return Ret::eax(u32::MAX);
     }
     let h = handle(e, f);
-    e.files().close(h);
+    let committed = e.files().close(h);
     set_flags(e, f, 0);
-    Ret::eax(0)
+    Ret::eax(if committed { 0 } else { u32::MAX })
 }
 
 /// `fwrite(buf, size, count, f)`: the items written (text mode: `\n` as

@@ -219,9 +219,12 @@ fn wait_multiple(e: &mut Exec, args: &Args) -> Ret {
 
 /// `CloseHandle(h)`: files and objects.
 fn close_handle(e: &mut Exec, args: &Args) -> Ret {
-    e.files().close(a(args, 0));
+    let closed = e.files().close(a(args, 0));
     e.shared().sync.remove(a(args, 0));
-    Ret::eax(1)
+    if !closed {
+        e.crt.last_error = 29; // ERROR_WRITE_FAULT
+    }
+    Ret::eax(u32::from(closed))
 }
 
 /// `Sleep(ms)`: the frame limiter's moves the virtual clock

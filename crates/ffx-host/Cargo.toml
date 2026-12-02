@@ -82,6 +82,7 @@ ffx-host-ports.workspace = true
 ffx-kernel.workspace = true
 # the spell overlays' Rust ports, bound by code identity (src/library.rs)
 ffx-magic.workspace = true
+ffx-menu.workspace = true
 ffx-sound.workspace = true
 # the game-state API (src/observe.rs)
 ffx-state.workspace = true

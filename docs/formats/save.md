@@ -108,6 +108,36 @@ equals the word at `+0x64f4` and `TkCRC(0x64b8, buffer + 0x40)` gives it
 (the word is zeroed first), or always with `g_SaveData_CrcCheckOff`
 (`0x00ccb9a4`).
 
+### Host recovery files (`save-atomic-write`)
+
+The standalone host writes numbered saves and `GameSetting.ini` to a
+private temp. Before staging the write, `Files::close` checks a numbered
+save's size and CRC, then flushes either file type with `sync_all`.
+
+- `.ffx-rust.<pid>.<id>.tmp` holds an unfinished write and stays locked while
+  its handle is open. The host removes only unlocked temps from this namespace
+  on a later save open or slot check.
+- `.ffx-rust.<name>.pending` holds one complete, flushed recovery candidate per
+  destination, such as `.ffx-rust.ffx_000.pending` or
+  `.ffx-rust.gamesetting.ini.pending`.
+- `.ffx-rust.save.lock` is the directory lock shared by compatible hosts.
+  It stays on disk after exit so another process locks the same file.
+  Backup and cloud tools may see it.
+
+If Windows holds the destination open without `FILE_SHARE_DELETE`, the
+host retries replacement for about 2 seconds, then keeps the previous
+file and the pending candidate. It warns in the log and in an enabled
+overlay. If the lock permits reads, the game can still load the old save.
+Atomic replacement keeps a crash from leaving that save partially overwritten.
+The next read or slot check of that file, including startup
+reads, retries promotion of a valid pending candidate. If the destination
+has an equal or newer modification time, both versions are kept.
+
+With `save-write-failure` also on, the failed commit returns EOF from
+`fclose`, so the save menu cancels (state 6). The pending save can still
+appear later when a read or slot check promotes it after the lock clears.
+The atomic fix is disabled under `FFX_HARNESS`.
+
 ### The tail
 
 The block the game copies is `0x68c0` bytes, but the CRC and the last

@@ -91,6 +91,54 @@ static KEYBOARD: AtomicBool = AtomicBool::new(false);
 /// Whether the window is open.
 static OPEN: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static SAVE_NOTICE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+static NOTICE_ON: AtomicBool = AtomicBool::new(false);
+
+/// Pass a save warning from the file host to the next rendered frames.
+pub(crate) fn save_notice(text: String) {
+    if std::env::var("FFX_OVERLAY").as_deref() == Ok("0") {
+        return;
+    }
+    if let Ok(mut notice) = SAVE_NOTICE.lock() {
+        *notice = Some((Instant::now(), text));
+        NOTICE_ON.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn wants_paint() -> bool {
+    on() || NOTICE_ON.load(Ordering::Acquire)
+}
+
+fn active_save_notice() -> Option<String> {
+    if !NOTICE_ON.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut notice = SAVE_NOTICE.lock().ok()?;
+    if notice
+        .as_ref()
+        .is_some_and(|(at, _)| at.elapsed().as_secs() >= 12)
+    {
+        *notice = None;
+        NOTICE_ON.store(false, Ordering::Release);
+    }
+    notice.as_ref().map(|(_, text)| text.clone())
+}
+
+fn draw_save_notice(ctx: &egui::Context, text: &str) {
+    egui::Area::new(egui::Id::unique("ffx-save-warning"))
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 16.0))
+        .interactable(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(egui::Color32::from_black_alpha(218))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.colored_label(egui::Color32::from_rgb(255, 222, 142), text);
+                });
+        });
+}
 
 /// The colours the mods' lines take (RGBA).
 fn color(rgba: u32) -> egui::Color32 {
@@ -308,9 +356,19 @@ pub fn init(found: &[Mod], running: &[Mod], settings: Option<&Path>) {
             problem: None,
         });
     }
+    *state() = Some(make_state(mods, mods_toml));
+    ON.store(true, Ordering::Release);
+    // FFX_OVERLAY=open: the window open from the start (screenshots, tests)
+    if std::env::var("FFX_OVERLAY").is_ok_and(|v| v == "open") {
+        OPEN.store(true, Ordering::Relaxed);
+    }
+    crate::log::note("overlay: on (F8: the mods' window)");
+}
+
+fn make_state(mods: Vec<ModView>, mods_toml: Option<PathBuf>) -> State {
     let ctx = egui::Context::default();
     ctx.set_visuals(egui::Visuals::dark());
-    *state() = Some(State {
+    State {
         ctx,
         start: Instant::now(),
         mods,
@@ -329,13 +387,7 @@ pub fn init(found: &[Mod], running: &[Mod], settings: Option<&Path>) {
         geometry: (Vec::new(), Vec::new()),
         draws: Vec::new(),
         was_open: false,
-    });
-    ON.store(true, Ordering::Release);
-    // FFX_OVERLAY=open: the window open from the start (screenshots, tests)
-    if std::env::var("FFX_OVERLAY").is_ok_and(|v| v == "open") {
-        OPEN.store(true, Ordering::Relaxed);
     }
-    crate::log::note("overlay: on (F8: the mods' window)");
 }
 
 /// What [`message`] does with a message.
@@ -690,17 +742,21 @@ pub(crate) fn draw_with_aspect_fit(
     aspect_fit: bool,
     paint: impl FnOnce(&crate::gfx::overlay::Paint<'_>),
 ) {
-    if !on() || size.0 == 0 || size.1 == 0 {
+    if !wants_paint() || size.0 == 0 || size.1 == 0 {
         return;
     }
+    let notice = active_save_notice();
     let mut guard = state();
+    if notice.is_some() && guard.is_none() {
+        *guard = Some(make_state(Vec::new(), None));
+    }
     let Some(s) = guard.as_mut() else {
         return;
     };
     s.fitted_back_buffer = aspect_fit.then_some(size);
     let open = OPEN.load(Ordering::Relaxed);
     let corner_text = s.texts.values().any(|t| t.corner != Corner::Window);
-    if !corner_text && !open && !s.was_open {
+    if !corner_text && !open && !s.was_open && notice.is_none() {
         flush(s, false);
         return;
     }
@@ -762,6 +818,9 @@ pub(crate) fn draw_with_aspect_fit(
     let mut still_open = open;
     let out = ctx.run_ui(raw, |ui| {
         corner_texts(ui.ctx(), &s.texts);
+        if let Some(text) = &notice {
+            draw_save_notice(ui.ctx(), text);
+        }
         if open {
             window(
                 ui.ctx(),

@@ -2276,7 +2276,7 @@ impl Gfx {
     /// The mods' overlay (`crate::overlay`) over the finished frame, on the
     /// back buffer's render target view, before the back end presents.
     fn draw_overlay(&mut self) {
-        if !crate::overlay::on() {
+        if !crate::overlay::wants_paint() {
             return;
         }
         let bb = self.back_buffer;

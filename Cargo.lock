@@ -1489,6 +1489,7 @@ dependencies = [
  "ffx-host-ports",
  "ffx-kernel",
  "ffx-magic",
+ "ffx-menu",
  "ffx-mod-settings",
  "ffx-pcore",
  "ffx-phyre",
