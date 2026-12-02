@@ -131,6 +131,10 @@ static TURNS_ON: AtomicBool = AtomicBool::new(false);
 static FREE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// Turns the main thread gave up waiting for.
 static LATE: AtomicU32 = AtomicU32::new(0);
+/// The capture's mixer is held (`FFX_AUDIO_HOLD=1` under a harness):
+/// [`event_system_update`] does not call FMOD's update until
+/// [`release`] (the harness's `loadsave` / `devsave`, or `audiomark start`).
+static HELD: AtomicBool = AtomicBool::new(false);
 
 static WAKE: Mutex<()> = Mutex::new(());
 static DONE: Condvar = Condvar::new();
@@ -331,6 +335,11 @@ unsafe extern "system" fn event_system_init(
 /// Replaces `FMOD::EventSystem::update(this)` in `FFX.exe`'s import slot:
 /// the original, then the mixer's sample clock is noted.
 unsafe extern "system" fn event_system_update(this: usize) -> u32 {
+    // a held capture runs no update at all (no mix, no callbacks, no count),
+    // as the boot and the title did in the original's first start mode
+    if HELD.load(Ordering::Acquire) {
+        return 0;
+    }
     // SAFETY: the original import with the game's argument.
     let r = unsafe {
         let f: unsafe extern "system" fn(usize) -> u32 =
@@ -517,12 +526,22 @@ pub fn boundary_turn() {
     }
 }
 
+/// Ends the hold ([`HELD`]): the next `EventSystem::update` runs FMOD's.
+/// The harness calls it after a load that took, and `audiomark start` does.
+pub fn release() {
+    HELD.store(false, Ordering::Release);
+}
+
 /// `audiomark <name>`: notes where the WAV stands (in lockstep, while the
 /// main thread is held at a boundary, the `FmodManager` thread waits for
 /// its turn, so this is the same point in every run).
 pub fn mark(name: &str) -> String {
     if !ON.load(Ordering::Acquire) {
         return "ok off".into();
+    }
+    // the window starts here: a mixer still held would count nothing in it
+    if name == "start" {
+        release();
     }
     let (frame, sample, updates) = (
         crate::harness::frame(),
@@ -606,6 +625,15 @@ pub unsafe fn install(base: usize) {
     // SAFETY: forwarded from the caller (the FMOD thread is made later).
     let r = unsafe { crate::install(base, &hooks, &[]) };
     ON.store(true, Ordering::Release);
+    // opt-in, and only in a harness game (a capture that never loads a
+    // save would stay silent): `tools/replays/run-all.sh --audio` sets it
+    if std::env::var("FFX_AUDIO_HOLD").is_ok_and(|v| v == "1")
+        && !std::env::var("FFX_HARNESS").unwrap_or_default().is_empty()
+        && !path.is_empty()
+    {
+        HELD.store(true, Ordering::Release);
+        log("  audio wav: mixer held until the harness loads a save (FFX_AUDIO_HOLD=1)");
+    }
     if path.is_empty() {
         log(&format!(
             "  audio wav: no file, FMOD output NOSOUND_NRT on the virtual clock; FmodManager_tick turns {r:?}"

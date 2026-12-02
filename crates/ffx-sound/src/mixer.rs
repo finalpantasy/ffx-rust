@@ -246,7 +246,15 @@ impl Voice {
                 self.gain[1] += delta[1];
                 ramp_left -= 1;
                 if ramp_left == 0 {
-                    self.gain = target;
+                    // a ramp to a volume below SILENT ends silent, not at the
+                    // tiny target (measured on the title music's fade in
+                    // menu-browse: its last block's 2.2e-9 gain is 0 after the
+                    // ramp; 1,457 frames off by up to 1.2e-10 otherwise)
+                    self.gain = if self.volume < SILENT {
+                        [0.0; 2]
+                    } else {
+                        target
+                    };
                 }
             }
             self.age = self.age.saturating_add(1);
@@ -366,5 +374,26 @@ mod tests {
         v.mix(&mut out);
         assert!(out.as_chunks::<2>().0.iter().all(|f| f[1] == 0.0));
         assert!(out[2 * BLOCK - 2] > 0.0);
+    }
+
+    /// A fade that ends in a volume below SILENT ramps down for 64 frames and
+    /// is then silent, not left at the tiny target (menu-browse's title
+    /// music: after its last block's ramp the original's gain is 0).
+    #[test]
+    fn a_ramp_to_a_volume_below_silent_ends_silent() {
+        let mut v = Voice::new(wave(2), false);
+        v.volume = 0.0008 * 4.0;
+        let mut out = vec![0.0f32; 2 * BLOCK];
+        v.mix(&mut out); // up to the steady gain
+        v.volume = 2.2e-9;
+        let mut out = vec![0.0f32; 2 * BLOCK];
+        v.mix(&mut out);
+        assert!(out[2 * (RAMP as usize - 1)] > 0.0, "still ramping");
+        assert!(
+            out.as_chunks::<2>().0[RAMP as usize..]
+                .iter()
+                .all(|f| *f == [0.0, 0.0])
+        );
+        assert_eq!(v.gain, [0.0; 2]);
     }
 }
