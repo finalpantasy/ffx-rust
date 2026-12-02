@@ -494,11 +494,17 @@ impl Targets {
 /// resolve of the whole attachment (one mip, one layer, the same format)
 /// that no draw of the pass samples (a pass that samples its own resolve
 /// target is invalid) is taken, and only a run of them: the order of
-/// resolves is kept.
-fn pass_resolves(first: &DrawCmd, rest: &mut VecDeque<Cmd>) -> Vec<Option<Arc<w::TextureView>>> {
+/// resolves is kept. Two resolves into one texture are not both taken. A
+/// pass that took a resolve ends with it: the second value is the number of
+/// draws in `rest` that still belong to the pass (`None`: no resolve taken,
+/// the pass goes on as long as draws share its targets).
+fn pass_resolves(
+    first: &DrawCmd,
+    rest: &mut VecDeque<Cmd>,
+) -> (Vec<Option<Arc<w::TextureView>>>, Option<usize>) {
     let mut out = vec![None; first.targets.colors.len()];
     if !fuse_resolves() {
-        return out;
+        return (out, None);
     }
     let mut end = 0;
     while let Some(Cmd::Draw(d)) = rest.get(end) {
@@ -533,11 +539,16 @@ fn pass_resolves(first: &DrawCmd, rest: &mut VecDeque<Cmd>) -> Vec<Option<Arc<w:
         {
             break;
         }
+        // one pass cannot resolve two attachments into one texture; the
+        // original ran the resolves in order and the last one won
+        if out.iter().flatten().any(|o| o.texture() == dst.texture()) {
+            break;
+        }
         out[k] = Some(dst.clone());
         taken += 1;
     }
     rest.drain(end..end + taken);
-    out
+    (out, (taken > 0).then_some(end))
 }
 
 /// The resolve that follows the clear of `view` (in `format`) with only
@@ -3368,11 +3379,14 @@ impl Wgpu {
         let mut pass: Option<(w::RenderPass<'static>, (Vec<u64>, u64))> = None;
         let mut cmds = VecDeque::from(cmds);
         let mut color_clear = None;
+        // the open pass took resolves, so it ends with them: a draw after
+        // the resolve begins a pass of its own
+        let mut left: Option<usize> = None;
         while let Some(cmd) = cmds.pop_front() {
             if let Cmd::Draw(d) = &cmd {
                 draws += 1;
                 let key = d.targets.key();
-                if pass.as_ref().is_none_or(|p| p.1 != key) {
+                if left == Some(0) || pass.as_ref().is_none_or(|p| p.1 != key) {
                     passes += 1;
                     // the previous pass ends before the next begins
                     #[cfg(test)]
@@ -3383,7 +3397,8 @@ impl Wgpu {
                     let color_load = color_clear.take().map_or(w::LoadOp::Load, w::LoadOp::Clear);
                     // the resolves right after the pass's draws end the
                     // pass itself
-                    let resolves = pass_resolves(d, &mut cmds);
+                    let (resolves, in_pass) = pass_resolves(d, &mut cmds);
+                    left = in_pass;
                     let colors: Vec<Option<w::RenderPassColorAttachment>> = d
                         .targets
                         .colors
@@ -3434,6 +3449,8 @@ impl Wgpu {
                     });
                     pass = Some((rp.forget_lifetime(), key));
                     set.begin();
+                } else if let Some(n) = left.as_mut() {
+                    *n -= 1;
                 }
                 let groups = [
                     self.bind_group(&d.linked, 0, &d.binds[0]),
@@ -5586,6 +5603,91 @@ mod tests {
                 .iter()
                 .all(|p| *p == [10, 20, 30, 255])
         );
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    #[test]
+    fn a_draw_after_a_resolve_is_a_pass_of_its_own() {
+        let Some(mut g) = scene() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        resolving(&mut g);
+        g.op(&Op::Targets(&[71], 0));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.op(&Op::Resolve([72, 0, 70, 0, 28]));
+        // the second draw (another texture) comes after the resolve in the
+        // game's order, so the resolved texture must not hold it
+        g.op(&Op::Resources(b'p', 0, &[51]));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        let msaa = view_serial(&g, 71);
+        g.trace = Some(Vec::new());
+        g.flush();
+        let e = encoded(&g.trace.take().expect("the trace"));
+        assert_eq!(e.passes, [(vec![msaa], 0, 1), (vec![msaa], 0, 1)]);
+        assert!(e.others.is_empty(), "{:?}", e.others);
+        assert!(
+            texels(&mut g, 72)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [10, 20, 30, 255])
+        );
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    #[test]
+    fn draws_before_a_resolve_stay_one_pass_with_a_draw_after_it() {
+        let Some(mut g) = scene() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        resolving(&mut g);
+        g.op(&Op::Targets(&[71], 0));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.op(&Op::Resolve([72, 0, 70, 0, 28]));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        let msaa = view_serial(&g, 71);
+        g.trace = Some(Vec::new());
+        g.flush();
+        let e = encoded(&g.trace.take().expect("the trace"));
+        assert_eq!(e.passes, [(vec![msaa], 0, 2), (vec![msaa], 0, 2)]);
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
+    }
+
+    #[test]
+    fn two_resolves_into_one_texture_are_not_one_pass() {
+        let Some(mut g) = scene() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        resolving(&mut g);
+        // a second multisampled target (view 75, texture 74)
+        let t = Create::Texture {
+            dims: 2,
+            desc: &[16, 8, 1, 1, 28, 4, 0, 0, 0x20, 0, 0],
+            init: &[],
+        };
+        assert_eq!(g.create(74, &t), S_OK);
+        let v = Create::View {
+            class: class::RTV,
+            resource: 74,
+            desc: None,
+        };
+        assert_eq!(g.create(75, &v), S_OK);
+        g.op(&Op::Targets(&[71, 75], 0));
+        g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
+        // both attachments resolve into texture 72, one after the other
+        g.op(&Op::Resolve([72, 0, 70, 0, 28]));
+        g.op(&Op::Resolve([72, 0, 74, 0, 28]));
+        g.trace = Some(Vec::new());
+        g.flush();
+        let e = encoded(&g.trace.take().expect("the trace"));
+        assert_eq!(e.passes.len(), 1);
+        // the first resolve is the pass's, the second a pass of its own
+        assert_eq!(e.others, ["resolve"]);
         assert!(g.problems().is_empty(), "{:?}", g.problems());
     }
 

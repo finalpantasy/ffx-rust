@@ -1313,16 +1313,26 @@ the game's calls cost on the GPU:
 same format) is the attachment's `resolve_target`, taken off the command
 list, when no draw of the pass samples the resolve's destination (a pass
 that samples its own resolve target is invalid) and only as a run directly
-after the pass's draws, so the order of resolves holds. A clear of a
+after the pass's draws, so the order of resolves holds. A pass that took
+a resolve ends with it (a later draw on the same targets begins a pass of
+its own, as in the game's order: the destination holds only the draws
+before the resolve), and a second resolve into a texture an earlier taken
+resolve already writes stays a command of its own (a pass cannot resolve
+two attachments into one texture). A clear of a
 multisampled target followed by its resolve (with only other clears between)
 is one pass with a `resolve_target` as well (`clear_resolve`). `resolve`
 drops a resolve identical to the one before it (same source, destination and
-arguments) at record time. At slots 29 and 3 this takes the frame from 66 and
-63 passes to 53 and 50, and the frame's first-to-last GPU time by 0.5 to
-0.9 ms (paired with the old setup in one process, on a busy GPU: the
-difference between the pairs varied by 0.1 to 0.3 ms). The pictures do not
-change: the same texels are written in the same order (the wgpu tests read
-them back). Screenshots of the field save at slot 29 on Vulkan, before and
+arguments) at record time.
+
+The firm result is the pass count: at slots 29 and 3 the frame goes from 66
+and 63 passes to 53 and 50. The time is small and indicative only: the
+frame's first-to-last GPU time dropped by 0.55 to 0.93 ms in the paired
+runs (Vulkan slot 29 0.93 ms with a standard deviation of 0.30 ms, D3D12
+0.55 ms, slot 3 0.66 ms), but an earlier run showed about 0.05 ms, and all
+of them ran on a machine loaded by other jobs, so the effect is under 1 ms
+and may be smaller. The pictures do not change: the same texels are written
+in the same order (the wgpu tests read them back, including a draw after a
+resolve). Screenshots of the field save at slot 29 on Vulkan, before and
 after, differ in 6 to 8 percent of the pixels, and so do two before
 screenshots of each other: the scene moves, so the pairs cannot show a
 difference that small.
