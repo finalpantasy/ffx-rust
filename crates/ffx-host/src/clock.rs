@@ -191,6 +191,9 @@ pub struct Clock {
     fmod_late: AtomicU32,
     /// PS2 buttons the script holds.
     pub buttons: AtomicU32,
+    /// Fast gate for the replay's raw keyboard state. Stays on after release
+    /// until the script ends so a lost device can report the all-up state.
+    pub replay_keys: AtomicBool,
     /// Flips run, and the update each shows (the main thread's frame when
     /// the render thread ran it).
     flips: AtomicU32,

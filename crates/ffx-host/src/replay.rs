@@ -9,6 +9,7 @@
 //! | `waitfor <range> <value> [mask] [frames]` | until the bytes match (at most `frames` updates, default 600) |
 //! | `shotwhen <range> <value> <mask> <frames> <path>` | as `waitfor`; notes the update the shot shows (no image: the null device) |
 //! | `press <buttons> <frames> [gap]` | holds the buttons `frames` updates, then waits `gap` more |
+//! | `key <scan-codes> <frames> [gap]` | holds DirectInput scan codes `frames` updates, then waits `gap` more |
 //! | `wait <frames>` | `frames` updates |
 //! | `pin` | the time parts of the harness's `pin` (docs/harness.md, "Pinned state") |
 //! | `audiomark <name>` | the mixer's sample clock into the marks file (`--audio-wav`), as the harness's |
@@ -35,6 +36,9 @@ pub struct Script {
     pub replies: Vec<(String, String)>,
     /// The shots: (path, update shown).
     pub shots: Vec<(String, u32)>,
+    /// DirectInput scan codes held by this replay, separate from socket
+    /// harness keys so either mode can release its own inputs.
+    held_keys: Vec<u8>,
     /// Ends the run when the script is done.
     pub stop_when_done: bool,
     done: bool,
@@ -46,6 +50,8 @@ enum Started {
     Until(u32),
     /// Release the buttons at the first, go on at the second.
     Press(u32, u32),
+    /// Release raw keyboard keys at the first, go on at the second.
+    Key(u32, u32),
 }
 
 impl Script {
@@ -68,6 +74,39 @@ impl Script {
     pub fn done(&self) -> bool {
         self.done
     }
+
+    fn hold_keys(&mut self, codes: &[u8]) {
+        self.held_keys.clear();
+        self.held_keys.extend_from_slice(codes);
+    }
+
+    fn release_keys_at(&mut self, frame: u32, release: u32) {
+        if frame >= release {
+            self.held_keys.clear();
+        }
+    }
+}
+
+/// Merges the in-process replay's held DirectInput scan codes (`0x80` per
+/// key) into a state that already contains the socket harness keys. Returns
+/// whether this running replay has used raw keys, including during its gap.
+/// A completed or failed script never leaves keys held.
+pub(crate) fn merge_keyboard_state(e: &Exec, out: &mut [u8]) -> bool {
+    if !e.shared().clock.replay_keys.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(script) = e.shared().clock.script.lock() else {
+        return false;
+    };
+    let Some(script) = script.as_ref().filter(|s| !s.done) else {
+        return false;
+    };
+    for &code in &script.held_keys {
+        if let Some(key) = out.get_mut(usize::from(code)) {
+            *key = 0x80;
+        }
+    }
+    true
 }
 
 /// A range of the harness's trace syntax.
@@ -207,14 +246,17 @@ pub fn boundary(e: &mut Exec, frame: u32) {
 }
 
 fn finish(e: &mut Exec, frame: u32, failed: Option<String>) {
-    let stop = {
-        let Ok(mut s) = e.shared().clock.script.lock() else {
-            return;
-        };
-        let Some(s) = s.as_mut() else { return };
+    let stop = e.shared().clock.script.lock().ok().and_then(|mut scripts| {
+        let s = scripts.as_mut()?;
         s.done = true;
-        s.stop_when_done
-    };
+        s.held_keys.clear();
+        Some(s.stop_when_done)
+    });
+    e.shared()
+        .clock
+        .replay_keys
+        .store(false, Ordering::Release);
+    let Some(stop) = stop else { return };
     let what = failed.map_or_else(
         || format!("replay done at frame {frame}"),
         |why| format!("replay failed at frame {frame}: {why}"),
@@ -317,6 +359,44 @@ fn step(e: &mut Exec, frame: u32, line: &str) -> Result<Step, String> {
             };
             if frame >= release {
                 e.shared().clock.buttons.store(0, Ordering::Release);
+            }
+            if frame >= until {
+                Ok(Step::Next(format!("ok frame {frame}")))
+            } else {
+                Ok(Step::Wait)
+            }
+        }
+        "key" => {
+            let (release, until) = if let Some(Started::Key(r, u)) = started(e) {
+                (r, u)
+            } else {
+                let codes = crate::harness::parse_key_codes(arg(1)?).map_err(str::to_owned)?;
+                let hold = parse_u32(arg(2)?)?;
+                let gap = words.get(3).map_or(Ok(hold), |w| parse_u32(w))?;
+                let release = frame
+                    .checked_add(hold)
+                    .ok_or("key hold frame overflow")?;
+                // The raw up-state needs one update even with an explicit
+                // zero gap, as the socket harness's deferred release does.
+                let until = release
+                    .checked_add(gap.max(1))
+                    .ok_or("key gap frame overflow")?;
+                if let Ok(mut s) = e.shared().clock.script.lock()
+                    && let Some(s) = s.as_mut()
+                {
+                    s.hold_keys(&codes);
+                }
+                e.shared()
+                    .clock
+                    .replay_keys
+                    .store(true, Ordering::Release);
+                set_started(e, Started::Key(release, until));
+                (release, until)
+            };
+            if let Ok(mut s) = e.shared().clock.script.lock()
+                && let Some(s) = s.as_mut()
+            {
+                s.release_keys_at(frame, release);
             }
             if frame >= until {
                 Ok(Step::Next(format!("ok frame {frame}")))
@@ -513,6 +593,11 @@ mod tests {
         assert_eq!(parse_buttons("start").unwrap(), 0x800);
         assert_eq!(parse_buttons("cross+up").unwrap(), 0x1040);
         assert!(parse_buttons("jump").is_err());
+        assert_eq!(
+            crate::harness::parse_key_codes("1c,0x39").unwrap(),
+            [0x1c, 0x39]
+        );
+        assert_eq!(crate::harness::parse_key_codes("1c,zz"), Err("bad key"));
     }
 
     #[test]
@@ -553,5 +638,15 @@ mod tests {
         let s = Script::new("# a comment\n\nwaitfor 0x10:4 01000000 # why\n  press start 3 0\n");
         assert_eq!(s.lines, ["waitfor 0x10:4 01000000", "press start 3 0"]);
         assert!(!s.done());
+    }
+
+    #[test]
+    fn key_holds_release_at_the_release_frame() {
+        let mut s = Script::default();
+        s.hold_keys(&[0x1c, 0x39]);
+        s.release_keys_at(9, 10);
+        assert_eq!(s.held_keys, [0x1c, 0x39]);
+        s.release_keys_at(10, 10);
+        assert!(s.held_keys.is_empty());
     }
 }
