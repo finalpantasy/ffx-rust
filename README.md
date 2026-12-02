@@ -1,7 +1,9 @@
-# ffx-rust
+# Final Fantasy X in Rust
 
 A reimplementation of Final Fantasy X (the Steam HD Remaster) in Rust,
 recovered by reverse engineering `FFX.exe`.
+
+**[Windows player guide](docs/player.md)** · [Playing and modding](#playing-and-modding) · [Current status](#status) · [Rust rewrite plan](docs/rewrite-plan.md)
 
 You need your own copy of the game. This repository contains no game code or
 data, and never will: binaries, archives and extracted files stay out of git.
