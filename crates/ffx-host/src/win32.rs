@@ -221,6 +221,9 @@ fn wait_multiple(e: &mut Exec, args: &Args) -> Ret {
 fn close_handle(e: &mut Exec, args: &Args) -> Ret {
     let closed = e.files().close(a(args, 0));
     e.shared().sync.remove(a(args, 0));
+    if !closed {
+        e.crt.last_error = 29; // ERROR_WRITE_FAULT
+    }
     Ret::eax(u32::from(closed))
 }
 
