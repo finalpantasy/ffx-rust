@@ -744,27 +744,48 @@ bytes a call, about 37 k a flip), 129 k `memset` calls (212 bytes), 3.7 M
 `InterlockedExchangeAdd` (worker threads) and fewer than 0.5 M of every
 other import.
 
-**Block functions called directly** (`FFX_HOST_FAST_IMPORTS=1` turns it on, off by
-default until D3D12 is measured). A port's cdecl call of `memcpy`, `memmove` or `memset`
-(`crt_memcpy_thunk` `0x00949256`, `crt_memset_thunk` `0x0094964c` and the
-import stubs) used to go through `route::call` into `Exec::call_in`: the
-words copied into `Args`, a port lookup, a thunk walk, the import call from
-Rust with its words written to the game stack (`Exec::on_game_stack`: the
-cdecl call carries twelve words, `StackWords` 12 a call) and a restore of
-`esp`. `Router::call_direct` now serves these on the words as they are
-(`Exec::call_block`): the same arena `copy_within` / `fill_bytes` the
-import's Rust side runs (`imports::BlockOp`), the destination returned in
+**Block functions called directly** (`FFX_HOST_FAST_IMPORTS=1` or
+`Options::fast_imports` turns it on; off by default). A port's cdecl call of
+`memcpy`, `memmove` or `memset` (`crt_memcpy_thunk` `0x00949256`,
+`crt_memset_thunk` `0x0094964c` and the import stubs) used to go through
+`route::call` into `Exec::call_in`: the words copied into `Args`, a port
+lookup, a thunk walk, the import call from Rust with its words written to the
+game stack (`Exec::on_game_stack`: the cdecl call carries twelve words,
+`StackWords` 12 a call) and a restore of `esp`. `Router::call_direct` can
+serve these on the words as they are (`Exec::call_block`): the same arena
+`copy_within` / `fill_bytes` the import's Rust side runs (`imports::BlockOp`,
+named by `DLL!name`, the C runtime's three only), the destination returned in
 `eax`, the stop checks and the call, import and per-import counters kept.
-Milestones on an import (`stop_at`), a port at the address and the test
-reference path take the generic call. The sampler no longer shows an import
-frame for them (their time is charged to the calling port).
+The index of addresses it serves (`Shared::fast_block`) is built once at boot
+from the import stubs and their thunks, without an address that has a port;
+a port or hook added after boot is not seen. Off, a direct call costs one
+relaxed load before it declines. It also declines for a milestone on an
+import (`stop_at`), a port at the address, another arity or convention, and
+the test reference path; the generic call takes those. The sampler no longer
+shows an import frame for served calls (their time is charged to the calling
+port).
 
-Measured with the standalone harness, quiet runs on a loaded machine
-(`FFX_HOST_FAST_IMPORTS=0` against `1`, medians of interleaved pairs, 4K
-Vulkan): slot 29 (5 pairs) `render_busy` 18.99 -> 15.68 ms, flips/s 52.6
--> 63.7, p99 27.4 -> 21.2 ms; slot 3 (3 pairs) `render_busy` 18.05 ->
-17.36 ms. The spread between runs is as large as the gain at slot 3 and the
-D3D12 runs are not in, which is why it stays opt-in.
+Correctness rests on `ffx-host`'s `tests/boot.rs` (byte-for-byte against the
+generic call for overlaps, a zero length and a fill byte over 255; the call
+and import counters; the declines), not on screenshots: two captures of the
+same run at identical settings already differ.
+
+Timing, from the standalone harness (`FFX_HOST_FAST_IMPORTS=0` against `1`,
+runs alternated on and off, 4K, loaded machine, `render_busy` medians; the
+spread between runs is as large as the gain in most rows):
+
+| Backend, slot | Runs per arm | off -> on |
+| --- | --- | --- |
+| Vulkan, 29 | 5 | 18.99 -> 15.68 ms (flips/s 52.6 -> 63.7, p99 27.4 -> 21.2 ms) |
+| Vulkan, 29 (earlier set) | 3 | 18.98 -> 18.63 ms (no clear gain) |
+| Vulkan, 3 | 3 | 18.05 -> 17.36 ms |
+| Vulkan, 3 (second set, other load) | 2 | 15.03 -> 14.53 ms |
+| D3D12, 29 only (partial) | 3 on, 2 off | 14.15 -> 13.39 ms (flips/s 70.9 -> 74.6, p99 18.2 -> 20.5 ms) |
+
+The Vulkan slot 29 gain is the one clear result; slot 3 and D3D12 point the
+same way but sit inside the run-to-run spread, and D3D12 has no slot 3 run at
+all. It stays opt-in until an interleaved run of at least five pairs per
+arm exists on D3D12 at slots 3 and 29.
 
 On Windows x64 there is no `SIGPROF`: a sampler thread suspends each
 game thread every `FFX_HOST_SAMPLE_US` microseconds (1000 by default),

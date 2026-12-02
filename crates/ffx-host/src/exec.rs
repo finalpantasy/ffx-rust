@@ -319,6 +319,8 @@ struct ImportFast {
     /// `memcpy`, `memmove` or `memset` of the C runtime (its third word
     /// is a byte count; [`crate::import_prof`]).
     mem: bool,
+    /// Which block function it is, when it is one with a Rust side.
+    block: Option<crate::imports::BlockOp>,
     /// Where its calls are counted ([`ImportNames::first`]: an import of
     /// the same name at an earlier index counts there).
     count: usize,
@@ -350,8 +352,13 @@ pub struct Shared {
     /// The C runtime's `memcpy`, `memmove` and `memset` by the address a
     /// port calls them at (the import thunks and the stubs), with the
     /// import's index: [`Router::call_direct`] runs these on the words
-    /// themselves (`FFX_HOST_FAST_IMPORTS=1`; empty otherwise).
+    /// themselves when [`Shared::fast_imports`] is on. Built once at boot
+    /// (the table and the thunks are fixed by then).
     fast_block: crate::table::AddrMap<(crate::imports::BlockOp, usize)>,
+    /// Whether [`Router::call_direct`] serves [`Shared::fast_block`]'s calls:
+    /// `FFX_HOST_FAST_IMPORTS=1` at start-up, or [`crate::Options::fast_imports`]
+    /// (off by default).
+    fast_imports: AtomicBool,
     /// The imports' names by index, for each thread's call counts.
     import_names: Arc<ImportNames>,
     /// Import stub address → index into `imports`' bound list.
@@ -523,6 +530,9 @@ impl Shared {
             imports: Imports::new(),
             import_fast: Vec::new(),
             fast_block: crate::table::AddrMap::default(),
+            fast_imports: AtomicBool::new(
+                std::env::var_os("FFX_HOST_FAST_IMPORTS").is_some_and(|v| v == "1"),
+            ),
             import_names: Arc::default(),
             stubs: crate::table::AddrMap::default(),
             routes: Vec::new(),
@@ -611,6 +621,9 @@ impl Shared {
                 run: b.and_then(|b| b.run),
                 raise: b.is_some_and(|b| b.name.ends_with("!RaiseException")),
                 mem: b.is_some_and(|b| is_mem_import(&b.name)),
+                block: b
+                    .filter(|b| b.run.is_some())
+                    .and_then(|b| crate::imports::BlockOp::of_name(&b.name)),
                 count: names.first(i),
             })
             .collect();
@@ -620,28 +633,17 @@ impl Shared {
 
     /// [`Shared::fast_block`]: every address a call to one of the block
     /// functions' imports ends at without a port in the way: the stubs
-    /// and the thunks that lead to them. Opt in with `FFX_HOST_FAST_IMPORTS=1`
-    /// (not measured on D3D12 yet, so off by default).
+    /// and the thunks that lead to them. Built once, at boot, whether or not
+    /// [`Shared::fast_imports`] is on; a port installed afterwards is not seen
+    /// (the table is fixed when the host boots).
     fn index_block_imports(&mut self) {
         self.fast_block.clear();
-        if std::env::var_os("FFX_HOST_FAST_IMPORTS").is_none_or(|v| v != "1") {
-            return;
-        }
-        let mut found = Vec::new();
-        for (&stub, &i) in &self.stubs {
-            let op = self
-                .import_fast
-                .get(i)
-                .and_then(|f| f.run)
-                .and_then(crate::imports::BlockOp::of);
-            if let Some(op) = op {
-                found.push((stub, op, i));
-            }
-        }
-        let mut entries: Vec<(u32, crate::imports::BlockOp, usize)> = Vec::new();
-        for &(stub, op, i) in &found {
-            entries.push((stub, op, i));
-        }
+        let found: Vec<(u32, crate::imports::BlockOp, usize)> = self
+            .stubs
+            .iter()
+            .filter_map(|(&stub, &i)| Some((stub, self.import_fast.get(i)?.block?, i)))
+            .collect();
+        let mut entries = found.clone();
         // (the thunks `find_thunks` patched: what their slot holds is the
         // stub; the same walk as a call from Rust makes)
         for &at in self.thunks.keys() {
@@ -656,6 +658,12 @@ impl Shared {
                 self.fast_block.insert(at, (op, i));
             }
         }
+    }
+
+    /// Turns [`Router::call_direct`]'s native `memcpy`/`memmove`/`memset`
+    /// on or off (`FFX_HOST_FAST_IMPORTS` sets it at start-up).
+    pub fn set_fast_imports(&self, on: bool) {
+        self.fast_imports.store(on, Ordering::Relaxed);
     }
 
     /// Copies each wrapped original's prologue (`Table::wrap`) into a
@@ -4180,8 +4188,12 @@ impl ffx_bridge::route::Router for Exec {
         if self.reference {
             return None;
         }
-        // (the C runtime's block functions: cdecl, nothing in a register)
+        // (the C runtime's block functions: cdecl, nothing in a register;
+        // opt-in, and the lookup is skipped while it is off)
         if conv == Conv::Cdecl {
+            if !self.shared.fast_imports.load(Ordering::Relaxed) {
+                return None;
+            }
             return self.call_block(addr, stack, float);
         }
         // (a COM stub is stdcall; another convention may carry `ecx` or
