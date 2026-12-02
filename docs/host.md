@@ -1501,7 +1501,9 @@ hook's `rust_audio.rs` is its other driver), with the same calls:
   silence, counted), so nothing the game sees depends on it. Off in
   harness games (their clock is virtual, as the hook keeps it off there)
   unless `FFX_RUST_AUDIO_OUT=1`; `FFX_RUST_AUDIO_OUT=0` keeps it off
-  anywhere.
+  anywhere. On Windows, `FFX_RUST_AUDIO_DEVICE_ID` pins a render endpoint
+  for the game and graphical launcher. See [audio output](formats/audio-platform.md#output-cratesffx-hooksrcrust_audio_outrs)
+  for the endpoint ID format and a command to list IDs.
 - **The feeder** (2026-11-15, m5-player-io): with the device on and the
   real clock (a player's run) and no capture, a thread of its own
   (`audio::feeder`) mixes the blocks, as FMOD's mixer runs on its own
