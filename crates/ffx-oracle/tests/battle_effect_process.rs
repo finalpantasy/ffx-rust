@@ -77,16 +77,22 @@ fn cases(a: &mut Oracle, b: &mut Oracle, rng: &mut Xorshift, synthetic: bool) {
     // The overlay's own functions leave stack-dependent bytes in globals:
     // the port calls them through trampolines that give them the stack
     // depth the original's frame does (its argument, return address,
-    // three saved registers).
+    // three saved registers). Phase 0 calls `+0xc` with only its `push 0`
+    // on the stack; phase 1 calls `+0x10` after `push 2` for
+    // `graphicVFXSetCurrentVFXType`, whose `add esp, 0xc` comes after the
+    // call (0x00787e12..0x00787e2c), so that frame is a word deeper.
     let mut tramps = Vec::new();
     if real {
         for slot in [0xc, 0x10] {
+            // the original's frame below the saved registers: `push 0`, and
+            // in phase 1 the `push 2` still there
+            let depth = if slot == 0x10 { 0x10u8 } else { 0xc };
             let target: u32 = ffx_bridge::Mem::read(&*b, own_funcs + slot);
             let at = a.alloc_code(&[0; 16]).unwrap();
             assert_eq!(b.alloc_code(&[0; 16]).unwrap(), at);
-            let mut code = vec![0x83, 0xec, 0x0c, 0x6a, 0x00, 0xe8];
+            let mut code = vec![0x83, 0xec, depth, 0x6a, 0x00, 0xe8];
             code.extend(target.wrapping_sub(at + 10).to_le_bytes());
-            code.extend([0x83, 0xc4, 0x10, 0xc3]);
+            code.extend([0x83, 0xc4, depth + 4, 0xc3]);
             poke(a, b, at, &code);
             tramps.push((target, at));
         }
