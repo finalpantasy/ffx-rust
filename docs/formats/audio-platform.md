@@ -554,10 +554,14 @@ What is left:
 
 ## Output (`crates/ffx-hook/src/rust_audio_out.rs`)
 
-With `FFX_RUST_AUDIO=1` and no `FFX_AUDIO_WAV`, the mix plays on the
-default render device through WASAPI in shared mode (the `wasapi` crate
-0.26, MIT, on the `windows` crate; 48 kHz stereo float, converted by
-Windows to the device's format). Each `EventSystem::update` appends its
+With `FFX_RUST_AUDIO=1` and no `FFX_AUDIO_WAV`, the mix plays through
+WASAPI in shared mode (the MIT-licensed `wasapi` 0.26 on the `windows`
+crate). Windows converts the 48 kHz stereo float mix to the device's
+format. Set `FFX_RUST_AUDIO_DEVICE_ID` to select a render
+endpoint by ID. An empty or non-Unicode ID, an unavailable endpoint,
+or a capture endpoint stops output and logs the error. Leaving the
+variable unset selects the default render device. Each
+`EventSystem::update` appends its
 block to a queue and never waits; an output thread feeds the device from
 the queue on the device's events. The device's clock never paces the
 game: an underrun (the device wants more than the game mixed, e.g. in a

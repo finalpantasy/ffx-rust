@@ -1,6 +1,7 @@
-//! The Rust engine's mix on the default output device (WASAPI, shared
-//! mode, through the `wasapi` crate, MIT), when `FFX_RUST_AUDIO=1` and no
-//! `FFX_AUDIO_WAV` is set (`docs/formats/audio-platform.md`, "Output").
+//! The Rust engine's mix on the default output device (or the endpoint
+//! selected by `FFX_RUST_AUDIO_DEVICE_ID`) through WASAPI shared mode,
+//! when `FFX_RUST_AUDIO=1` and no `FFX_AUDIO_WAV` is set
+//! (`docs/formats/audio-platform.md`, "Output").
 //!
 //! The game clock drives the mix: each `EventSystem::update` hands one
 //! block to [`push`], which only appends it to a queue and never waits. An
@@ -19,6 +20,7 @@
 //! 10 s the frames written, underruns and overruns to the hook log.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -30,6 +32,22 @@ const PREFILL: usize = 4800;
 /// Frames the queue keeps at most (0.5 s); older ones are dropped.
 const MAX_QUEUE: usize = 24_000;
 const RATE: u32 = 48_000;
+const DEVICE_ID_ENV: &str = "FFX_RUST_AUDIO_DEVICE_ID";
+
+/// Parses the optional environment value without conflating malformed values
+/// with an unset variable. An explicit value must never fall back to default.
+fn device_id_from_env(value: Option<&OsStr>) -> Result<Option<&str>, &'static str> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let id = value
+        .to_str()
+        .ok_or("FFX_RUST_AUDIO_DEVICE_ID is not valid Unicode")?;
+    if id.trim().is_empty() {
+        return Err("FFX_RUST_AUDIO_DEVICE_ID is empty");
+    }
+    Ok(Some(id))
+}
 
 static QUEUE: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
 static ON: AtomicBool = AtomicBool::new(false);
@@ -137,11 +155,34 @@ impl Drop for AudioScheduling {
 fn run() -> Result<(), String> {
     use wasapi::{Direction, SampleType, StreamMode, WaveFormat};
     let e = |x: wasapi::WasapiError| x.to_string();
+    let configured_id = std::env::var_os(DEVICE_ID_ENV);
+    let requested_id =
+        device_id_from_env(configured_id.as_deref()).map_err(|error| error.to_owned())?;
     let _ = wasapi::initialize_mta();
-    let device = wasapi::DeviceEnumerator::new()
-        .map_err(e)?
-        .get_default_device(&Direction::Render)
-        .map_err(e)?;
+    let enumerator = wasapi::DeviceEnumerator::new().map_err(e)?;
+    let (device, explicitly_selected_id) = match requested_id {
+        None => (
+            enumerator
+                .get_default_device(&Direction::Render)
+                .map_err(e)?,
+            None,
+        ),
+        Some(requested_id) => {
+            let device = enumerator.get_device(requested_id).map_err(|error| {
+                format!("{DEVICE_ID_ENV} endpoint {requested_id:?} is unavailable: {error}")
+            })?;
+            let direction = device.get_direction();
+            let actual_id = device.get_id().map_err(|error| {
+                format!("could not read the selected WASAPI endpoint ID: {error}")
+            })?;
+            if direction != Direction::Render {
+                return Err(format!(
+                    "{DEVICE_ID_ENV} endpoint {actual_id:?} has direction {direction}; expected Render"
+                ));
+            }
+            (device, Some(actual_id))
+        }
+    };
     let name = device.get_friendlyname().unwrap_or_default();
     let mut client = device.get_iaudioclient().map_err(e)?;
     let format = WaveFormat::new(32, 32, &SampleType::Float, RATE as usize, 2, None);
@@ -165,6 +206,11 @@ fn run() -> Result<(), String> {
     // A full mixer queue cannot cover a missed WASAPI wake. Give this thread
     // the Windows audio scheduling class so it can refill the device on time.
     let _scheduling = AudioScheduling::register();
+    if let Some(id) = explicitly_selected_id {
+        log(&format!(
+            "  rust audio out: selected explicit WASAPI render endpoint id {id:?}"
+        ));
+    }
     client.start_stream().map_err(e)?;
     let mut playing = false;
     let mut report = Instant::now();
@@ -204,6 +250,63 @@ fn run() -> Result<(), String> {
             let _ = client.stop_stream();
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_id_from_env;
+    use std::ffi::{OsStr, OsString};
+
+    #[test]
+    fn absent_device_id_selects_default() {
+        assert_eq!(device_id_from_env(None), Ok(None));
+    }
+
+    #[test]
+    fn explicit_device_id_is_preserved_exactly() {
+        assert_eq!(
+            device_id_from_env(Some(OsStr::new(" endpoint-id "))),
+            Ok(Some(" endpoint-id "))
+        );
+    }
+
+    #[test]
+    fn whitespace_only_device_id_fails_closed() {
+        assert_eq!(
+            device_id_from_env(Some(OsStr::new(" \t\r\n "))),
+            Err("FFX_RUST_AUDIO_DEVICE_ID is empty")
+        );
+    }
+
+    #[test]
+    fn empty_device_id_fails_closed() {
+        assert_eq!(
+            device_id_from_env(Some(OsStr::new(""))),
+            Err("FFX_RUST_AUDIO_DEVICE_ID is empty")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_device_id_fails_closed() {
+        use std::os::unix::ffi::OsStringExt;
+        let value = OsString::from_vec(vec![0xff]);
+        assert_eq!(
+            device_id_from_env(Some(&value)),
+            Err("FFX_RUST_AUDIO_DEVICE_ID is not valid Unicode")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_unicode_device_id_fails_closed() {
+        use std::os::windows::ffi::OsStringExt;
+        let value = OsString::from_wide(&[0xd800]);
+        assert_eq!(
+            device_id_from_env(Some(&value)),
+            Err("FFX_RUST_AUDIO_DEVICE_ID is not valid Unicode")
+        );
     }
 }
 
