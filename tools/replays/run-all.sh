@@ -232,8 +232,10 @@ else
     [[ "${FFX_NO_BUILD:-}" == 1 ]] || tools/build-hook.sh >/dev/null || exit 1
     export FFX_NO_BUILD=1  # run-game.sh installs the build above (FFX_HOOK_DLL, or target/)
 fi
-# FFX_REPLAY_BIN: the replay player already built (FFX_NO_BUILD=1 also skips this build)
-if [[ -z "$compare_only" && "${FFX_NO_BUILD:-}" != 1 && -z "${FFX_REPLAY_BIN:-}" ]]; then
+# The replay player is built on every run (as before). FFX_REPLAY_BIN (already
+# built elsewhere) or FFX_NO_REPLAY_BUILD=1 skips it. FFX_NO_BUILD covers only
+# the host/hook build above, which exports it, so it must not gate this build.
+if [[ -z "$compare_only" && -z "${FFX_REPLAY_BIN:-}" && "${FFX_NO_REPLAY_BUILD:-}" != 1 ]]; then
     cargo build -q --release -p ffx-harness --example replay || exit 1
 fi
 replay="${FFX_REPLAY_BIN:-${CARGO_TARGET_DIR:-$repo/target}/release/examples/replay}"

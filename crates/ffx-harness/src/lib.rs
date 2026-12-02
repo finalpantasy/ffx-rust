@@ -191,7 +191,7 @@ fn launcher_path(options: &Options) -> PathBuf {
 /// the replays run from Git Bash against Windows paths (docs/harness.md,
 /// "Replays on Windows").
 fn launcher_command(launcher: &Path) -> Command {
-    if cfg!(windows) && launcher.extension().is_some_and(|e| e == "sh") {
+    if needs_bash(launcher, cfg!(windows)) {
         let bash = std::env::var_os("FFX_BASH").unwrap_or_else(|| "bash".into());
         let mut cmd = Command::new(bash);
         cmd.arg(launcher);
@@ -199,6 +199,11 @@ fn launcher_command(launcher: &Path) -> Command {
     } else {
         Command::new(launcher)
     }
+}
+
+/// Whether `launcher` must be run through bash: a `.sh` script on Windows.
+fn needs_bash(launcher: &Path, windows: bool) -> bool {
+    windows && launcher.extension().is_some_and(|e| e == "sh")
 }
 
 /// The first slot's harness port (`FFX_HARNESS_PORT`, default 27100); slot
@@ -391,17 +396,23 @@ pub fn user_documents() -> Result<PathBuf> {
     let windows = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if cfg!(windows) {
         // A native Windows build (Git Bash): the path is the Windows one.
-        return if windows.is_empty() {
-            Err(Error::Launch("cannot find the Documents folder".into()))
-        } else {
-            Ok(PathBuf::from(windows))
-        };
+        return native_documents(&windows);
     }
     let out = Command::new("wslpath").arg(&windows).output()?;
     if !out.status.success() || windows.is_empty() {
         return Err(Error::Launch("cannot find the Documents folder".into()));
     }
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// The Documents folder of a native Windows build: PowerShell's answer
+/// as it is, or an error when it was empty.
+fn native_documents(windows: &str) -> Result<PathBuf> {
+    if windows.is_empty() {
+        Err(Error::Launch("cannot find the Documents folder".into()))
+    } else {
+        Ok(PathBuf::from(windows))
+    }
 }
 
 /// The folder the sandbox's saves are copied from: the user's game folder
@@ -633,6 +644,13 @@ fn test_display(settings: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A path of a native Windows build in Windows form: without the `\\?\`
+/// prefix that canonicalized paths carry, and with backslashes.
+fn native_windows_path(text: &str) -> String {
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    text.replace('/', "\\")
+}
+
 /// A WSL path as Windows sees it.
 ///
 /// # Errors
@@ -640,9 +658,7 @@ fn test_display(settings: &Path) -> Result<()> {
 pub fn windows_path(path: &Path) -> Result<String> {
     if cfg!(windows) {
         // A native Windows build (Git Bash): already a Windows path.
-        let text = path.display().to_string();
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        return Ok(text.replace('/', "\\"));
+        return Ok(native_windows_path(&path.display().to_string()));
     }
     let out = Command::new("wslpath").arg("-w").arg(path).output()?;
     if !out.status.success() {
@@ -1154,6 +1170,32 @@ fn hex(s: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_windows_paths_lose_the_verbatim_prefix_and_slashes() {
+        assert_eq!(native_windows_path(r"\\?\A:\x\y"), r"A:\x\y");
+        assert_eq!(native_windows_path("A:/x/y"), r"A:\x\y");
+        assert_eq!(native_windows_path(r"A:\x/y\z"), r"A:\x\y\z");
+        assert_eq!(native_windows_path(""), "");
+    }
+
+    #[test]
+    fn native_documents_needs_an_answer() {
+        assert_eq!(
+            native_documents(r"C:\Docs").unwrap(),
+            PathBuf::from(r"C:\Docs")
+        );
+        assert!(native_documents("").is_err());
+    }
+
+    #[test]
+    fn only_shell_scripts_on_windows_go_through_bash() {
+        let sh = Path::new("tools/run-game.sh");
+        assert!(needs_bash(sh, true));
+        assert!(!needs_bash(sh, false));
+        assert!(!needs_bash(Path::new("run-game.exe"), true));
+        assert!(!needs_bash(Path::new("run-game"), true));
+    }
 
     #[test]
     fn startup_wait_reads_whole_seconds_above_zero() {

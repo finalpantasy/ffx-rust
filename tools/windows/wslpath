@@ -9,8 +9,10 @@ while [[ $# -gt 0 ]]; do
         -u) mode=u ;;
         -a|-m) ;;
         --) shift; break ;;
+        -*) echo "wslpath: unknown option $1" >&2; exit 2 ;;
         *) break ;;
     esac
     shift
 done
+[[ $# -ge 1 ]] || { echo "usage: wslpath [-w|-u|-a|-m] PATH" >&2; exit 2; }
 exec cygpath -"$mode" -- "$1"

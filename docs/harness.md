@@ -2686,7 +2686,7 @@ with no WSL:
 export FFX_GAME_DIR='F:\Steam\steamapps\common\FINAL FANTASY FFX&FFX-2 HD Remaster'
 export FFX_INSTANCES_DIR=/f/ffx-replays/instances   # on the game's drive: the instances are hard links
 export FFX_HARNESS_DIR=... FFX_GAME_SLOT_DIR=...    # the harness's own folders (default ~/ffx-work/...)
-export FFX_SNAP_DIR='A:fx-replays\snap'           # Windows form: run folders (default %TEMP%fx-snap)
+export FFX_SNAP_DIR='A:\ffx-replays\snap'           # Windows form: run folders (default %TEMP%\ffx-snap)
 export FFX_REPLAY_SHOTS=... FFX_REPLAY_SHOTS_EXTRA=... FFX_REPLAY_AUDIO=... FFX_CAPTURES=...  # the recordings
 export FFX_NO_BUILD=1 FFX_HOOK_DLL=... FFX_HOST_EXE=... FFX_LAUNCH_EXE=... FFX_REPLAY_BIN=...  # prebuilt binaries
 FFX_REPLAY_SERIAL=1 tools/replays/run-all.sh [--record] <replay>...
