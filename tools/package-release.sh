@@ -101,6 +101,10 @@ if [[ $dev == 0 ]] && has_unicorn; then
     echo "package-release.sh: FFX_RELEASE_FEATURES has dev-unicorn (Unicorn, GPL-2.0): a release must not link it. Use --dev for a development package." >&2
     exit 2
 fi
+if [[ ",$features," == *,hardstop-test,* ]]; then
+    echo "package-release.sh: FFX_RELEASE_FEATURES has hardstop-test (a test hook that ends the game on purpose): a package must not carry it." >&2
+    exit 2
+fi
 if [[ $dev == 1 ]] && ! has_unicorn; then
     features="dev-unicorn${features:+,$features}"
 fi

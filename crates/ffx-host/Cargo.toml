@@ -62,6 +62,9 @@ default = ["dev-unicorn"]
 # then a call to an address with no Rust side is a hard stop that names
 # it (docs/host.md, "Without Unicorn").
 dev-unicorn = ["dep:unicorn-engine", "ffx-fpu/unicorn"]
+# Test hook of the hard-stop report (src/hardstop.rs): FFX_HARDSTOP_FORCE
+# ends the game thread on purpose. Never in a release.
+hardstop-test = []
 # Iggy's players on Ruffle (ffx-swf); without it the players are null.
 # Ruffle draws with wgpu already, so the wgpu back end comes with it.
 swf = ["dep:ffx-swf", "gfx-wgpu"]

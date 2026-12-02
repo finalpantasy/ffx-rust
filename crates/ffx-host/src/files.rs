@@ -98,6 +98,12 @@ fn replace_file(
     }
 }
 
+/// The last part of `path`, lossy.
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
 /// `<path>.tmp`, beside the file.
 fn tmp_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
@@ -116,6 +122,9 @@ pub struct Files {
     /// Handles written through a temporary file (`save-atomic-write`):
     /// the `.tmp` path and the final path it replaces at close.
     atomic: HashMap<u32, (PathBuf, PathBuf)>,
+    /// Handles of saves written in place (the fix off), by file name: a
+    /// hard stop with one open may leave that save incomplete.
+    in_place: HashMap<u32, String>,
     /// Folders already swept of stray `.tmp` files.
     swept: Vec<PathBuf>,
     next: u32,
@@ -132,6 +141,7 @@ impl Files {
             documents: None,
             open: HashMap::new(),
             atomic: HashMap::new(),
+            in_place: HashMap::new(),
             swept: Vec::new(),
             next: 0x1000,
             log: Vec::new(),
@@ -203,6 +213,14 @@ impl Files {
         atomic: bool,
     ) -> Option<u32> {
         let resolved = self.resolve(name);
+        // a save (or the settings) opened for a write that is not through a
+        // temporary file: [`Files::writes_in_progress`] reports it
+        let save_target = resolved.clone().filter(|(p, docs)| {
+            *docs
+                && write
+                && p.file_name()
+                    .is_some_and(|n| is_save_name(&n.to_string_lossy().to_ascii_lowercase()))
+        });
         let swap = resolved
             .as_ref()
             .filter(|(p, docs)| atomic && atomic_target(p, *docs, write, disposition))
@@ -244,8 +262,32 @@ impl Files {
         self.open.insert(self.next, f);
         if let Some(fin) = swap {
             self.atomic.insert(self.next, (tmp_path(&fin), fin));
+        } else if let Some((p, true)) = &save_target {
+            self.in_place.insert(self.next, file_name_of(p));
         }
         Some(self.next)
+    }
+
+    /// The saves and settings files with a write open: what a hard stop
+    /// right now would interrupt (`crate::hardstop`). A file written
+    /// through a temporary file is `safe` (the file on disk is still the
+    /// old one); one written in place is not.
+    #[must_use]
+    pub fn writes_in_progress(&self) -> Vec<crate::hardstop::SaveWrite> {
+        let mut out: Vec<crate::hardstop::SaveWrite> = self
+            .atomic
+            .values()
+            .map(|(_, fin)| crate::hardstop::SaveWrite {
+                name: file_name_of(fin),
+                safe: true,
+            })
+            .chain(self.in_place.values().map(|n| crate::hardstop::SaveWrite {
+                name: n.clone(),
+                safe: false,
+            }))
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     /// Deletes the stray `.tmp` files of an interrupted write in the folder
@@ -356,6 +398,7 @@ impl Files {
     /// rename retried for about 2 s, then a copy in place); if even that
     /// fails the temporary file is removed and the old file stays.
     pub fn close(&mut self, h: u32) {
+        self.in_place.remove(&h);
         let file = self.open.remove(&h);
         let Some((tmp, fin)) = self.atomic.remove(&h) else {
             return;
@@ -552,6 +595,70 @@ mod tests {
         assert!(fin.is_dir());
         assert!(!tmp.exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_hard_stop_in_a_write_leaves_the_old_save_and_names_the_write() {
+        let d = saves_dir("hardstop");
+        let save = d.join("docs/ffx_001");
+        std::fs::write(&save, b"old save").unwrap();
+        let mut f = files_in(&d);
+        assert_eq!(f.writes_in_progress(), vec![]);
+        let h = f.open_with(SAVE, true, 2, true).unwrap();
+        f.write(h, b"half of the new sav").unwrap();
+        // the hard stop: the report names the write as safe
+        assert_eq!(
+            f.writes_in_progress(),
+            vec![crate::hardstop::SaveWrite {
+                name: "ffx_001".into(),
+                safe: true
+            }]
+        );
+        // the process ends: nothing closes the handle, nothing renames
+        drop(f);
+        assert_eq!(std::fs::read(&save).unwrap(), b"old save");
+        assert_eq!(
+            std::fs::read(d.join("docs/ffx_001.tmp")).unwrap(),
+            b"half of the new sav",
+            "the half write stays as .tmp, never as the save"
+        );
+        // the next run sweeps it at its first save write and writes whole
+        let mut g = files_in(&d);
+        let h = g.open_with(SAVE, true, 2, true).unwrap();
+        assert_eq!(std::fs::read(d.join("docs/ffx_001.tmp")).unwrap(), b"");
+        g.write(h, b"new save").unwrap();
+        g.close(h);
+        assert_eq!(std::fs::read(&save).unwrap(), b"new save");
+        assert_eq!(g.writes_in_progress(), vec![], "closed: none in progress");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_save_written_in_place_is_named_as_unsafe_until_it_closes() {
+        let dir = saves_dir("hardstop-inplace");
+        let mut files = files_in(&dir);
+        let handle = files.open_with(SAVE, true, 2, false).unwrap();
+        assert_eq!(
+            files.writes_in_progress(),
+            vec![crate::hardstop::SaveWrite {
+                name: "ffx_001".into(),
+                safe: false
+            }]
+        );
+        files.close(handle);
+        assert_eq!(files.writes_in_progress(), vec![]);
+        // a read of a save and a write of another file are no save writes
+        std::fs::write(dir.join("docs/ffx_002"), b"x").unwrap();
+        let reader = files
+            .open_with(r"C:\FFXDocuments\ffx_002", false, 3, true)
+            .unwrap();
+        let other = files
+            .open_with(r"C:\FFXDocuments\other.dat", true, 2, true)
+            .unwrap();
+        assert_eq!(files.writes_in_progress(), vec![]);
+        files.close(reader);
+        files.close(other);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

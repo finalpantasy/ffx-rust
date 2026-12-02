@@ -51,6 +51,7 @@ same memory. The release runs no `FFX.exe` code.
 | `src/devsave.rs` | the harness's `devsave` and the archive reader under `debugLoadForViewer` (`docs/harness.md`, "Developer saves") |
 | `src/tcg_commit.rs` | Windows: commits Unicorn's translation buffers as they fill (below, "The 64-bit build on PC2") |
 | `src/player.rs` | a player's run (no arguments): the game folder (here, beside the program, Steam's libraries), the documents folder, `SteamAppId` (below, "A player's run") |
+| `src/hardstop.rs` | a player's run that ends on an error: the crash report, the message, the exit code (below, "A player's run", "Hard stops") |
 | `src/bin/ffx-rust.rs` | the program |
 | `tests/boot.rs` | the Linux check against the image |
 | `tests/table.rs` | the `ported!` lists in the table: entries, parity with Unicorn, the boot |
@@ -2608,6 +2609,76 @@ a desktop entry, Steam's launch options. It needs nothing else:
 `ffx-launch --rust` passes arguments, so it is not a player's run in
 this sense: it finds the game and the documents folder itself and
 passes them.
+
+### Hard stops
+
+A player's run for this purpose is `player_run` in `ffx-rust.rs`: a run
+with no arguments, or the launcher's (`FFX_LAUNCH_DEFAULT_MODS=1`), and
+neither the harness (`FFX_HARNESS`) nor `--replay`. It arms
+`src/hardstop.rs`. Every other run is untouched: no report, no box, exit
+status 0 after a failure as before (`tests/hard_stop.rs` checks both).
+
+What ends a player's run on a hard stop, and what it does (`hardstop.rs`,
+2026-12-01):
+
+- the main game thread's `Stop::Failed`: an `Error::Unported` (a call of
+  an `FFX.exe` address with no Rust side, in a build without Unicorn), a
+  bad access, an unstubbed import, a port that panicked (the panic hook
+  keeps its message, place and backtrace; `exec`'s `catch_unwind` turns it
+  into `Stop::Failed`);
+- a panic that leaves the run's thread (`guarded` in `ffx-rust.rs`);
+- a boot error.
+
+The program writes `ffx-rust-crash-<UTC>.txt` (first of
+`FFX_CRASH_REPORT_DIR`, the executable's folder, the game folder, the
+settings folder, the temporary folder; the newest five stay), shows the
+platform's message box once, and exits with `hardstop::EXIT_CODE` (3).
+The report has the version and `FFX_BUILD_COMMIT` (`build.rs`: `git
+rev-parse` in a release build, `dev` in others, the variable wins), the
+back end and the window's size (`gfx::wgpu` tells `set_gfx` when it
+configures the surface), the map id (`g_SaveData` `+0`) and story
+progress (`+0xbec`), the failed thread's return addresses by `ffx.sym`
+name, and the last 60 notes of `log::note` (kept only when armed). The
+redactor replaces the game, executable and documents folders, the home
+folder, the user's and the computer's names, any `Users/<name>` (either slash) or
+`/home/<name>`, and cuts backtrace source paths to the project's.
+
+The game is not saved: its state after a failure may be inconsistent.
+The saves on disk are protected by `Files` (`save-atomic-write`, docs/fixes.md):
+a save's write goes to `<name>.tmp` and replaces the file at `fclose` /
+`CloseHandle`, which a hard stop never reaches (no `Drop` commits it;
+`atomic_write_keeps_the_old_file_until_close`), so the old file stays and
+a `.tmp` is left for the next write's sweep. `Files::writes_in_progress`
+lists the writes open at the stop (the box and the report say so); a save
+written in place (the fix off) is named as possibly incomplete. A panic
+that leaves `run` has dropped `Exec` and `Files` with it, so `guarded`
+passes `Facts::default()`, whose `writes` is `None`: the report says
+"could not check whether a save or settings write was in progress" and the
+box does not call the saves safe (`saves_line`, `message`). A boot error
+passes `Facts::before_start()`: no save can be open then. The rename retry
+and the copy in place at close (`Files::close`, docs/fixes.md) are the one
+case where a stop can still cut a save short, and `docs/player.md` says so.
+
+The message box is `ffx_launch::shell::message_box` (`MessageBoxW` with no
+owner window), with `MB_TOPMOST | MB_SETFOREGROUND` so it comes over a
+borderless or full-screen game window. Only the headless platform (the box
+is a line on stderr) has been run; the Windows box's stacking over a
+full-screen window has not been checked on a screen. The game threads are
+told to stop and joined for up to 2 s before the box opens
+(`join_threads`); the audio output then has nothing more to play (not
+measured with a box open). `tools/package-release.sh` refuses
+`hardstop-test` in `FFX_RELEASE_FEATURES`.
+
+A failed game thread that is not the main one ends alone
+(`Exec::end`); it gets a report (at most three a run) and a note, no box.
+
+`FFX_HARDSTOP_FORCE=unported|panic|unwind` (feature `hardstop-test`, never in a
+release; `FFX_HARDSTOP_AFTER` calls of `Phyre_PTimerWin32_GetTime`, default
+200) ends the main thread on purpose: `unported` calls `lua_getfield`
+(`0x0094b030`), which has no Rust side, so the build without Unicorn raises
+the real `Error::Unported`; `panic` panics inside a port (the executor
+catches it: a failed main thread); `unwind` panics in `run` itself after
+the boot, so `guarded` reports it with the saves unchecked.
 
 ## Building for Windows
 

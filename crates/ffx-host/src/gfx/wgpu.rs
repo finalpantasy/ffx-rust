@@ -3824,6 +3824,7 @@ impl Wgpu {
         };
         surface.configure(&dev.device, &config);
         dev.present.note(&config, sync, &dev.info);
+        crate::hardstop::set_gfx(&dev.info, ww, wh);
         dev.config = Some(config);
         if dev.blit.as_ref().is_none_or(|b| b.0 != format) {
             dev.blit = Some(make_blit(&dev.device, format));

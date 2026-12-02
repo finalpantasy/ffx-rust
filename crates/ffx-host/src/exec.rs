@@ -2006,6 +2006,8 @@ impl Exec {
                     && let Stop::Failed(text, eip) = &why
                 {
                     eprintln!("ffx-host: {line}");
+                    // a player's run: a report of it (no box; the run goes on)
+                    crate::hardstop::thread_failed(self, text, *eip);
                     self.shared.sync.thread_failed(crate::sync::Failure {
                         thread: self.id,
                         why: text.clone(),
