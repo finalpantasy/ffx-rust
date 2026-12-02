@@ -2482,6 +2482,33 @@ that starts the harness by hand can set `FFX_FIXES` the same way.
   closing line). Every other command (`snapshot`, `fpucw`,
   the overlay and editor commands, `cursor`, `threads`)
   answers `err ... not served by ffx-rust yet`.
+- **In-process replays.** `ffx-rust --replay FILE` runs a script inside
+  the host at update boundaries. It
+  accepts the command subset listed in `crates/ffx-host/src/replay.rs`,
+  including `waitfor`, `press`, `wait`, `pin`, `audiomark`, and
+  `key <scan-codes> <frames> [gap]`. Use `press` for PS2 buttons and `key`
+  for the title, Flash and PC menus that read the raw keyboard state.
+  Enter is `1c`, Esc is `01`, and Up/Down/Left/Right are
+  `c8`/`d0`/`cb`/`cd`. Pass comma-separated hexadecimal bytes with an
+  optional `0x` prefix for each code.
+
+  ```text
+  # Hold Enter for 3 updates and release it for 20.
+  key 1c 3 20
+  # Hold Down for 3 updates and release it for 3.
+  key d0 3
+  ```
+
+  Timing follows game updates, so elapsed wall time can vary.
+
+  | Part | Rule |
+  |---|---|
+  | Hold | Release the keys at the starting boundary plus `frames` |
+  | Gap | Wait `gap` more updates before the next command. Defaults to `frames`. |
+  | Zero gap | Allow one update with the keys released before the next command |
+
+  The host adds replay keys to both real-device and headless DirectInput
+  keyboard states, then clears them when the script finishes or fails.
 - **Frames** (2026-10-29, host-pc2) are updates, as in the hook: frame `n`
   is the boundary after `n` updates, the entry of `FFXApplication_animate`,
   which `ffx-host`'s clock wraps (`docs/host.md`, "The clock"). There, on
