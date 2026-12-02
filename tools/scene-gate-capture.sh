@@ -64,12 +64,24 @@ if [ "$mode" = rust ]; then
     export FFX_NO_BUILD=1
     limit=14400
 else
-    tools/build-hook.sh > /dev/null || exit 1
+    [ "${FFX_NO_BUILD:-}" = 1 ] || tools/build-hook.sh > /dev/null || exit 1
     limit=1800
 fi
+<<<<<<< HEAD
 cargo build -q --release -p ffx-harness --example replay || exit 1
 FFX_FIXES="${FFX_REPLAY_FIXES:-none}" FFX_GFX=1 FFX_TEST_VOLUME=0 FFX_GAME_DIR="${FFX_GAME_DIR:-$HOME/steam-games/FFX-X2-HD}" timeout "$limit" \
     target/release/examples/replay "$script" "$win\\draw.trace" $arg > "$lin/replay.out" 2>&1
+=======
+# FFX_REPLAY_BIN (already built) or FFX_NO_REPLAY_BUILD=1 skips the replay build;
+# FFX_NO_BUILD covers only the host/hook build and must not gate it.
+if [ -z "${FFX_REPLAY_BIN:-}" ] && [ "${FFX_NO_REPLAY_BUILD:-}" != 1 ]; then
+    cargo build -q --release -p ffx-harness --example replay || exit 1
+fi
+replay="${FFX_REPLAY_BIN:-${CARGO_TARGET_DIR:-target}/release/examples/replay}"
+[ -x "$replay" ] || replay="$replay.exe"
+FFX_GFX=1 FFX_TEST_VOLUME=0 FFX_GAME_DIR="${FFX_GAME_DIR:-$HOME/steam-games/FFX-X2-HD}" timeout "$limit" \
+    "$replay" "$script" "$win\\draw.trace" $arg > "$lin/replay.out" 2>&1
+>>>>>>> claude/replays
 status=$?
 rm -rf "$dst"; mkdir -p "$dst"
 cp "$lin/replay.out" "$dst/"
