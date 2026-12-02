@@ -2455,6 +2455,20 @@ fn fios_read_stub(t: &mut Twins, cursor: u32, left: u32) {
 /// runs as the original's in both oracles.
 #[test]
 fn l3_create_video_index_map() {
+    create_video_index_map_cases(false);
+}
+
+/// `PhyFMVPlayerManager_createVideoIndexMap` with the voice language
+/// Japanese (`ffx_bridge::voice`): the port on any language reads what the
+/// original reads on `audio_kind(language, true)`, so a Western text reads
+/// the Japanese list and the movies are the Japanese ones.
+#[test]
+fn l3_create_video_index_map_japanese_voice() {
+    create_video_index_map_cases(true);
+}
+
+#[allow(clippy::too_many_lines)] // the setup, then the cases
+fn create_video_index_map_cases(japanese: bool) {
     for (name, mut t) in Twins::all() {
         let mut rng = Rng(0x5eed_82f0);
         let language = t.zeros(4);
@@ -2490,7 +2504,16 @@ fn l3_create_video_index_map() {
             let w = format!("{name} {i}");
             t.fresh(&mut rng, &tags);
             t.ret(l3::LOCALIZATION, language);
-            t.w32(language, rng.pick(&[0, 1, 2, 3, 3, 4]));
+            let lang = rng.pick(&[0, 1, 2, 3, 3, 4]);
+            t.w32(language, lang);
+            // the original reads the language the port's voice setting
+            // makes of the text's; the port reads the text's, and the cell
+            // is put back to the original's after, as the diff compares it
+            let heard = ffx_bridge::voice::audio_kind(lang, japanese);
+            if japanese {
+                assert_eq!(heard == 0, matches!(lang, 0..=2), "language {lang}");
+                t.a.write(language, &heard.to_le_bytes()).unwrap();
+            }
             t.ret(l3::STREAM_PREFIX, prefix);
             let r = rng.next() | 1;
             t.ret(l3::FIOS_OPEN, rng.pick(&[r, r, r, r, 0]));
@@ -2530,7 +2553,10 @@ fn l3_create_video_index_map() {
                 // (+0x17); up to ebp-8, where __chkstk leaves ecx
                 &[(0, 0x10), (0x18, 0x335c - 0x18)],
                 |g| {
-                    l3::create_video_index_map(g, frame, this, english);
+                    l3::create_video_index_map_with(g, frame, this, english, japanese);
+                    if japanese {
+                        g.write(language, heard);
+                    }
                     Out::None
                 },
             );

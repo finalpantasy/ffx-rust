@@ -298,6 +298,10 @@ desktop entry or bundle, not from the window.
   wgpu's first choice there, the SETTING window showed whole black frames
   now and then: 12 to 20 in 600 captured frames, none in 1800 on
   Direct3D 12; `WGPU_BACKEND` overrides it);
+- SETTING has a "Voice" row below Text (30 px: with Mods, the window is
+  425 × 570): "Same as text" or "日本語 (Japanese)", saved as
+  `VoiceLanguage=` only when it is not the default or the file already has
+  the key (`src/settings.rs`; `docs/voice-language.md`);
 - SETTING has a "Mods" section below Video (the window is 60 px taller:
   425 × 540): the mods that run and a "Mod settings…" button, which opens
   a window of its own listing every mod (`mods/` beside the launcher

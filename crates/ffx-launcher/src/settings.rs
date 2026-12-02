@@ -18,6 +18,16 @@ pub const LANGUAGES: [(&str, &str); 8] = [
     ("kr", "한국어"),
 ];
 
+/// The voice languages (ffx-rust's `VoiceLanguage=` key,
+/// `docs/voice-language.md`): `follow` plays the voices, sound effects and
+/// movies of the text language, as the original; `jp` the Japanese ones
+/// whatever the text.
+pub const VOICE_LANGUAGES: [(&str, &str); 2] =
+    [("follow", "Same as text"), ("jp", "日本語 (Japanese)")];
+
+/// The key of the voice language.
+pub const VOICE_KEY: &str = "VoiceLanguage";
+
 /// The screen modes: key and the built-in name (`SettingsLoc.xml` names
 /// them per language).
 pub const SCREEN_MODES: [(&str, &str); 3] = [
@@ -147,6 +157,8 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dialog {
     pub language: usize,
+    /// The voice language: an index into [`VOICE_LANGUAGES`].
+    pub voice: usize,
     pub resolutions: Vec<String>,
     /// `None` only when no resolution is offered (the original's
     /// `SelectedItem` is null and its OK throws; ours keeps the file's).
@@ -206,6 +218,11 @@ impl Dialog {
             .position(|(k, _)| *k == lang)
             .or_else(|| LANGUAGES.iter().position(|(k, _)| *k == "en"))
             .unwrap_or(0);
+        // an unknown value follows the text
+        let voice = VOICE_LANGUAGES
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(get(VOICE_KEY, "follow").trim()))
+            .unwrap_or(0);
         let resolutions = offered_resolutions(display);
         let res = get("Resolution", "1280x720");
         // ComboBox.Text on a drop-down list: the item with that text (exact,
@@ -249,6 +266,7 @@ impl Dialog {
             .clamp(0, 100);
         Self {
             language,
+            voice,
             resolutions,
             resolution,
             resolution_fallback: res,
@@ -279,6 +297,11 @@ impl Dialog {
         s.set("Quality", &self.qualities[self.quality].key);
         s.set("Mute", if self.mute { "On" } else { "Off" });
         s.set("MasterVolume", &self.volume.to_string());
+        // ffx-rust's key: written only when the player chose Japanese or the
+        // file has it already, so a default save is the original's bytes
+        if self.voice != 0 || s.get(VOICE_KEY).is_some() {
+            s.set(VOICE_KEY, VOICE_LANGUAGES[self.voice].0);
+        }
     }
 }
 
@@ -396,6 +419,60 @@ mod tests {
         // no offered resolution at all: the file's stays
         let d = Dialog::new(Some(&f), &|_| None, &[]);
         assert_eq!(d.resolution_text(), "3440x1440");
+    }
+
+    #[test]
+    fn the_voice_language_follows_the_text_unless_chosen() {
+        let d = Dialog::new(None, &|_| None, &all());
+        assert_eq!(VOICE_LANGUAGES[d.voice].0, "follow");
+        let f = Settings::parse(
+            b"Language=en
+VoiceLanguage=JP
+",
+        )
+        .unwrap();
+        let d = Dialog::new(Some(&f), &|_| None, &all());
+        assert_eq!(VOICE_LANGUAGES[d.voice].0, "jp");
+        // an unknown value follows the text
+        let f = Settings::parse(
+            b"VoiceLanguage=klingon
+",
+        )
+        .unwrap();
+        assert_eq!(Dialog::new(Some(&f), &|_| None, &all()).voice, 0);
+    }
+
+    #[test]
+    fn the_voice_key_is_written_only_when_it_matters() {
+        // a default save never adds it (the original launcher's bytes)
+        let mut s = None;
+        Dialog::new(None, &|_| None, &all()).save_into(&mut s);
+        assert!(
+            !String::from_utf8(s.unwrap().to_bytes())
+                .unwrap()
+                .contains("Voice")
+        );
+        // Japanese is written, after the original's six keys
+        let mut s = None;
+        let d = Dialog {
+            voice: 1,
+            ..Dialog::new(None, &|_| None, &all())
+        };
+        d.save_into(&mut s);
+        assert!(
+            s.unwrap()
+                .to_bytes()
+                .ends_with(b"MasterVolume=100\r\nVoiceLanguage=jp\r\n")
+        );
+        // back to following the text rewrites a key the file has
+        let mut s = Settings::parse(b"VoiceLanguage=jp\r\nLanguage=en\r\n");
+        Dialog::new(s.as_ref(), &|_| None, &all()).save_into(&mut s);
+        let d = Dialog {
+            voice: 0,
+            ..Dialog::new(s.as_ref(), &|_| None, &all())
+        };
+        d.save_into(&mut s);
+        assert_eq!(s.unwrap().get("VoiceLanguage"), Some("follow"));
     }
 
     #[test]
