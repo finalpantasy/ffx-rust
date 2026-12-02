@@ -75,6 +75,15 @@ pub struct Assets {
 }
 
 impl Assets {
+    /// No archive and no pictures: the dialog's tests draw with the fallbacks.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            data: None,
+            textures: HashMap::new(),
+        }
+    }
+
     /// A picture of the archive (`Program.LoadVBFImage`, cached), `None`
     /// when it is missing.
     pub fn texture(&mut self, ctx: &egui::Context, path: &str) -> Option<TextureHandle> {

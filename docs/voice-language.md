@@ -55,9 +55,13 @@ Not changed, on purpose:
   0x858210, 0x8ad4d0, `Game_InitFileSystem`): they use `+0` for things
   that are not audio (file system layout and text handling), so the
   override sits at the two audio sites, not at the source.
-- `initSubtitleTimestamps` (0x6d98e0), `readCreditsText` (0x6da550) and
-  `initPauseMenuAssets` (0x6d9570) have no callers on the PC build; the
-  subtitle timing the game uses comes from the text files, not from these.
+- `initSubtitleTimestamps` (0x6d98e0, which would load `Video/<lang>/timestamp_*.txt`),
+  `readCreditsText` (0x6da550) and `initPauseMenuAssets` (0x6d9570) have no
+  callers on the PC build, and nothing holds a pointer to them or to the
+  `timestamp_` strings. No port exists for them and none is needed: the
+  movie subtitles are drawn by the event scripts from the text-language
+  files, so a Japanese movie with English text shows the English subtitles.
+  The live runs below opened no `timestamp_*.txt`.
 - Asia kind 3 keeps its own audio.
 
 Limits: only Japanese voices are an option for now (other languages are
@@ -96,8 +100,36 @@ English subtitles the US movie would (the same text files).
   (`"/ffx/proj/sound/us"`, 0x00b5ea78), not a language byte, so the original
   opens them under Japanese text too; the Shout voice itself is the FMOD
   bank above (`Voice/JP`).
-- Not run in the game: a battle, an FMV and a listening test (the
-  in-process replays cannot `load direct`, and the new game did not reach a
-  movie or a battle in 8,000 updates). Both are covered by the oracle
-  tests above (the battle stream's `SFX +2` byte and the video list
-  choice are what they compare).
+- `createVideoIndexMap` has one caller, and it passes `english = 0`, so the
+  original reads only the first filename column and the Asia and English
+  columns of the list are never used by the game. The port keeps that.
+- Live runs (2026-12-01, the release build on copies of a real settings
+  folder and saves, `Language=en`, headless, `FFX_RUST_AUDIO_OUT=0`, a
+  mix WAV captured with `FFX_AUDIO_WAV`; the real folder's hashes were
+  the same before and after):
+  - Movie 2 (`IWK`) started with `graphicInitFMVPlayer(2, 0)` and
+    `graphicPlayVideo`: `jp` opened `Video/JP/FFX_VideoList.txt` and
+    `Video/IWK_jp.webm`; `follow` opened `Video/US/FFX_VideoList.txt` and
+    `Video/IWK_us.webm`. Neither opened a `timestamp_*.txt`. The mix over
+    the movie window was non-silent in both (peak about 1.0). The
+    screenshots show the field, not a movie frame, so the picture and the
+    subtitles of an FMV were not seen.
+  - A salvage-ship battle with a Shout and a battle voice: `jp` opened
+    `Sound_PC/voice/jp/ffx_jp_voice01.fev`, `ffx_jp_voice_btl.fev` and
+    its banks, `Voice/JP/VoiceFevMapper.txt` and `SFX/JP/*` text files;
+    `follow` opened the same under `us`. No hard stop in either run; the
+    mix over the battle window was non-silent in both (peak 0.84 for `jp`,
+    0.87 for `follow`). That the audible line is Japanese is shown by the
+    file names the game opened, not by listening.
+- Preload quirk: the original's preload table (`h4_l1` `PRELOAD`, data
+  change 0x7f) names only `ffx_us_voice08`. `Voice/JP` does hold
+  `ffx_jp_voice08.fev` and the Japanese mapper maps that data to it, but
+  the original never preloads it, so under `jp` that one preload is
+  skipped, as in the original under Japanese text. This is the original's
+  behavior, kept; the bank loads when a line needs it.
+- Verified by the oracle only (the port against the original's machine
+  code, not in a running game): the `soundInit` and `createVideoIndexMap`
+  results with the Japanese byte, and the default staying identical.
+  Verified in the game: the file-open census, the movie, the battle and
+  the settings round trip above. Not verified anywhere: listening to the
+  voices, an FMV's picture and subtitles, the other languages.

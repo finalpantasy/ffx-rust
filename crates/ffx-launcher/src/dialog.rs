@@ -143,18 +143,21 @@ impl DialogWindow {
         // pushed it down
         let low = |y: f32| if y >= AUDIO_Y { y + VOICE_H } else { y };
         let at = |x: f32, y: f32, w: f32, h: f32| {
-            Rect::from_min_size(o + Vec2::new(x, low(y)), Vec2::new(w, h))
+            seen(Rect::from_min_size(
+                o + Vec2::new(x, low(y)),
+                Vec2::new(w, h),
+            ))
         };
         let sans = |px: f32| FontId::new(px, FontFamily::Name(SANS.into()));
         let painter = ui.painter().clone();
         let label = |x: f32, y: f32, text: &str, px: f32, color: Color32| {
-            painter.text(
+            seen(painter.text(
                 o + Vec2::new(x, low(y)),
                 egui::Align2::LEFT_TOP,
                 text,
                 sans(px),
                 color,
-            );
+            ));
         };
         // 15.75 pt and 9.75 pt Microsoft Sans Serif at 96 dpi
         let (big, small) = (21.0, 13.0);
@@ -382,6 +385,21 @@ impl DialogWindow {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The rectangle of every control and label `controls` placed (tests).
+    static SEEN: std::cell::RefCell<Vec<Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A control's or label's rectangle, kept for the layout test.
+#[allow(clippy::missing_const_for_fn)]
+#[inline]
+fn seen(r: Rect) -> Rect {
+    #[cfg(test)]
+    SEEN.with(|s| s.borrow_mut().push(r));
+    r
+}
+
 /// A drop-down list (`ComboBoxStyle.DropDownList`).
 fn combo(ui: &mut egui::Ui, r: Rect, id: &str, selected: &mut usize, items: &[String]) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
@@ -404,4 +422,110 @@ fn sunken(p: &egui::Painter, r: Rect) {
     p.line_segment([r.left_top(), r.left_bottom()], (1.0, dark));
     p.line_segment([r.left_bottom(), r.right_bottom()], (1.0, light));
     p.line_segment([r.right_top(), r.right_bottom()], (1.0, light));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws the dialog once with no archive (headless: egui's own run, no
+    /// window) and returns the rectangle of every control and label and the
+    /// bounds of everything the frame painted.
+    fn render() -> (Vec<Rect>, Rect) {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let base = defs.families[&FontFamily::Proportional].clone();
+        defs.families.insert(FontFamily::Name(SANS.into()), base);
+        ctx.set_fonts(defs);
+        let mut window = DialogWindow::new(
+            None,
+            &Texts::default(),
+            &["1280x720".to_owned(), "1920x1080".to_owned()],
+            std::sync::Arc::default(),
+        );
+        window.mods_summary = "yuta.fps-unlock, ffx-rust.example".to_owned();
+        let mut assets = Assets::empty();
+        let raw = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            ..Default::default()
+        };
+        let mut out = Out {
+            outcome: Outcome::Open,
+            volume: None,
+        };
+        let mut frame = |ctx: &egui::Context| {
+            SEEN.with(|s| s.borrow_mut().clear());
+            ctx.run_ui(raw(), |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        window.controls(ui, Pos2::ZERO, &mut assets, &mut out);
+                    });
+            })
+        };
+        // the first pass lays the fonts out; the second is the one measured
+        frame(&ctx).textures_delta.clear();
+        let mut full = frame(&ctx);
+        full.textures_delta.clear();
+        let rects = SEEN.with(|s| s.borrow().clone());
+        let mut painted = Rect::NOTHING;
+        for clipped in ctx.tessellate(full.shapes, full.pixels_per_point) {
+            if let egui::epaint::Primitive::Mesh(m) = clipped.primitive {
+                for v in &m.vertices {
+                    painted.extend_with(v.pos);
+                }
+            }
+        }
+        (rects, painted)
+    }
+
+    #[test]
+    fn every_control_fits_inside_the_window() {
+        let (rects, painted) = render();
+        let window = Rect::from_min_size(Pos2::ZERO, SIZE);
+        // labels are measured text: a pixel of slack for the glyph edges
+        let slack = window.expand(1.0);
+        assert!(rects.len() > 20, "only {} controls placed", rects.len());
+        for r in &rects {
+            assert!(slack.contains_rect(*r), "{r:?} is outside {window:?}");
+        }
+        assert!(
+            slack.contains_rect(painted),
+            "the frame painted {painted:?}, outside {window:?}"
+        );
+        // the buttons are the last row: the window ends just under them
+        let bottom = rects.iter().map(|r| r.max.y).fold(0.0, f32::max);
+        assert!(
+            bottom <= SIZE.y && bottom > SIZE.y - 40.0,
+            "bottom {bottom}"
+        );
+    }
+
+    #[test]
+    fn the_voice_row_sits_between_the_text_row_and_the_audio_heading() {
+        let (rects, _) = render();
+        let voice = rects
+            .iter()
+            .find(|r| (r.min.y - 76.0).abs() < 0.5 && (r.width() - 199.0).abs() < 0.5)
+            .expect("the voice combo box");
+        let text = rects
+            .iter()
+            .find(|r| (r.min.y - 50.0).abs() < 0.5 && (r.width() - 199.0).abs() < 0.5)
+            .expect("the text combo box");
+        assert!(voice.min.y >= text.max.y, "{voice:?} under {text:?}");
+        // the next thing under it is the Audio heading, moved down by the row
+        let audio = rects
+            .iter()
+            .filter(|r| r.min.y > voice.max.y && r.min.x < 30.0)
+            .map(|r| r.min.y)
+            .fold(f32::MAX, f32::min);
+        assert!(
+            voice.max.y <= audio,
+            "{voice:?} over the heading at {audio}"
+        );
+        assert!(
+            (audio - (104.0 + VOICE_H)).abs() < 1.0,
+            "heading at {audio}"
+        );
+    }
 }

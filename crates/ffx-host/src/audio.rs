@@ -872,9 +872,6 @@ fn system_create_sound(e: &mut Exec, args: &Args) -> Ret {
     let (name, mode, exinfo, out) = (a(args, 1), a(args, 2), a(args, 3), a(args, 4));
     let movie = name == 0 && (mode & 0x8 != 0 || exinfo != 0);
     let text = cstr(e, name);
-    if let Some(t) = text.as_ref().filter(|_| !movie) {
-        crate::log::note(&format!("fmod: System::createSound {t}"));
-    }
     let r = with(e, |s| {
         let h = s.handle();
         if movie {
