@@ -1082,7 +1082,7 @@ direct against about 65 ns generic. Times the 10.5k to 15.5k calls of a flip,
 that is an estimate of 0.3 to 0.5 ms a flip, not a measured gain: in-game A/B
 runs (Vulkan and D3D12, back to back) did not resolve it (Vulkan favored the
 direct path by about 0.9 ms against about 1.5 ms of noise, D3D12 showed it
-slightly worse), so no end-to-end number is claimed.
+slightly worse; the rc5.1 pairs, run on a loaded machine, had the build with the direct path slower in 3 of 5 Vulkan and both D3D12 pairs), so no end-to-end number is claimed and the default-on choice rests on the micro-benchmark estimate.
 
 The spot sampler (`exec/spot.rs`) sees the direct path as a Trap frame, as it
 does the trap path, so D3D time is still charged to a Trap and not to the
