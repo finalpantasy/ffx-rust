@@ -48,11 +48,14 @@ pub enum Fix {
     /// `bribe-gil-overflow`: a bribe of 16,777,216 gil or more keeps its
     /// chance instead of wrapping.
     BribeGilOverflow,
+    /// `english-text-typos`: typos in the English game text are corrected
+    /// as the tables load.
+    EnglishTextTypos,
 }
 
 impl Fix {
     /// Every fix, in bit order.
-    pub const ALL: [Fix; 9] = [
+    pub const ALL: [Fix; 10] = [
         Fix::FarplaneVideo,
         Fix::BattleOver16Hits,
         Fix::RumbleGraded,
@@ -62,6 +65,7 @@ impl Fix {
         Fix::SaveAtomicWrite,
         Fix::XinputSlotOrder,
         Fix::BribeGilOverflow,
+        Fix::EnglishTextTypos,
     ];
 
     /// The id players and `FFX_FIXES` use (the settings key).
@@ -77,6 +81,7 @@ impl Fix {
             Fix::SaveAtomicWrite => "save-atomic-write",
             Fix::XinputSlotOrder => "xinput-slot-order",
             Fix::BribeGilOverflow => "bribe-gil-overflow",
+            Fix::EnglishTextTypos => "english-text-typos",
         }
     }
 

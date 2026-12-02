@@ -4,6 +4,8 @@
 //! - [`Table`] reads and writes the container byte for byte.
 //! - [`schema`] describes each table's records.
 //! - [`export`] turns a table into editable TOML and applies edits back.
+//! - [`text_fix`] holds the English typo corrections applied as the text
+//!   tables load (the `english-text-typos` fix).
 //!
 //! The format is described in `docs/formats/kernel.md`.
 
@@ -12,6 +14,7 @@ mod export;
 pub mod record;
 pub mod schema;
 mod table;
+pub mod text_fix;
 
 pub use export::{export, import};
 pub use schema::{Field, Kind, SCHEMAS, SHARED_SCHEMAS, Schema};

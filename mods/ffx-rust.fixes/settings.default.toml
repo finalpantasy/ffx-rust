@@ -42,3 +42,7 @@ xinput-slot-order = true
 # @label Bribe gil overflow
 # @restart
 bribe-gil-overflow = true
+# Typos in the English text (a Scan entry, a line of dialogue) are corrected.
+# @label English text typos
+# @restart
+english-text-typos = true

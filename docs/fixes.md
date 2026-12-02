@@ -156,6 +156,7 @@ followed. Run once.
   path (and the Null path for the flags), not a window.
 - Other languages: only `fal_jp.webm` ran; the per-language
   `FFX_VideoList.txt` was not varied.
+| `english-text-typos` | Three typos in the English text: "mutliple" in the Adamantoise's Scan text, a double space in the Land Worm's text, "youthe" in a maester's line (event mmmc0000, message 2) | `TKMallocAndReadEventMessage` `0x0088cac0` (`ffx_menu::m5m_k::bridge::event_file`) | The file's bytes are corrected after the read by `ffx_kernel::text_fix` (a table of file, place, length and hash of the shipped string, word to change); off reads the file untouched; other languages' files never match | crates/ffx-kernel/src/text_fix.rs; docs/formats/text.md | `text_fix` unit tests (synthetic tables), `english_text_typos_apply` (`ffx-kernel/tests/game_data.rs`, needs `FFX_GAME_DIR`), `ffx-menu` `m5m_k` tests, `r4b1_event_files_match_the_original` (fix off) | landed |
 
 ## Adding a fix
 
