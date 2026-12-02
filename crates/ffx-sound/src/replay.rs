@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::fev::Project;
-use crate::fsb::Bank;
+use crate::fsb::{Bank, Sample};
 use crate::mixer::{BLOCK, Voice, Wave};
 
 /// Reads a game file by its path below `Sound_PC/` (lower case, `/`).
@@ -176,6 +176,98 @@ struct LoadedProject {
     bank: String,
 }
 
+enum IndexedWaveSource {
+    Cached(Arc<Wave>),
+    Sample(Sample),
+    ReadBank,
+    MissingSample,
+}
+
+/// The event and the minimum bank data needed to prepare its wave without
+/// holding the engine lock.
+pub struct IndexedEventPlan {
+    bank: String,
+    sample: u32,
+    oneshot: bool,
+    base: f32,
+    length_ms: u32,
+    project: u32,
+    source: IndexedWaveSource,
+}
+
+/// The result of reading and decoding an indexed event's wave.
+pub struct PreparedIndexedEvent {
+    bank: String,
+    sample: u32,
+    oneshot: bool,
+    base: f32,
+    length_ms: u32,
+    project: u32,
+    wave: Option<Arc<Wave>>,
+    bank_metadata: Option<Bank>,
+}
+
+fn read_bank(files: &mut impl Files, path: &str) -> Option<Bank> {
+    let first = files.read_range(path, 0, 0x3c)?;
+    let head = files.read_range(path, 0, Bank::head_len(&first)?)?;
+    Bank::parse_head(&head).ok()
+}
+
+fn decode_wave(sample: &Sample, data: &[u8]) -> Arc<Wave> {
+    let pcm = crate::ima::decode(data, sample.channels, sample.frames);
+    Arc::new(Wave {
+        frames: u32::try_from(pcm.len() / usize::from(sample.channels)).unwrap_or(0),
+        pcm,
+        channels: sample.channels,
+        rate: sample.rate,
+        looped: sample.looped,
+    })
+}
+
+impl IndexedEventPlan {
+    /// Reads and decodes the requested wave. Call this after releasing the
+    /// engine lock, then pass its result to [`Engine::install_indexed_event`].
+    pub fn prepare(self, files: &mut impl Files) -> PreparedIndexedEvent {
+        let mut prepared = PreparedIndexedEvent {
+            bank: self.bank,
+            sample: self.sample,
+            oneshot: self.oneshot,
+            base: self.base,
+            length_ms: self.length_ms,
+            project: self.project,
+            wave: None,
+            bank_metadata: None,
+        };
+
+        let sample = match self.source {
+            IndexedWaveSource::Cached(wave) => {
+                prepared.wave = Some(wave);
+                return prepared;
+            }
+            IndexedWaveSource::Sample(sample) => sample,
+            IndexedWaveSource::ReadBank => {
+                let Some(bank) = read_bank(files, &prepared.bank) else {
+                    return prepared;
+                };
+                let Some(sample) = bank.samples.get(prepared.sample as usize).cloned() else {
+                    prepared.bank_metadata = Some(bank);
+                    return prepared;
+                };
+                prepared.bank_metadata = Some(bank);
+                sample
+            }
+            IndexedWaveSource::MissingSample => return prepared,
+        };
+
+        let Some(data) = files.read_range(&prepared.bank, sample.data.start, sample.data.len())
+        else {
+            return prepared;
+        };
+        prepared.wave = Some(decode_wave(&sample, &data));
+        prepared
+    }
+}
+
 #[derive(Clone)]
 struct Instance {
     wave: Arc<Wave>,
@@ -277,9 +369,7 @@ impl<F: Files> Engine<F> {
 
     fn bank(&mut self, path: &str) -> Option<&Bank> {
         if !self.banks.contains_key(path) {
-            let first = self.files.read_range(path, 0, 0x3c)?;
-            let head = self.files.read_range(path, 0, Bank::head_len(&first)?)?;
-            let bank = Bank::parse_head(&head).ok()?;
+            let bank = read_bank(&mut self.files, path)?;
             self.banks.insert(path.to_owned(), bank);
         }
         self.banks.get(path)
@@ -290,22 +380,55 @@ impl<F: Files> Engine<F> {
         if let Some(w) = self.waves.get(&key) {
             return Some(w.clone());
         }
-        let s = self.bank(bank)?.samples.get(index as usize)?.clone();
-        let data = self.files.read_range(bank, s.data.start, s.data.len())?;
-        let pcm = crate::ima::decode(&data, s.channels, s.frames);
-        let w = Arc::new(Wave {
-            frames: u32::try_from(pcm.len() / usize::from(s.channels)).unwrap_or(0),
-            pcm,
-            channels: s.channels,
-            rate: s.rate,
-            looped: s.looped,
-        });
-        self.waves.insert(key, w.clone());
+        let Some(s) = self
+            .bank(bank)
+            .and_then(|b| b.samples.get(index as usize))
+            .cloned()
+        else {
+            return None;
+        };
+        let Some(data) = self.files.read_range(bank, s.data.start, s.data.len()) else {
+            return None;
+        };
+        let w = decode_wave(&s, &data);
+        self.cache_wave(key, w.clone());
+        Some(w)
+    }
+
+    fn cache_wave(&mut self, key: (String, u32), wave: Arc<Wave>) {
+        self.waves.insert(key, wave);
         let bytes: usize = self.waves.values().map(|w| w.pcm.len() * 2).sum();
         if bytes > WAVE_CACHE {
             self.waves.retain(|_, w| Arc::strong_count(w) > 1);
         }
-        Some(w)
+    }
+
+    fn install_instance(
+        &mut self,
+        project: u32,
+        handle: u32,
+        wave: Arc<Wave>,
+        oneshot: bool,
+        base: f32,
+        length_ms: u32,
+    ) {
+        // FMOD returns an existing instance handle; its voice keeps playing
+        // until the next `start` or `stop`.
+        let voice = self.events.get(&handle).and_then(|i| i.voice);
+        self.events.insert(
+            handle,
+            Instance {
+                wave,
+                oneshot,
+                base,
+                volume: 1.0,
+                pan: None,
+                paused: false,
+                voice,
+                length_ms,
+                project,
+            },
+        );
     }
 
     fn new_instance(&mut self, project: u32, group: &str, index: u32, handle: u32) {
@@ -327,21 +450,73 @@ impl<F: Files> Engine<F> {
         let Some(wave) = self.wave(&bank, sample) else {
             return;
         };
-        // a handle the game had already (FMOD hands the instance back): its
-        // voice keeps playing until the next `start` or a `stop`
-        self.events.insert(
+        self.install_instance(project, handle, wave, oneshot, base, length_ms);
+    }
+
+    /// Plans an indexed event without reading files. Prepare the returned
+    /// request outside the engine lock, then install it under the lock.
+    /// Project, group, and file callback mutations must stay serialized from
+    /// planning through installation; `update_frames` may run between phases.
+    pub fn plan_indexed_event(&self, group_handle: u32, index: u32) -> Option<IndexedEventPlan> {
+        let (project, group) = self.groups.get(&group_handle)?;
+        let loaded = self.projects.get(project)?;
+        let event = loaded
+            .project
+            .group(group)
+            .and_then(|g| g.events.get(index as usize))?;
+        let (event_wave, oneshot) = loaded.project.wave(event)?;
+        let (bank, sample, base, length_ms) = (
+            loaded.bank.clone(),
+            event_wave.index,
+            event.volume,
+            event_wave.length_ms,
+        );
+        let key = (bank.clone(), sample);
+        let source = if let Some(wave) = self.waves.get(&key) {
+            IndexedWaveSource::Cached(wave.clone())
+        } else if let Some(metadata) = self.banks.get(&bank) {
+            metadata
+                .samples
+                .get(sample as usize)
+                .cloned()
+                .map_or(IndexedWaveSource::MissingSample, IndexedWaveSource::Sample)
+        } else {
+            IndexedWaveSource::ReadBank
+        };
+        Some(IndexedEventPlan {
+            bank,
+            sample,
+            oneshot,
+            base,
+            length_ms,
+            project: *project,
+            source,
+        })
+    }
+
+    /// Installs a prepared indexed event and caches the bank metadata and
+    /// decoded wave, if their reads succeeded.
+    pub fn install_indexed_event(&mut self, prepared: PreparedIndexedEvent, handle: u32) {
+        let key = (prepared.bank.clone(), prepared.sample);
+        if let Some(bank) = prepared.bank_metadata {
+            self.banks.entry(prepared.bank.clone()).or_insert(bank);
+        }
+        let Some(wave) = prepared.wave else {
+            return;
+        };
+        let wave = if let Some(cached) = self.waves.get(&key) {
+            cached.clone()
+        } else {
+            self.cache_wave(key, wave.clone());
+            wave
+        };
+        self.install_instance(
+            prepared.project,
             handle,
-            Instance {
-                wave,
-                oneshot,
-                base,
-                volume: 1.0,
-                pan: None,
-                paused: false,
-                voice: self.events.get(&handle).and_then(|i| i.voice),
-                length_ms,
-                project,
-            },
+            wave,
+            prepared.oneshot,
+            prepared.base,
+            prepared.length_ms,
         );
     }
 
@@ -707,5 +882,263 @@ impl<F: Files> Engine<F> {
                 Entry::Update { .. } => self.update(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+
+    use super::*;
+    use crate::fev::{Bank as ProjectBank, Category, Event, Group, Layer, Project, SoundDef};
+
+    const BANK_PATH: &str = "fixture.fsb";
+    const DATA_AT: usize = 0x4c;
+    const HANDLE: u32 = 99;
+
+    struct ReadGate {
+        entered: Mutex<mpsc::Sender<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    #[derive(Clone)]
+    struct FixtureFiles {
+        bytes: Arc<Vec<u8>>,
+        range_reads: Arc<AtomicUsize>,
+        payload_reads: Arc<AtomicUsize>,
+        missing_payload: Arc<AtomicBool>,
+        gate: Option<Arc<ReadGate>>,
+    }
+
+    impl FixtureFiles {
+        fn new(missing_payload: bool, gate: Option<Arc<ReadGate>>) -> Self {
+            Self {
+                bytes: Arc::new(fixture_bank()),
+                range_reads: Arc::new(AtomicUsize::new(0)),
+                payload_reads: Arc::new(AtomicUsize::new(0)),
+                missing_payload: Arc::new(AtomicBool::new(missing_payload)),
+                gate,
+            }
+        }
+    }
+
+    impl Files for FixtureFiles {
+        fn read(&mut self, _path: &str) -> Option<Arc<Vec<u8>>> {
+            Some(Arc::clone(&self.bytes))
+        }
+
+        fn read_range(&mut self, _path: &str, at: usize, len: usize) -> Option<Vec<u8>> {
+            self.range_reads.fetch_add(1, Ordering::Relaxed);
+            if at == DATA_AT {
+                self.payload_reads.fetch_add(1, Ordering::Relaxed);
+                if let Some(gate) = &self.gate {
+                    let _ = gate.entered.lock().ok()?.send(());
+                    let _ = gate
+                        .release
+                        .lock()
+                        .ok()?
+                        .recv_timeout(Duration::from_secs(5));
+                }
+                if self.missing_payload.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+            let end = at.checked_add(len)?;
+            self.bytes.get(at..end).map(<[u8]>::to_vec)
+        }
+    }
+
+    fn fixture_bank() -> Vec<u8> {
+        let mut bytes = vec![0; DATA_AT + 0x24];
+        bytes[..4].copy_from_slice(b"FSB5");
+        let put = |bytes: &mut [u8], at, value| {
+            bytes[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+        };
+        put(&mut bytes, 4, 1); // FSB5 version
+        put(&mut bytes, 8, 1); // sample count
+        put(&mut bytes, 12, 8); // one 64-bit sample header
+        put(&mut bytes, 16, 8); // one name offset and a padded name
+        put(&mut bytes, 20, 0x24); // one mono IMA block
+        put(&mut bytes, 24, 7); // IMA ADPCM
+        let header = (64_u64 << 34) | (8 << 1); // 64 frames, 44.1 kHz, mono
+        bytes[0x3c..0x44].copy_from_slice(&header.to_le_bytes());
+        bytes[0x44..0x48].copy_from_slice(&0_u32.to_le_bytes());
+        bytes[0x48..0x50].copy_from_slice(b"voice\0\0\0");
+        bytes[DATA_AT..DATA_AT + 2].copy_from_slice(&8000_i16.to_le_bytes());
+        bytes
+    }
+
+    fn fixture_engine(files: FixtureFiles) -> Engine<FixtureFiles> {
+        let event = Event {
+            name: "fixture".to_owned(),
+            guid: [0; 16],
+            volume: 0.5,
+            pitch: 0.0,
+            pitch_randomization: 0.0,
+            volume_randomization: 0.0,
+            mode: 0,
+            max_playbacks: 1,
+            flags: 0,
+            layers: vec![Layer {
+                sound_def: 0,
+                oneshot: true,
+            }],
+            category: "master".to_owned(),
+            raw: [0; 36],
+        };
+        let project = Project {
+            name: "fixture".to_owned(),
+            version: 1,
+            banks: vec![ProjectBank {
+                name: "fixture".to_owned(),
+                mode: 0,
+                max_streams: 1,
+            }],
+            category: Category {
+                name: "master".to_owned(),
+                volume: 1.0,
+                pitch: 1.0,
+                children: vec![],
+            },
+            groups: vec![Group {
+                name: "loop".to_owned(),
+                groups: vec![],
+                events: vec![event],
+            }],
+            configs: vec![],
+            sound_defs: vec![SoundDef {
+                name: "fixture".to_owned(),
+                config: 0,
+                waves: vec![crate::fev::Wave {
+                    file: "voice.wav".to_owned(),
+                    bank: 0,
+                    index: 0,
+                    length_ms: 1,
+                    weight: 100,
+                }],
+            }],
+        };
+        let mut engine = Engine::new(files);
+        engine.projects.insert(
+            1,
+            LoadedProject {
+                project,
+                bank: BANK_PATH.to_owned(),
+            },
+        );
+        engine.groups.insert(7, (1, "loop".to_owned()));
+        engine
+    }
+
+    fn event_call() -> Call {
+        Call {
+            function: "EventGroupI::getEventByIndex".to_owned(),
+            args: vec![7, 0],
+            outs: vec![(3, HANDLE)],
+            ..Call::default()
+        }
+    }
+
+    fn start_call() -> Call {
+        Call {
+            function: "Event::start".to_owned(),
+            args: vec![HANDLE],
+            ..Call::default()
+        }
+    }
+
+    #[test]
+    fn preparing_an_indexed_wave_does_not_hold_the_engine_lock() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let gate = Arc::new(ReadGate {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        });
+        let files = FixtureFiles::new(false, Some(gate));
+        let read_files = files.clone();
+        let engine = Arc::new(Mutex::new(fixture_engine(files)));
+        let plan = engine
+            .lock()
+            .unwrap()
+            .plan_indexed_event(7, 0)
+            .expect("fixture event should plan");
+
+        let (prepared, read_blocked, mixed_while_blocked) = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let mut read_files = read_files;
+                plan.prepare(&mut read_files)
+            });
+            let read_blocked = entered_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            let mixed_while_blocked = if read_blocked {
+                match engine.try_lock() {
+                    Ok(mut state) => {
+                        state.update_frames(BLOCK);
+                        state.updates == 1
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            // Always release before asserting, so a regression cannot strand
+            // the scoped worker or hang the test process.
+            let _ = release_tx.send(());
+            let prepared = worker.join().expect("preparation worker should finish");
+            (prepared, read_blocked, mixed_while_blocked)
+        });
+        assert!(read_blocked, "the fake sample read should block");
+        assert!(mixed_while_blocked, "the engine should mix during file I/O");
+
+        {
+            let mut state = engine.lock().unwrap();
+            state.install_indexed_event(prepared, HANDLE);
+            state.call(&start_call());
+            state.update_frames(BLOCK);
+        }
+
+        let mut normal = fixture_engine(FixtureFiles::new(false, None));
+        normal.update_frames(BLOCK);
+        normal.call(&event_call());
+        normal.call(&start_call());
+        normal.update_frames(BLOCK);
+        assert!(normal.out.iter().any(|sample| *sample != 0.0));
+        assert_eq!(&engine.lock().unwrap().out, &normal.out);
+    }
+
+    #[test]
+    fn missing_sample_data_keeps_the_parsed_bank_metadata() {
+        let files = FixtureFiles::new(true, None);
+        let mut engine = fixture_engine(files.clone());
+        let plan = engine
+            .plan_indexed_event(7, 0)
+            .expect("fixture event should plan");
+        let prepared = plan.prepare(&mut files.clone());
+        engine.install_indexed_event(prepared, HANDLE);
+
+        assert!(engine.banks.contains_key(BANK_PATH));
+        assert!(!engine.events.contains_key(&HANDLE));
+        assert_eq!(files.payload_reads.load(Ordering::Relaxed), 1);
+
+        let reads_after_failure = files.range_reads.load(Ordering::Relaxed);
+        files.missing_payload.store(false, Ordering::Relaxed);
+        let retry = engine
+            .plan_indexed_event(7, 0)
+            .expect("fixture event should still plan after a failed read");
+        let prepared = retry.prepare(&mut files.clone());
+        engine.install_indexed_event(prepared, HANDLE);
+
+        assert!(engine.events.contains_key(&HANDLE));
+        assert_eq!(files.payload_reads.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            files.range_reads.load(Ordering::Relaxed),
+            reads_after_failure + 1,
+            "the second request should reuse parsed bank metadata"
+        );
     }
 }

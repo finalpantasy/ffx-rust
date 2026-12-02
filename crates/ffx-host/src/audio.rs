@@ -30,7 +30,7 @@ use ffx_bridge::Mem as _;
 use ffx_sound::mixer::BLOCK;
 use ffx_sound::replay::{Call, Engine, Files};
 
-use crate::exec::{Exec, Trap};
+use crate::exec::{Exec, Shared, Trap};
 
 mod movie;
 
@@ -323,6 +323,9 @@ impl State {
 /// The mixer's state (`Shared::audio`).
 #[derive(Default)]
 pub struct Audio {
+    /// Keep game-facing commands ordered across wave preparation. The feeder
+    /// only needs `state`, so it can mix while guest file callbacks run.
+    commands: Mutex<()>,
     state: Mutex<Option<State>>,
     /// Where the mix goes (`--audio-wav`), set before the run.
     pub wav: Mutex<Option<std::path::PathBuf>>,
@@ -409,6 +412,11 @@ impl Audio {
 /// Runs `f` on the state (made on first use).
 fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
     let shared = Arc::clone(e.shared());
+    let _command = shared.audio.commands.lock().ok()?;
+    with_state(&shared, e, f)
+}
+
+fn with_state<T>(shared: &Arc<Shared>, e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
     let mut guard = shared.audio.state.lock().ok()?;
     if guard.is_none() {
         let files = Arc::new(Mutex::new(GameFiles::default()));
@@ -420,13 +428,14 @@ fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
             .and_then(|w| w.clone())
             .and_then(|p| wav_file(&p));
         let device = start_device(wav.is_some(), e.shared().clock.is_real());
-        let fed = device && e.shared().clock.is_real();
+        let mut fed = device && e.shared().clock.is_real();
         if fed {
-            let weak = Arc::downgrade(&shared);
+            let weak = Arc::downgrade(shared);
             let spawned = std::thread::Builder::new()
                 .name("ffx-rust-audio-feeder".into())
                 .spawn(move || feeder(&weak));
             if let Err(err) = spawned {
+                fed = false;
                 crate::log::note(&format!("fmod: no feeder thread: {err}"));
             }
         }
@@ -453,6 +462,26 @@ fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
     }
     let s = guard.as_mut()?;
     Some(with_exec(e, || f(s)))
+}
+
+fn indexed_event(e: &mut Exec, group: u32, index: u32) -> Option<u32> {
+    let shared = Arc::clone(e.shared());
+    let _command = shared.audio.commands.lock().ok()?;
+    let (handle, plan) = with_state(&shared, e, |state| {
+        let handle = state.handle();
+        let plan = state
+            .engine
+            .plan_indexed_event(group, index)
+            .map(|plan| (plan, SharedFiles(Arc::clone(&state.files))));
+        (handle, plan)
+    })?;
+    if let Some((plan, mut files)) = plan {
+        let prepared = with_exec(e, || plan.prepare(&mut files));
+        with_state(&shared, e, |state| {
+            state.engine.install_indexed_event(prepared, handle)
+        })?;
+    }
+    Some(handle)
 }
 
 /// The marks file's first lines: the hook's header and the format FMOD's
@@ -657,16 +686,7 @@ fn object_method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
         }
         (KIND_GROUP, 9) => {
             let index = w(1);
-            let h = with(e, |s| {
-                let h = s.handle();
-                s.call(
-                    "EventGroupI::getEventByIndex",
-                    &[this, index],
-                    &[(3, h)],
-                    &[],
-                );
-                h
-            });
+            let h = indexed_event(e, this, index);
             put(e, w(3), h.unwrap_or(0));
             OK
         }
