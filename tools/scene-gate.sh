@@ -34,8 +34,9 @@ if [ -f "$c/$b/ffx-rust.log" ]; then
     allows+=(--allow "$repo/crates/ffx-drawdiff/allow/gate/rust.txt")
     echo "B is an ffx-rust capture: allow/gate/rust.txt too"
 fi
-[ -x "${DRAWDIFF:-}" ] || DRAWDIFF="$repo/target/release/drawdiff"
-[ -x "$DRAWDIFF" ] || (cd "$repo" && cargo build -q --release -p ffx-drawdiff) || exit 2
+[ -x "${DRAWDIFF:-}" ] || DRAWDIFF="${CARGO_TARGET_DIR:-$repo/target}/release/drawdiff"
+[ -x "$DRAWDIFF" ] || { [ -x "$DRAWDIFF.exe" ] && DRAWDIFF="$DRAWDIFF.exe"; } ||
+    (cd "$repo" && cargo build -q --release -p ffx-drawdiff) || exit 2
 # battle: the load's length (updates from `wait 10` to the phase byte)
 # must match, or the runs show other moments of the intro
 if [ "$scene" = battle ]; then
@@ -63,7 +64,7 @@ for cap in "${caps[@]}"; do
     [ -f "$c/$a/$cap/hashes.txt" ] && [ -f "$c/$b/$cap/hashes.txt" ] || hashes=""
 done
 if [ -n "$hashes" ]; then
-    python3 -I "$repo/tools/compare-captures.py" "$c/$a" "$c/$b" --allow "$allow" "${caps[@]}" || bad=1
+    "${FFX_PYTHON:-python3}" -I "$repo/tools/compare-captures.py" "$c/$a" "$c/$b" --allow "$allow" "${caps[@]}" || bad=1
 else
     echo "=== no hashes.txt in both runs (an ffx-rust capture): target and back buffer hashes not compared"
 fi

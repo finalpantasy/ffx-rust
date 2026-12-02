@@ -96,11 +96,16 @@ export FFX_GAME_DIR="${FFX_GAME_DIR:-$HOME/steam-games/FFX-X2-HD}"
 # start without fixes already; this also keeps an FFX_FIXES left in the shell
 # out. FFX_REPLAY_FIXES=<list> runs them with those fixes on purpose.
 export FFX_FIXES="${FFX_REPLAY_FIXES:-none}"
+py="${FFX_PYTHON:-python3}"  # Git Bash on Windows: its python3 is the Store stub, set FFX_PYTHON=python
 compare_only="${FFX_REPLAY_COMPARE_ONLY:-}"
 if [[ -z "$compare_only" ]]; then
-    temp_win="$(powershell.exe -NoProfile -Command '[IO.Path]::GetTempPath()' | tr -d '\r')"
-    temp_win="${temp_win%\\}"
-    win="$temp_win\\ffx-snap"
+    if [[ -n "${FFX_SNAP_DIR:-}" ]]; then
+        win="$FFX_SNAP_DIR"  # a Windows path for the run folders (default %TEMP%\ffx-snap)
+    else
+        temp_win="$(powershell.exe -NoProfile -Command '[IO.Path]::GetTempPath()' | tr -d '\r')"
+        temp_win="${temp_win%\\}"
+        win="$temp_win\\ffx-snap"
+    fi
     lin="$(wslpath "$win")"
 fi
 shots="${FFX_REPLAY_SHOTS:-$HOME/ffx-work/replay-shots-nrt}"  # outlives a WSL restart (/tmp does not)
@@ -192,7 +197,7 @@ profile_report() { # tag
         return 0
     fi
     echo "== unicorn profile: ${#files[@]} of ${#replays[@]} replays ($d/unicorn-report.txt)"
-    python3 -I tools/unicorn-report.py "${files[@]}" --brief --top 20 --out "$d/unicorn-report.txt" \
+    "$py" -I tools/unicorn-report.py "${files[@]}" --brief --top 20 --out "$d/unicorn-report.txt" \
         --tsv "$d/unicorn-summed.tsv" | sed 's/^/   /'
 }
 
@@ -229,10 +234,17 @@ elif [[ -n "$host" ]]; then
     [[ "${FFX_NO_BUILD:-}" == 1 ]] || tools/build-host.sh >/dev/null || exit 1
     export FFX_NO_BUILD=1  # run-game.sh installs the build above
 else
-    tools/build-hook.sh >/dev/null || exit 1
+    [[ "${FFX_NO_BUILD:-}" == 1 ]] || tools/build-hook.sh >/dev/null || exit 1
+    export FFX_NO_BUILD=1  # run-game.sh installs the build above (FFX_HOOK_DLL, or target/)
 fi
-[[ -n "$compare_only" ]] || cargo build -q --release -p ffx-harness --example replay || exit 1
-replay="$repo/target/release/examples/replay"
+# The replay player is built on every run (as before). FFX_REPLAY_BIN (already
+# built elsewhere) or FFX_NO_REPLAY_BUILD=1 skips it. FFX_NO_BUILD covers only
+# the host/hook build above, which exports it, so it must not gate this build.
+if [[ -z "$compare_only" && -z "${FFX_REPLAY_BIN:-}" && "${FFX_NO_REPLAY_BUILD:-}" != 1 ]]; then
+    cargo build -q --release -p ffx-harness --example replay || exit 1
+fi
+replay="${FFX_REPLAY_BIN:-${CARGO_TARGET_DIR:-$repo/target}/release/examples/replay}"
+[[ -x "$replay" || ! -x "$replay.exe" ]] || replay="$replay.exe"
 
 # Each replay gets 900 s from its game's start (FFX_REPLAY_TIMEOUT, counted
 # by the replay itself once it holds a game slot); the outer `timeout` only
@@ -296,7 +308,7 @@ if [ "${1:-}" = --audio ]; then
     mkdir -p "$audio_dir"
     wavcmp() { # label, a, b
         local res
-        res="$(python3 -I tools/wav-compare.py "$2" "$3" 2>&1)"
+        res="$("$py" -I tools/wav-compare.py "$2" "$3" 2>&1)"
         local rc=$?
         echo "== $1: $(echo "$res" | tail -1)"
         echo "$res" | sed -n '1,/^level/p' | sed 's/^/   /'
@@ -422,14 +434,14 @@ for r in "${replays[@]}"; do
         event-agency) ign=(--sampled 2) ;;
         *) ign=() ;;
     esac
-    cmp=(python3 tools/replay-compare.py "$traces/$r-orig.trace" "$runs/rust/$r-rust.trace" --also "$traces/$r-orig2.trace" "${ign[@]}")
+    cmp=("$py" tools/replay-compare.py "$traces/$r-orig.trace" "$runs/rust/$r-rust.trace" --also "$traces/$r-orig2.trace" "${ign[@]}")
     echo "== $r: $("${cmp[@]}" 2>&1 | tail -1)"
     "${cmp[@]}" >/dev/null 2>&1 || bad=1
 done
 # The Thunder Plains' shots of event-agency (4-6) are compared coarsely, as
 # field-walk's: the rain differs between original runs (about 1,000 pixels
 # outside the masked chocobo icon in some pairs of five, 2026-10-24).
-python3 tools/shot-compare.py "$shots/orig" "$shots/orig2" "$runs/rust" "${only[@]}" \
+"$py" tools/shot-compare.py "$shots/orig" "$shots/orig2" "$runs/rust" "${only[@]}" \
     --coarse field-walk event-agency-4 event-agency-5 event-agency-6 || bad=1
 for r in "${eye[@]}"; do
     [[ " ${replays[*]} " == *" $r "* ]] || continue
@@ -448,8 +460,8 @@ if [ -n "$hits" ]; then
         echo "== session $e: exit $?, $(cat "$hits/session-$e.hits" 2>/dev/null | wc -l) hooks ran"
         grep '^hook log:' "$dir/session.out" | head -6
     done
-    python3 -I tools/hook-hits.py merge "$hits"/*.hits
-    python3 -I tools/hook-hits.py report --only "$hits"/*.hits \
+    "$py" -I tools/hook-hits.py merge "$hits"/*.hits
+    "$py" -I tools/hook-hits.py report --only "$hits"/*.hits \
         --out "${FFX_HITS_REPORT:-$HOME/ffx-work/agents/coverage/hook-hits-report.txt}" | head -24
 fi
 exit $bad
