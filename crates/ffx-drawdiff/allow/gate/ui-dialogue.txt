@@ -1,0 +1,1 @@
+# allow list of the ui-dialogue gate: empty until a run shows what differs by design (docs/drawdiff.md, "Scene gates")

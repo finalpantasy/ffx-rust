@@ -1,6 +1,7 @@
 #!/bin/bash
 # scene-gate-capture.sh <replay> <run> [original|only-m4|all|rust]: one run of a
-# draw-gate replay (tools/replays/draw-gate-<replay>.txt, or draw-field)
+# draw-gate replay (tools/replays/draw-gate-<replay>.txt, or draw-field,
+# draw-ui-menu, draw-ui-dialogue, draw-fx-magic, draw-fx-overdrive)
 # with the graphics layer, its captures copied to
 # ${FFX_CAPTURES:-~/ffx-work/m4/captures}/<run>/<capture>.
 #   original  no replacements (`replay ... original`)
@@ -19,7 +20,10 @@ set -u
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 replay_name="$1"; run="$2"; mode="${3:-all}"
 script="$repo/tools/replays/draw-gate-$replay_name.txt"
-[ "$replay_name" = draw-field ] && script="$repo/tools/replays/draw-field.txt"
+case "$replay_name" in
+    draw-field | draw-ui-menu | draw-ui-dialogue | draw-fx-magic | draw-fx-overdrive | iggy-hud-tips | iggy-hud-probe)
+        script="$repo/tools/replays/$replay_name.txt" ;;
+esac
 [ -f "$script" ] || { echo "no replay $script" >&2; exit 2; }
 case "$replay_name" in
     besaid) caps=(bsil0000 bsil0300) ;;
@@ -27,6 +31,10 @@ case "$replay_name" in
     deck) caps=(menu) ;;
     battle) caps=(battle) ;;
     draw-field) caps=(fw-101 fw-459 besaid-101) ;;
+    draw-ui-menu) caps=(menu-main menu-items menu-esc) ;;
+    draw-ui-dialogue) caps=(title choice) ;;
+    draw-fx-magic) caps=(battle-magic-1 battle-magic-2 battle-magic-3) ;;
+    draw-fx-overdrive) caps=(battle-overdrive-2 battle-overdrive-3 battle-overdrive-4 battle-overdrive-6 battle-overdrive-7) ;;
     *) caps=() ;;
 esac
 dst="${FFX_CAPTURES:-$HOME/ffx-work/m4/captures}/$run"
@@ -87,6 +95,8 @@ fi
 for c in "${caps[@]}"; do
     [ -d "$lin/$c" ] && cp -r "$lin/$c" "$dst/"
 done
+# a script's screenshots stay with its captures (iggy-hud-tips has no capture)
+cp "$lin"/*.bmp "$dst/" 2>/dev/null
 rm -rf "$lin"
 echo "replay exit $status; $dst: $(ls "$dst" | tr '\n' ' ')"
 exit $status

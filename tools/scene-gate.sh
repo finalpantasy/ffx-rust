@@ -12,6 +12,8 @@
 #   buffer contents, held scene inputs), with the allow file's noise; left
 #   out (and said so) when a run has none (ffx-rust.exe's captures).
 # Scenes: bsil0000, bsil0300 (replay besaid), kami0100 (replay kami),
+# ui-menu, ui-dialogue, fx-magic, fx-overdrive (replays draw-ui-menu, draw-ui-dialogue,
+# draw-fx-magic, draw-fx-overdrive; allow files hold only what a run showed),
 # menu (replay deck), battle (replay battle), draw-field (fw-101, fw-459, besaid-101; as
 # ~/ffx-work/m4/draw-field-gate.sh). References (original code, current
 # harness pins and the cloth order): dg-<replay>-s1 (docs/drawdiff.md,
@@ -24,6 +26,10 @@ scene="$1"; a="$2"; b="$3"
 case "$scene" in
     draw-field) caps=(fw-101 fw-459 besaid-101) ;;
     bsil0000 | bsil0300 | kami0100 | menu | battle) caps=("$scene") ;;
+    ui-menu) caps=(menu-main menu-items menu-esc) ;;
+    ui-dialogue) caps=(title choice) ;;
+    fx-magic) caps=(battle-magic-1 battle-magic-2 battle-magic-3) ;;
+    fx-overdrive) caps=(battle-overdrive-2 battle-overdrive-3 battle-overdrive-4 battle-overdrive-6 battle-overdrive-7) ;;
     *) echo "unknown scene $scene" >&2; exit 2 ;;
 esac
 c="${FFX_CAPTURES:-$HOME/ffx-work/m4/captures}"
