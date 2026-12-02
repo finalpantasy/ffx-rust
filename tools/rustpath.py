@@ -48,6 +48,50 @@ def blank(src):
     return TOKEN.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), src)
 
 
+TEST_CFG = re.compile(r'#\[cfg\(\s*(?:test|all\(\s*test\b[^\]]*?\))\s*\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{')
+
+
+def is_test_file(rel):
+    """Whether a source file (a path like `crates/<crate>/src/..`) only holds
+    test code: `tests.rs`, `*_tests.rs` or anything under a `tests` directory.
+    The checks leave these out: their fixtures build synthetic images at
+    FFX.exe's own base with made-up addresses (ffx-host's exec/fastpath_tests.rs),
+    which are not calls of the real functions there."""
+    parts = rel.replace(os.sep, '/').split('/')
+    name = parts[-1]
+    return name == 'tests.rs' or name.endswith('_tests.rs') or 'tests' in parts[:-1]
+
+
+def blank_keep_lines(text):
+    return re.sub(r'[^\n]', ' ', text)
+
+
+def strip_test_modules(src):
+    """`src` with the body of every inline `#[cfg(test)] mod x { .. }` (also
+    `#[cfg(all(test, ..))]`) blanked, newlines kept so line numbers stay.
+    Test modules declare fixtures at addresses that collide with real
+    functions; the port checks must not read them as ports."""
+    code = blank(src)
+    out, last = [], 0
+    for m in TEST_CFG.finditer(code):
+        if m.start() < last:
+            continue
+        depth, i = 0, m.end() - 1
+        while i < len(code):
+            if code[i] == '{':
+                depth += 1
+            elif code[i] == '}':
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        out.append(src[last:m.start()])
+        out.append(blank_keep_lines(src[m.start():i + 1]))
+        last = i + 1
+    out.append(src[last:])
+    return ''.join(out)
+
+
 def is_type(seg):
     return seg[:1].isupper() and not seg.isupper()
 
@@ -637,3 +681,30 @@ def load(root, rels):
         with open(os.path.join(root, rel), encoding='utf-8') as fh:
             sources[rel] = fh.read()
     return Workspace(sources, root)
+
+
+
+def self_test():
+    """strip_test_modules on fixtures: a cfg(test) module with a `}` in a
+    string, a `cfg(all(test, ..))` module, a feature that only starts with
+    "test", and a plain module. Returns the number of failures."""
+    cases = [
+        '#[cfg(test)]\nmod t {\n let s = "}";\n}\nfn keep() {}\n',
+        '#[cfg(all(test, windows))]\nmod t {\n fn x() {}\n}\nfn keep() {}\n',
+    ]
+    bad = 0
+    for src in cases:
+        out = strip_test_modules(src)
+        ok = (len(out) == len(src) and out.count('\n') == src.count('\n')
+              and 'fn keep' in out and 'fn x' not in out and '"}"' not in out)
+        bad += not ok
+    for src in ('#[cfg(all(testing_feature, unix))]\nmod t {\n fn x() {}\n}\n',
+                'mod m {\n fn x() {}\n}\n'):
+        bad += strip_test_modules(src) != src
+    print('self-test', 'FAILED' if bad else 'passed', f'({bad} failures)')
+    return bad
+
+
+if __name__ == '__main__':
+    import sys
+    sys.exit(1 if self_test() else 0)

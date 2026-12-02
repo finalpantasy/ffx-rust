@@ -107,7 +107,7 @@ if exe:
     DIS.load()
     DIS.prefetch({(a, rows[a][1])
                   for f in (progress.REPO / "crates/ffx-hook/src/ported").glob("*.rs")
-                  for a in (int(addr.replace("_", ""), 16) for _, addr, _, _ in SHIM.findall(f.read_text(encoding="utf-8")))
+                  for a in (int(addr.replace("_", ""), 16) for _, addr, _, _ in SHIM.findall(progress.ported_text(f)))
                   if a in rows})
 
 
@@ -117,7 +117,7 @@ for line in progress.duplicate_hooks():
     bad += 1
 
 for f in sorted((progress.REPO / "crates/ffx-hook/src/ported").glob("*.rs")):
-    text = f.read_text(encoding="utf-8")
+    text = progress.ported_text(f)
     short = host_only(text)
     for name, addr, abi, args in SHIM.findall(text):
         a = int(addr.replace("_", ""), 16)
@@ -157,7 +157,7 @@ for f in sorted((progress.REPO / "crates/ffx-hook/src/ported").glob("*.rs")):
 # only off the game's target are the exception).
 PANICS = re.compile(r"\b(unreachable!|panic!|todo!|unimplemented!)|\.unwrap\(\)|\.expect\(")
 for f in sorted((progress.REPO / "crates/ffx-hook/src/ported").glob("*.rs")):
-    lines = f.read_text(encoding="utf-8").splitlines()
+    lines = progress.ported_text(f).splitlines()
     for n, line in enumerate(lines, 1):
         if PANICS.search(line) and "runs in the 32-bit game" not in line and "\"32-bit\"" not in line:
             print(f"{f.name}:{n}: may panic in the game: {line.strip()[:80]}")
@@ -166,7 +166,7 @@ for f in sorted((progress.REPO / "crates/ffx-hook/src/ported").glob("*.rs")):
 # RawMem (the bridges' calls run through them inside the game): no panics
 # and no asserts in those impl blocks.
 GAME_SIDE = re.compile(r"\bassert(_eq|_ne)?!")
-for f in sorted(progress.REPO.glob("crates/*/src/**/*.rs")):
+for f in progress.crate_sources():
     text = f.read_text(encoding="utf-8")
     for m in re.finditer(r"^impl [^\n]*\bfor (?:ffx_bridge::)?RawMem\b[^\n]*\{\n(.*?)^\}", text, re.S | re.M):
         start = text[: m.start(1)].count("\n") + 1
@@ -242,7 +242,7 @@ def shared_scratch(path, text):
 
 
 hook_side = list((progress.REPO / "crates/ffx-hook/src").rglob("*.rs"))
-for f in sorted(progress.REPO.glob("crates/*/src/**/*.rs")):
+for f in progress.crate_sources():
     if f not in hook_side and re.search(r"^impl [^\n]*\bfor (?:ffx_bridge::)?RawMem\b", f.read_text(encoding="utf-8"), re.M):
         hook_side.append(f)
 for f in sorted(hook_side):
@@ -257,7 +257,7 @@ for f in sorted(hook_side):
 # `if a > k { k } else if a < l { l } else { a }` instead (docs/porting.md,
 # "Compiler bug").
 CLAMP_BUG = re.compile(r"if\s+(\w+)\s*([<>]=?)\s*([\w:.\-]+)\s*\{\s*\3\s*\}\s*else\s*\{\s*\1\s*\.\s*(?:max|min)\s*\(", re.S)
-for f in sorted(progress.REPO.glob("crates/*/src/**/*.rs")):
+for f in progress.crate_sources():
     # comments may quote the shape (explaining the workaround): match code only,
     # one line per line so the numbers stay right
     text = "\n".join(line.split("//", 1)[0] for line in f.read_text(encoding="utf-8").split("\n"))
@@ -276,7 +276,7 @@ ROUTED = re.compile(r"\btransmute\b|\basm!\s*\(")
 for f in sorted((progress.REPO / "crates/ffx-hook/src/ported").glob("*.rs")):
     if f.name == "mod.rs":
         continue
-    for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+    for n, line in enumerate(progress.ported_text(f).splitlines(), 1):
         code = line.split("//", 1)[0]
         if ROUTED.search(code):
             print(f"{f.name}:{n}: calls original code around ffx_bridge::route ({code.strip()[:60]}); use route::cdecl/stdcall/thiscall/fastcall/x87 or call_cdecl")

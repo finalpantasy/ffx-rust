@@ -564,7 +564,9 @@ fn descriptor_shims_match_their_families() {
     let src = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ffx-hook/src/ported/p6_render_c.rs"),
     )
-    .unwrap();
+    .unwrap()
+    // the patterns below span lines: a checkout with core.autocrlf=true has CRLF here
+    .replace("\r\n", "\n");
     let mut want: HashMap<u32, String> = HashMap::new();
     let hex = |a: u32| format!("{:#06x}_{:04x}", a >> 16, a & 0xffff);
     for &a in family::DESTROY_VIRTUAL {

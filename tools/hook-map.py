@@ -19,6 +19,9 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import rustpath  # noqa: E402
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PORTED = REPO / "crates/ffx-hook/src/ported"
 TESTS = REPO / "crates/ffx-oracle/tests"
@@ -34,7 +37,8 @@ SKIP = ("std::", "core::", "super::", "crate::", "Self::")
 
 def entries():
     for path in sorted(PORTED.glob("*.rs")):
-        lines = path.read_text().splitlines()
+        # `#[cfg(test)]` fixtures are not hooks (their addresses collide with real ones)
+        lines = rustpath.strip_test_modules(path.read_text(encoding="utf-8")).splitlines()
         alias = {}
         for line in lines:
             if m := USE_AS.match(line):
@@ -63,7 +67,7 @@ def entries():
                 "address": "0x" + addr[2:].replace("_", "").lower().zfill(8),
                 "name": name,
                 "conv": conv,
-                "shim": f"{path.relative_to(REPO)}:{i + 1}",
+                "shim": f"{path.relative_to(REPO).as_posix()}:{i + 1}",
                 "shim_fn": shim,
                 "port": target,
             }
@@ -75,7 +79,7 @@ def test_index():
     lit = re.compile(r"0x([0-9a-fA-F]{4})_?([0-9a-fA-F]{4})\b")
     for path in sorted(TESTS.glob("*.rs")):
         rel = path.name
-        for m in lit.finditer(path.read_text()):
+        for m in lit.finditer(path.read_text(encoding="utf-8")):
             found.setdefault(f"0x{(m.group(1) + m.group(2)).lower()}", set()).add(rel)
     return found
 
@@ -110,7 +114,7 @@ input{{font-size:14px;width:30em;margin-bottom:.5em}}</style>
 {body}
 </tbody></table>
 <script>q.oninput=()=>{{const v=q.value.toLowerCase();for(const r of t.rows)r.hidden=v&&!r.textContent.toLowerCase().includes(v)}}</script>
-""")
+""", encoding="utf-8")
         print(f"{len(rows)} hooks -> {args.html}", file=sys.stderr)
         return
     print("\t".join(COLUMNS))

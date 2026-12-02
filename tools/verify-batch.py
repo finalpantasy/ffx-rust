@@ -24,6 +24,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import progress  # noqa: E402
@@ -72,7 +73,7 @@ def lock_changed(base):
     removed only change their own entries, which the crate rules cover."""
     old = subprocess.run(["git", "show", f"{base}:Cargo.lock"], cwd=REPO,
                          capture_output=True, text=True).stdout
-    return lock_packages(old) != lock_packages((REPO / "Cargo.lock").read_text())
+    return lock_packages(old) != lock_packages((REPO / "Cargo.lock").read_text(encoding="utf-8"))
 
 
 def run(cmd, env=None, dry=False):
@@ -91,7 +92,7 @@ def main():
     changed = subprocess.run(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=REPO,
                              capture_output=True, text=True, check=True).stdout.split()
     # nothing personal goes in: user paths, non-noreply commit e-mails
-    if subprocess.run(["python3", "-I", "tools/check-privacy.py", base], cwd=REPO).returncode:
+    if subprocess.run([sys.executable, "-I", "tools/check-privacy.py", base], cwd=REPO).returncode:
         sys.exit("failed: tools/check-privacy.py")
     # two branches porting one function: fail before the build
     dup = progress.duplicate_hooks(REPO)
@@ -114,7 +115,7 @@ def main():
     every = any(f.startswith(EVERYTHING) for f in changed) or ("Cargo.lock" in changed and lock_changed(base))
     if every:
         affected = set(crates)
-    n = int(COUNT.read_text()) + 1 if COUNT.exists() else 1
+    n = int(COUNT.read_text(encoding="utf-8")) + 1 if COUNT.exists() else 1
     wide = "--full" in sys.argv or n % FULL_EVERY == 0
     if not dry:
         COUNT.write_text(str(n))
@@ -161,7 +162,7 @@ def main():
             print(f"== oracle {name}: $ {' '.join(cmd)}", flush=True)
             if dry:
                 continue
-            out = open(f"/tmp/verify-oracle-{snap or 'image'}.log", "w+")
+            out = tempfile.NamedTemporaryFile("w+", prefix=f"verify-oracle-{snap or 'image'}-", suffix=".log")
             procs.append((name, out, subprocess.Popen(cmd, cwd=REPO, env=e, stdout=out, stderr=subprocess.STDOUT)))
         failed = []
         for name, out, p in procs:
@@ -175,16 +176,16 @@ def main():
         if failed:
             sys.exit(f"failed: {' '.join(cmd)} ({', '.join(failed)})")
     if every or any(f.startswith("crates/") for f in changed):
-        run(["python3", "-I", "tools/check-ported.py"], env, dry)
-        run(["python3", "-I", "tools/check-clobber.py"], env, dry)
-        run(["python3", "-I", "tools/check-callwidth.py"], env, dry)
-        run(["python3", "-I", "tools/check-thisarg.py"], env, dry)
-        run(["python3", "-I", "tools/check-argslots.py"], env, dry)
-        run(["python3", "-I", "tools/check-callconv.py"], env, dry)
-        run(["python3", "-I", "tools/check-tailargs.py"], env, dry)
+        run([sys.executable, "-I", "tools/check-ported.py"], env, dry)
+        run([sys.executable, "-I", "tools/check-clobber.py"], env, dry)
+        run([sys.executable, "-I", "tools/check-callwidth.py"], env, dry)
+        run([sys.executable, "-I", "tools/check-thisarg.py"], env, dry)
+        run([sys.executable, "-I", "tools/check-argslots.py"], env, dry)
+        run([sys.executable, "-I", "tools/check-callconv.py"], env, dry)
+        run([sys.executable, "-I", "tools/check-tailargs.py"], env, dry)
         # no host pointer narrowed to a game address, no game address
         # dereferenced without the arena base (M5 stage 4, docs/host.md)
-        run(["python3", "-I", "tools/check-hostptr.py"], env, dry)
+        run([sys.executable, "-I", "tools/check-hostptr.py"], env, dry)
         # clippy, host and 32-bit: each branch runs it, but a merge can put
         # together changes that are clean apart (mixer r3's rust_audio broke
         # the host build of ffx-hook unseen, 2026-10-28)
@@ -215,7 +216,7 @@ def main():
                  "--features", "swf", "--", "-D", "warnings"], None, dry)
             run(["tools/build-host.sh", "build", "--no-default-features"],
                 {"FFX_HOST_FEATURES": os.environ.get("FFX_RELEASE_FEATURES", "swf")}, dry)
-            run(["python3", "-I", "tools/check-licences.py"], None, dry)
+            run([sys.executable, "-I", "tools/check-licences.py"], None, dry)
     # the replays also check their own scripts and comparison tools
     replay_inputs = ("crates/", "tools/replays/", "tools/shot-compare.py", "tools/replay-compare.py")
     # (the oracle tests and docs can't change what the games do)

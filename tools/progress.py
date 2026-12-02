@@ -39,6 +39,9 @@ import re
 import sys
 from collections import defaultdict
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import rustpath  # noqa: E402
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 WORK = pathlib.Path(os.environ.get("FFX_WORK", pathlib.Path.home() / "ffx-work"))
 
@@ -160,11 +163,27 @@ def classes(tree=WORKTREE):
     return out
 
 
+def crate_sources(repo=None):
+    """Every crates/*/src source file except test-only files (`tests.rs`,
+    `*_tests.rs`: rustpath.is_test_file), whose synthetic fixtures are not
+    port code."""
+    repo = pathlib.Path(repo or REPO)
+    return [f for f in sorted(repo.glob("crates/*/src/**/*.rs"))
+            if not rustpath.is_test_file(f.relative_to(repo).as_posix())]
+
+
+def ported_text(path):
+    """A ported/*.rs file's source without its `#[cfg(test)]` modules: the
+    fixtures there use addresses of real functions (ported/mod.rs host_tests
+    at 0x401000, 0x401010, 0x401020) and are not ports."""
+    return rustpath.strip_test_modules(pathlib.Path(path).read_text(encoding="utf-8"))
+
+
 def ported(tree=WORKTREE):
     """name by address of every `ported!` entry."""
     out = {}
     for f in tree.ls("crates/ffx-hook/src/ported", ".rs"):
-        for name, addr in re.findall(r"^\s*(\w+) @ 0x([0-9a-f_]+) =>", tree.read(f), re.M):
+        for name, addr in re.findall(r"^\s*(\w+) @ 0x([0-9a-f_]+) =>", rustpath.strip_test_modules(tree.read(f)), re.M):
             out[int(addr.replace("_", ""), 16)] = name
     return out
 
@@ -177,11 +196,11 @@ def duplicate_hooks(repo=None):
     repo = pathlib.Path(repo or REPO)
     hand = {}
     for f in sorted((repo / "crates/ffx-hook/src").glob("*.rs")):
-        for name, addr in re.findall(r'name: "(\w+)",\s*address: 0x([0-9a-f_]+),', f.read_text(encoding="utf-8")):
+        for name, addr in re.findall(r'name: "(\w+)",\s*address: 0x([0-9a-f_]+),', rustpath.strip_test_modules(f.read_text(encoding="utf-8"))):
             hand[int(addr.replace("_", ""), 16)] = f"{f.name}: {name}"
     seen, out = {}, []
     for f in sorted((repo / "crates/ffx-hook/src/ported").glob("*.rs")):
-        text = f.read_text(encoding="utf-8")
+        text = ported_text(f)
         owned = wrapper_owned_lines(text)
         for name, addr in re.findall(r"^\s*(\w+) @ 0x([0-9a-f_]+) =>", text, re.M):
             a = int(addr.replace("_", ""), 16)
