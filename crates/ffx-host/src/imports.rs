@@ -390,16 +390,53 @@ fn recalloc(e: &mut Exec, args: &Args) -> Ret {
 }
 
 fn memset(e: &mut Exec, args: &Args) -> Ret {
-    #[allow(clippy::cast_possible_truncation)] // the byte, as memset takes it
-    e.mem()
-        .0
-        .fill_bytes(a(args, 0), a(args, 1) as u8, a(args, 2));
-    Ret::eax(a(args, 0))
+    let words = [a(args, 0), a(args, 1), a(args, 2)];
+    Ret::eax(BlockOp::Fill.run(e.mem().0, &words))
 }
 
 fn memcpy(e: &mut Exec, args: &Args) -> Ret {
-    e.mem().0.copy_within(a(args, 0), a(args, 1), a(args, 2));
-    Ret::eax(a(args, 0))
+    let words = [a(args, 0), a(args, 1), a(args, 2)];
+    Ret::eax(BlockOp::Copy.run(e.mem().0, &words))
+}
+
+/// Which of the C runtime's block functions an import's Rust side is, for
+/// [`crate::exec`]'s native call path (`FFX_HOST_FAST_IMPORTS`,
+/// [`crate::Options::fast_imports`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockOp {
+    /// `memset(dst, byte, n)`.
+    Fill,
+    /// `memcpy` and `memmove(dst, src, n)` (one body: overlap safe).
+    Copy,
+}
+
+impl BlockOp {
+    /// What the import `DLL!name` is, when it is one of the C runtime's
+    /// block functions (the [`TABLE`]'s `memset`, `memcpy` and `memmove`;
+    /// the caller has checked it has its Rust side bound).
+    pub(crate) fn of_name(name: &str) -> Option<Self> {
+        let (dll, func) = name.split_once('!')?;
+        if !dll.eq_ignore_ascii_case(CRT) {
+            return None;
+        }
+        match func {
+            "memset" => Some(Self::Fill),
+            "memcpy" | "memmove" => Some(Self::Copy),
+            _ => None,
+        }
+    }
+
+    /// The call on the words `(dst, byte | src, n)` as the import does it:
+    /// the bytes moved in `arena`, `dst` returned.
+    #[inline]
+    pub(crate) fn run(self, arena: &crate::arena::Arena, stack: &[u32; 3]) -> u32 {
+        match self {
+            #[allow(clippy::cast_possible_truncation)] // the byte, as memset takes it
+            Self::Fill => arena.fill_bytes(stack[0], stack[1] as u8, stack[2]),
+            Self::Copy => arena.copy_within(stack[0], stack[1], stack[2]),
+        }
+        stack[0]
+    }
 }
 
 fn strlen_at(mem: &impl Mem, mut p: u32) -> u32 {
@@ -1374,6 +1411,32 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`BlockOp::of_name`] names exactly the [`TABLE`] entries whose Rust
+    /// side is `memset` or `memcpy`, each a three-word cdecl call.
+    #[test]
+    fn block_ops_are_the_tables_memset_and_memcpy() {
+        let mut found = 0;
+        for &(dll, name, conv, words, run) in TABLE {
+            let by_name = BlockOp::of_name(&format!("{dll}!{name}"));
+            let is = |f: ImportFn| run as usize == f as usize;
+            let by_fn = if is(memset) {
+                Some(BlockOp::Fill)
+            } else if is(memcpy) {
+                Some(BlockOp::Copy)
+            } else {
+                None
+            };
+            assert_eq!(by_name, by_fn, "{dll}!{name}");
+            if by_name.is_some() {
+                assert_eq!((conv, words), (Conv::Cdecl, 3), "{name}");
+                found += 1;
+            }
+        }
+        assert_eq!(found, 3, "memset, memcpy, memmove");
+        assert_eq!(BlockOp::of_name("msvcr110.dll!memcpy"), Some(BlockOp::Copy));
+        assert_eq!(BlockOp::of_name("MSVCP110.dll!memcpy"), None);
+    }
 
     /// Fix off (today): the stand-in answers 1 and forwards nothing.
     #[test]

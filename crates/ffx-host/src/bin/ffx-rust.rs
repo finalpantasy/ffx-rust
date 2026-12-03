@@ -360,6 +360,9 @@ fn run() -> ExitCode {
     }
     // the per-edge call counters (FFX_HOST_EDGE_PROF; the harness's `edgeprof`)
     ffx_host::edge_prof::init_from_env();
+
+    // the per-import counters (FFX_HOST_IMPORT_PROF; the harness's `importprof`)
+    ffx_host::import_prof::init_from_env();
     // the sampler (FFX_HOST_SAMPLE; the harness's `sample reset|stop`)
     if harness {
         ffx_host::sample::start_global(exec.shared());

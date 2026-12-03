@@ -387,6 +387,165 @@ fn import_thunks_run_their_import_without_unicorn() {
     assert_eq!(exec.stats.imports["MSVCR110.dll!memcpy"], 2);
 }
 
+const MEMCPY_THUNK: u32 = 0x0094_9256;
+const MEMSET_THUNK: u32 = 0x0094_964c;
+
+/// Boots with the block functions' direct path on or off (`Options`, not
+/// the process environment, so the tests do not depend on it).
+fn boot_fast_imports(exe: &std::path::Path, on: bool, table: Table) -> Exec {
+    let opts = ffx_host::Options {
+        fast_imports: Some(on),
+        ..ffx_host::Options::default()
+    };
+    ffx_host::boot_opts(exe, table, &opts).unwrap()
+}
+
+/// One main-thread counter of `Exec::calls` (`main.<name> <n>`).
+fn main_count(exec: &Exec, name: &str) -> u64 {
+    let calls = exec.shared().calls();
+    let key = format!("main.{name} ");
+    calls
+        .split(' ')
+        .position(|w| w == key.trim_end())
+        .and_then(|i| calls.split(' ').nth(i + 1))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no {key} in {calls}"))
+}
+
+/// A port's cdecl call of `memcpy`, `memmove` or `memset` through the
+/// router's direct path (`Options::fast_imports`) leaves the same bytes,
+/// result, import count and `call`/`import` counters as the import's
+/// generic call from Rust: forward and backward overlaps, a zero length, a
+/// byte over 255. Calls it does not serve (another arity, another
+/// convention, an ordinary function) are declined.
+#[test]
+fn block_imports_called_directly_match_the_generic_path() {
+    use ffx_bridge::Mem as _;
+    use ffx_bridge::route::{Conv, Float, Router as _};
+    let Some(exe) = exe() else { return };
+    let mut exec = boot_fast_imports(&exe, true, ffx_host::ports::table());
+    let base = exec.alloc(0x200);
+    let seed: Vec<u8> = (0..0x100u32).map(|i| (i * 7 + i / 3) as u8).collect();
+    let snapshot = |exec: &Exec| {
+        let mut got = vec![0u8; 0x100];
+        exec.mem().read_bytes(base, &mut got);
+        got
+    };
+    // (dst offset, src offset or fill byte, n): forward overlap, backward
+    // overlap, disjoint, none, the same place, a fill byte over 255
+    let memcpys = [
+        (0x10u32, 0u32, 0x40u32),
+        (0, 0x10, 0x40),
+        (0x80, 0, 0x20),
+        (0x30, 0x10, 0),
+        (0x20, 0x20, 0x20),
+    ];
+    for (d, s, n) in memcpys {
+        exec.mem().write_bytes(base, &seed);
+        let (c0, i0) = (main_count(&exec, "call"), main_count(&exec, "import"));
+        let g = exec
+            .call_cdecl(MEMCPY_THUNK, &[base + d, base + s, n])
+            .unwrap();
+        let (c1, i1) = (main_count(&exec, "call"), main_count(&exec, "import"));
+        let (want, imports) = (snapshot(&exec), exec.stats.imports["MSVCR110.dll!memcpy"]);
+        exec.mem().write_bytes(base, &seed);
+        let raw = exec
+            .call_direct(
+                MEMCPY_THUNK,
+                Conv::Cdecl,
+                &[base + d, base + s, n],
+                Float::None,
+            )
+            .expect("served directly");
+        let (c2, i2) = (main_count(&exec, "call"), main_count(&exec, "import"));
+        assert_eq!(raw.eax, g);
+        assert_eq!(snapshot(&exec), want, "memcpy {d:#x} {s:#x} {n:#x}");
+        assert_eq!(exec.stats.imports["MSVCR110.dll!memcpy"], imports + 1);
+        assert_eq!((c2 - c1, i2 - i1), (c1 - c0, i1 - i0), "counters");
+    }
+    for (d, byte, n) in [(0x10u32, 0xabu32, 0x20u32), (0, 0x1ff, 0x40), (0x40, 7, 0)] {
+        exec.mem().write_bytes(base, &seed);
+        let g = exec.call_cdecl(MEMSET_THUNK, &[base + d, byte, n]).unwrap();
+        let (want, imports) = (snapshot(&exec), exec.stats.imports["MSVCR110.dll!memset"]);
+        exec.mem().write_bytes(base, &seed);
+        let raw = exec
+            .call_direct(MEMSET_THUNK, Conv::Cdecl, &[base + d, byte, n], Float::F32)
+            .expect("served directly");
+        assert_eq!(raw.eax, g);
+        assert_eq!(snapshot(&exec), want, "memset {d:#x} {byte:#x} {n:#x}");
+        assert_eq!(exec.stats.imports["MSVCR110.dll!memset"], imports + 1);
+    }
+    // not these: another arity, another convention, an ordinary function
+    let words = [base, base, 4];
+    assert!(
+        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, &words[..2], Float::None)
+            .is_none()
+    );
+    assert!(
+        exec.call_direct(MEMCPY_THUNK, Conv::Stdcall, &words, Float::None)
+            .is_none()
+    );
+    assert!(
+        exec.call_direct(0x0094_9620, Conv::Cdecl, &words, Float::None)
+            .is_none()
+    );
+    // a milestone on the import: the generic path takes the call (and
+    // stops at it)
+    exec.stop_at("MSVCR110.dll!memcpy");
+    assert!(
+        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, &words, Float::None)
+            .is_none()
+    );
+}
+
+/// With the opt-in off (the default) the direct path serves nothing.
+#[test]
+fn block_imports_are_not_called_directly_unless_asked() {
+    use ffx_bridge::route::{Conv, Float, Router as _};
+    let Some(exe) = exe() else { return };
+    let mut exec = boot_fast_imports(&exe, false, ffx_host::ports::table());
+    let base = exec.alloc(0x40);
+    let words = [base, base + 0x20, 8];
+    for thunk in [MEMCPY_THUNK, MEMSET_THUNK] {
+        assert!(
+            exec.call_direct(thunk, Conv::Cdecl, &words, Float::None)
+                .is_none()
+        );
+    }
+    // the generic call is the same either way
+    assert_eq!(exec.call_cdecl(MEMCPY_THUNK, &words).unwrap(), base);
+}
+
+/// A port at the thunk's address takes the call: the direct path declines.
+#[test]
+fn block_imports_with_a_port_at_the_address_are_not_called_directly() {
+    use ffx_bridge::route::{Conv, Float, Router as _};
+    use ffx_host::table::{Entry, Port, Ret};
+    let Some(exe) = exe() else { return };
+    let mut table = ffx_host::ports::table();
+    table.register(
+        MEMCPY_THUNK,
+        Entry {
+            name: "test_memcpy_port",
+            conv: Conv::Cdecl,
+            words: 3,
+            port: Port::Exec(|_, _| Ret::VOID),
+        },
+    );
+    let mut exec = boot_fast_imports(&exe, true, table);
+    let base = exec.alloc(0x40);
+    let words = [base, base + 0x20, 8];
+    assert!(
+        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, &words, Float::None)
+            .is_none()
+    );
+    // the thunk's neighbor without a port is still served
+    assert!(
+        exec.call_direct(MEMSET_THUNK, Conv::Cdecl, &words, Float::None)
+            .is_some()
+    );
+}
+
 /// On the real clock the start-up logos (`OpeningScreen.swf`) end with the
 /// movie's `Finish` callback, which a build without Ruffle (no `swf`
 /// feature) never sends: the start-up loop then never ends (0 updates,

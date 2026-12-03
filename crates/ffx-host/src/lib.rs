@@ -59,6 +59,7 @@ pub mod harness;
 pub mod hitch;
 pub mod iggy;
 pub mod image;
+pub mod import_prof;
 pub mod imports;
 pub mod input;
 pub mod leaf;
@@ -206,6 +207,10 @@ pub struct Options {
     /// `shared.clock.set_speed`): game time runs this many times as fast
     /// as the host's, 0.25 to 8; `None` 1. No effect on the virtual clock.
     pub speed: Option<f64>,
+    /// Run a port's cdecl `memcpy`, `memmove` and `memset` calls natively
+    /// (`Router::call_direct`, docs/host.md); `None`: `FFX_HOST_FAST_IMPORTS=1`
+    /// decides (off without it).
+    pub fast_imports: Option<bool>,
 }
 
 /// [`boot_with`] with [`Options`]: maps the image and (unless
@@ -235,6 +240,9 @@ pub fn boot_opts(exe: &Path, table: table::Table, opts: &Options) -> Result<exec
     shared.clock.set_skip_opening(opts.skip_opening);
     if let Some(speed) = opts.speed {
         shared.clock.set_speed(speed);
+    }
+    if let Some(on) = opts.fast_imports {
+        shared.set_fast_imports(on);
     }
     let mut exec = exec::Exec::new(shared)?;
     match exec.attach_dlls(1) {

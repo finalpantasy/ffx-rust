@@ -64,11 +64,13 @@ pub mod bridge {
         let data: u32 = h.read(cmd + 8);
         h.write(frame + 4, data);
         h.write(frame, n | 0x8000_0000);
-        let mut args = vec![ctx, inst, stream, frame];
-        args.extend_from_slice(tail);
+        let mut buf = [0u32; 16];
+        buf[..4].copy_from_slice(&[ctx, inst, stream, frame]);
+        let n = (4 + tail.len()).min(16);
+        buf[4..n].copy_from_slice(&tail[..n - 4]);
         let vtable: u32 = h.read(dynamic);
         let m: u32 = h.read(vtable + 4 * slot);
-        h.call(m, Conv::Thiscall(dynamic), &args);
+        h.call(m, Conv::Thiscall(dynamic), &buf[..n]);
         let f = h.rebase(BLOCK_LIST_DTOR);
         h.call(f, Conv::Thiscall(frame), &[]);
     }
@@ -131,9 +133,13 @@ pub mod bridge {
     fn com(h: &mut impl Host, ctx: u32, slot: u32, args: &[u32]) {
         let vtable: u32 = h.read(ctx);
         let m: u32 = h.read(vtable + 4 * slot);
-        let mut all = vec![ctx];
-        all.extend_from_slice(args);
-        h.call(m, Conv::Stdcall, &all);
+        // (on the stack, as the COM helpers of the other render files)
+        // (`Host::call` passes twelve words at most to a stdcall)
+        let mut buf = [0u32; 12];
+        let n = (args.len() + 1).min(12);
+        buf[0] = ctx;
+        buf[1..n].copy_from_slice(&args[..n - 1]);
+        h.call(m, Conv::Stdcall, &buf[..n]);
     }
 
     /// `PShaderPassStateD3D11_bind(state, ctx)` -> 0: the pass's
