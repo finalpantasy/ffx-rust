@@ -149,8 +149,10 @@ if [ -n "$extra" ]; then
     # later story points from the developer saves (docs/harness.md, "Coverage replays")
     replays+=(devsave-12-liki devsave-22-luca devsave-51-thunder devsave-73-bevelle devsave-92-gagazet devsave-109-sin)
     # minigames (docs/harness.md, "Minigame coverage"): lightning dodging from developer
-    # save 51; the Sphere Grid on save slot 5 holding a copy of the player's save 88
-    replays+=(minigame-lightning sphere-grid-save88)
+    # save 51; the Sphere Grid on save slot 5 holding a copy of the player's save 88, which
+    # is on the list only where FFX_SAVES_FROM holds that copy (the save is never committed)
+    replays+=(minigame-lightning)
+    [ -f "${FFX_SAVES_FROM:-/nonexistent}/FINAL FANTASY X/ffx_005" ] && replays+=(sphere-grid-save88)
     eye=(iggy-menus iggy-hud iggy-lang-kr iggy-lang-ch)  # Flash fades follow the wall clock: 21,746 px in one of three original runs
     # Tidus's idle pose in the battle started from inside Luca's cut scene: 1,090 px
     # in one of three original runs (docs/harness.md, devsave-22-luca)

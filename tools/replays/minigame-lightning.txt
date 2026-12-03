@@ -9,8 +9,10 @@
 # frames dodged nothing; a dodge also moves the later bolts). The dodge
 # shows in +0x3fe some frames later (1 here before the first). Circle at
 # the very next bolt after a dodge stopped the bolts: no step for 900
-# frames, in the original and in ffx-rust alike (cause not traced). So the script waits for every other step (bolts 6, 8, 10, 12)
-# and presses Circle for 2 frames there: four dodges, +0x3fe 1 -> 5.
+# frames, in the original and in ffx-rust alike (cause not traced). So
+# the script waits for every other step (bolts 6, 8, 10, 12) and presses
+# Circle for 2 frames there: four dodges, +0x3fe 1 -> 5. The replay is
+# limited to bolts 6 to 12 on purpose, because of that stop.
 # After bolt 13 no bolt came for 900 frames, in both games (two
 # originals and ffx-rust stopped at the same count, 13), so the script
 # stops waiting for bolts at 12.

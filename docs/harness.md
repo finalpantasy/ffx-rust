@@ -3006,8 +3006,15 @@ and wins it in 4 turns, back on the field.
 ## Minigame coverage
 
 Status of the minigame replays (lane `minigames`, 2026-12-03). Both
-replays below are in the extra list (`run-all.sh --extra`) and were
-recorded twice against the original; ffx-rust matched both.
+replays below were recorded twice against the original in the lane's own
+run folders; ffx-rust matched both. They are on the extra list
+(`run-all.sh --extra`), but nobody has recorded them into the shared
+extra shot set yet: `run-all.sh --extra --record minigame-lightning
+sphere-grid-save88` does that once per machine, and until then the
+extra run prints "not recorded" for them. `sphere-grid-save88` is on the
+list only where `FFX_SAVES_FROM` holds `FINAL FANTASY X/ffx_005` (a copy
+of the player's save 88, never committed); `minigame-lightning` needs
+only developer save 51.
 
 - `tools/replays/minigame-lightning.txt`: lightning dodging on the Thunder
   Plains from developer save 51 (`kami0000`). After a short walk the party
@@ -3019,10 +3026,12 @@ recorded twice against the original; ffx-rust matched both.
   original and in ffx-rust: Circle 6 to 40 frames before the step, or
   tapped every 6 frames, dodges nothing; Circle at the bolt right after a
   dodged one stopped the bolts (no step for 900 frames; cause not
-  traced), and after bolt 13 none came for 900 frames either, so the
-  script ends at 12. Result: trace events the same
-  (6 ranges, original, second original and ffx-rust), 4 of 4 shots 0
-  pixels apart.
+  traced), and after bolt 13 none came for 900 frames either. The
+  replay is deliberately limited to bolts 6 to 12 because of that
+  unexplained stop. Result: trace events the same (6 ranges, original,
+  second original and ffx-rust), 4 of 4 shots 0 pixels apart. The
+  comparison reads the sequence of distinct values in each traced range,
+  so it would not show a small drift in when a bolt comes down.
 - `tools/replays/sphere-grid-save88.txt`: the Sphere Grid menu (not a
   minigame) on save slot 5 holding a byte-for-byte copy of the player's
   save 88 (`FFX_SAVES_FROM` must hold it as `ffx_005`; "Sandbox

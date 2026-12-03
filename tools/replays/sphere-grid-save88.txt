@@ -1,15 +1,15 @@
 # Sphere Grid replay on a copy of the player's save 88 loaded as save slot 5
-# (ffx_005 = ffx_088 byte for byte, the stand-in slot 5 of results 27 and
-# 35: Thunder Plains agency kami0100, map 263 = 0x107, scenario 1315; party
+# (ffx_005 = ffx_088 byte for byte; docs/harness.md, "Sandbox settings"):
+# Thunder Plains agency kami0100, map 263 = 0x107, scenario 1315; party
 # Rikku, Lulu, Wakka; Rikku S.Lv 2; Luck 1, Power 64, Mana 79, Speed 80
-# Spheres). Sphere Grid is a menu, not a minigame. FFX_SAVES_FROM must
-# hold that copy as ffx_005 (never committed; docs/harness.md, "Sandbox
-# settings"). Recorded against the original twice (2026-12-03): the two
-# originals and ffx-rust have the same trace events and 0 pixels of
-# difference in all 10 shots, the refused Power Sphere (shot 3) included
-# (docs/harness.md, "Minigame coverage"). An earlier version loaded slot
-# 88 directly (`load direct 88`); in three tries the original did not
-# reach memochek.ebp that way (cause not established).
+# Spheres. Sphere Grid is a menu, not a minigame. FFX_SAVES_FROM must
+# hold that copy as ffx_005 (never committed). Recorded against the
+# original twice (2026-12-03): the two originals and ffx-rust have the
+# same trace events and 0 pixels of difference in all 10 shots, the
+# refused Power Sphere (shot 3) included (docs/harness.md, "Minigame
+# coverage"). An earlier version loaded slot 88 directly (`load direct
+# 88`); in three tries the original did not reach memochek.ebp that way
+# (cause not established).
 #
 # Keys, as checked against the shots (the same in both games): main menu
 # (triangle), Sphere Grid, Rikku (the grid, cursor on her MP node); Circle opens the
