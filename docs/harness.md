@@ -2782,3 +2782,15 @@ and 0 px between the first original and the port; the traces
 (`replay-compare.py --also`) have the same events.
 `event-agency` and `menu-shop` need the developers' spawn and
 leader and stay unrun on a stand-in.
+
+`battle-overdrive-s5.txt` and `draw-fx-overdrive-s5.txt` are the stand-in's
+versions of `battle-overdrive.txt` and `draw-fx-overdrive.txt`: Valefor's entry
+reads magic ID `0x94` there (the developers' save: `0x253`), the effects'
+exact-frame end timings (282 and 258 frames, which belong to the developers'
+effect files) are replaced by a wait for the ID to read `-1`, and Energy
+Blast's ID is not waited for. Two original runs and one run of the port (rc6)
+agree: 14 trace ranges with the same events, shots 1 to 9 0 px apart (shot 1:
+6 px at 1 level). `event-agency` and `menu-shop` stay unrun on the stand-in: from
+its spawn (map `0x107`, entrance 2) Tidus reaches the corridor door but the
+door's event never gives control back (`0x01325ba0` bit 1 stays clear for 1,500
+frames), so the walk to the plains and the counter cannot be scripted from it.

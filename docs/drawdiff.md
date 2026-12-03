@@ -651,6 +651,35 @@ other values (`0x00490000`, `0x000a0000`, `0x005e0000`), so several
 ports' frames reach that stack word. Not a port bug: the junk read is
 `Ch_DrawMain`'s.
 
+### Scene gates on ffx-rust.exe (fork rc6, 2026-12-02)
+
+Every gate below ran the original (`FFX.exe`, `original` mode) and `ffx-rust.exe`
+(rc6) side by side on the same save, in a hidden-desktop job. Gates that had
+no two-original baseline got one (`-orig2`, `-o2`): what differs between two
+original runs is on the gate's allow list, and a pair is only called a pass
+when the port shows nothing else.
+
+| Gate | Result | What the allow list carries |
+|---|---|---|
+| menu (deck), bsil0000, bsil0300, battle | PASS | as before; bsil0300's 54 GDraw draws missing (rust.txt) |
+| draw-field | PASS | besaid-101's two GDraw `clear-depth` (rust.txt, `[bsil0000]`) |
+| ui-menu | PASS | stale NoTexture UVs; the pause menu's 152 GDraw draws and the fullscreen triangle whose ring the hook cannot read (rust.txt) |
+| ui-dialogue | PASS | the same GDraw triangles; GlobalTime up to 7 ulp |
+| fx-magic | PASS | CameraVec junk word, GlobalTime 1 ulp, stale NoTexture UVs |
+| kami0100, fx-overdrive (stand-in slot 5) | PASS | junk words (CameraVec, LightVec, `ffxLcMatrix[3]`), stale UVs, GlobalTime |
+
+`rust.txt` holds only what the original's GDraw (Iggy on the game's device)
+draws and ffx-rust.exe composites from Ruffle's image (`composite.rs`): the
+fullscreen triangles' rings read "out of bounds" on the original side (the
+layer writes them, outside the hook's copy of the game's ring writes), so the
+pair cannot match by bytes. The shots agree: 0 px (ui-menu 1 and 2, fx-magic),
+at most 6 levels (the pause menu's dim layer), or the noise between two
+original runs (ui-dialogue). `fx-overdrive` between the two originals alone
+passes the draw stream but fails `compare-captures.py` on one `vs 1d1e2`
+vertex-buffer record per capture 3 and 4: that is the originals' own noise.
+`scene-gate-capture.sh rust` runs the script without its `snapshot` lines
+(ffx-rust.exe does not serve them; the `wait` before each stays).
+
 ## Noise in cdsp0000
 
 Six original captures (fw1..fw3, a and b) gave 15 pairs, each with 0

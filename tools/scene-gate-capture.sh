@@ -21,7 +21,7 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 replay_name="$1"; run="$2"; mode="${3:-all}"
 script="$repo/tools/replays/draw-gate-$replay_name.txt"
 case "$replay_name" in
-    draw-field | draw-ui-menu | draw-ui-dialogue | draw-fx-magic | draw-fx-overdrive | iggy-hud-tips | iggy-hud-probe)
+    draw-field | draw-ui-menu | draw-ui-dialogue | draw-fx-magic | draw-fx-overdrive | draw-fx-overdrive-s5 | iggy-hud-tips | iggy-hud-probe)
         script="$repo/tools/replays/$replay_name.txt" ;;
 esac
 [ -f "$script" ] || { echo "no replay $script" >&2; exit 2; }
@@ -34,7 +34,7 @@ case "$replay_name" in
     draw-ui-menu) caps=(menu-main menu-items menu-esc) ;;
     draw-ui-dialogue) caps=(title choice) ;;
     draw-fx-magic) caps=(battle-magic-1 battle-magic-2 battle-magic-3) ;;
-    draw-fx-overdrive) caps=(battle-overdrive-2 battle-overdrive-3 battle-overdrive-4 battle-overdrive-6 battle-overdrive-7) ;;
+    draw-fx-overdrive | draw-fx-overdrive-s5) caps=(battle-overdrive-2 battle-overdrive-3 battle-overdrive-4 battle-overdrive-6 battle-overdrive-7) ;;
     *) caps=() ;;
 esac
 dst="${FFX_CAPTURES:-$HOME/ffx-work/m4/captures}/$run"
@@ -66,6 +66,11 @@ temp_win="$(powershell.exe -NoProfile -Command '[IO.Path]::GetTempPath()' | tr -
 lin="$(wslpath "${temp_win%\\}")/ffx-draw-gates/$run"
 rm -rf "$lin"; mkdir -p "$lin"
 win="$(wslpath -w "$lin")"
+# ffx-rust.exe does not serve `snapshot` (game memory); the capture does not need it,
+# so a rust run takes the script without those lines (the `wait` before each stays)
+if [ "$mode" = rust ] && grep -q '^snapshot ' "$script"; then
+    grep -v '^snapshot ' "$script" > "$lin/script.txt"; script="$lin/script.txt"
+fi
 if [ "$mode" = rust ]; then
     # run-game.sh installs this build (FFX_NO_BUILD: no second build there)
     [ "${FFX_NO_BUILD:-}" = 1 ] || tools/build-host.sh > /dev/null || exit 1
