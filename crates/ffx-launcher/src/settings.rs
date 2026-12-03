@@ -28,6 +28,35 @@ pub const VOICE_LANGUAGES: [(&str, &str); 2] =
 /// The key of the voice language.
 pub const VOICE_KEY: &str = "VoiceLanguage";
 
+/// The graphics APIs ffx-rust can draw with: the key written to
+/// `GraphicsBackend=` (`ffx_host::graphics_api`, which reads it) and the
+/// name shown. [`backends`] keeps those this system can run.
+pub const BACKENDS: [(&str, &str); 5] = [
+    ("auto", "Automatic (recommended)"),
+    ("d3d11", "Direct3D 11"),
+    ("dx12", "Direct3D 12"),
+    ("vulkan", "Vulkan"),
+    ("metal", "Metal"),
+];
+
+/// The key of the graphics API.
+pub const BACKEND_KEY: &str = "GraphicsBackend";
+
+/// The graphics APIs this system can run, `auto` first.
+#[must_use]
+pub fn backends() -> Vec<(&'static str, &'static str)> {
+    BACKENDS
+        .iter()
+        .copied()
+        .filter(|(k, _)| match *k {
+            "d3d11" | "dx12" => cfg!(windows),
+            "vulkan" => cfg!(any(windows, target_os = "linux")),
+            "metal" => cfg!(target_os = "macos"),
+            _ => true,
+        })
+        .collect()
+}
+
 /// The screen modes: key and the built-in name (`SettingsLoc.xml` names
 /// them per language).
 pub const SCREEN_MODES: [(&str, &str); 3] = [
@@ -135,6 +164,9 @@ pub struct Dialog {
     pub language: usize,
     /// The voice language: an index into [`VOICE_LANGUAGES`].
     pub voice: usize,
+    /// The graphics API: an index into [`backends`] (0, automatic, when the
+    /// file's value is missing, unknown or not for this system).
+    pub backend: usize,
     pub resolutions: Vec<String>,
     /// `None` only when no resolution is offered (the original's
     /// `SelectedItem` is null and its OK throws; ours keeps the file's).
@@ -199,6 +231,10 @@ impl Dialog {
             .iter()
             .position(|(k, _)| k.eq_ignore_ascii_case(get(VOICE_KEY, "follow").trim()))
             .unwrap_or(0);
+        let backend = backends()
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(get(BACKEND_KEY, "auto").trim()))
+            .unwrap_or(0);
         let resolutions = offered_resolutions(display);
         let res = get("Resolution", "1280x720");
         // ComboBox.Text on a drop-down list: the item with that text (exact,
@@ -243,6 +279,7 @@ impl Dialog {
         Self {
             language,
             voice,
+            backend,
             resolutions,
             resolution,
             resolution_fallback: res,
@@ -277,6 +314,11 @@ impl Dialog {
         // file has it already, so a default save is the original's bytes
         if self.voice != 0 || s.get(VOICE_KEY).is_some() {
             s.set(VOICE_KEY, VOICE_LANGUAGES[self.voice].0);
+        }
+        // the same for the graphics API: automatic adds nothing
+        if self.backend != 0 || s.get(BACKEND_KEY).is_some() {
+            let list = backends();
+            s.set(BACKEND_KEY, list.get(self.backend).map_or("auto", |b| b.0));
         }
     }
 }

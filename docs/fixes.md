@@ -10,7 +10,9 @@ benchmarks, replays and their gates) the fixes are off.
 ## For players
 
 The folder `mods/ffx-rust.fixes/` (beside `ffx-rust`) has no code. The
-launcher and the F8 window list it as "Game fixes" with one switch per fix.
+launcher (SETTING, More settings, Game fixes) and the F8 window list it as
+"Game fixes" with one switch per fix; the launcher shows each fix's name,
+its one-line description and ON or OFF.
 Every fix needs a new game to change (`# @restart`: the F8 window says
 "from your next game"). The values are in `settings.toml` under the
 settings folder (`mods/ffx-rust.fixes/settings.toml`, beside
