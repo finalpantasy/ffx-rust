@@ -669,8 +669,56 @@ consecutive returns from the original `Renderer_PresentFlip` routine.
 The first flip has no interval. The report counts both retained and
 dropped intervals. You can run `timing` during a pacing window.
 
+`pacing stop FILE` also writes the window's timeline to FILE (a path without
+spaces: the harness splits on them), one line for each interval between flip
+returns: the interval's number (the first flip has no interval, so no line),
+its time in ms since the window's start, and its length in ms. A last line
+`# dropped_intervals N` appears when the 8,192-interval limit dropped some.
+If FILE cannot be written, the window still ends and the reply carries its
+report with `dump_failed <path>: <error>` added.
+`tools/maphitch/trans.py` drives map changes and reads these files.
+
 Flip returns measure host throughput. Use presentation telemetry to
 measure displayed cadence.
+
+**Map-change hitches (2026-12-02, maphitch).** `tools/maphitch/trans.py`
+changes maps on a save copy on a hidden desktop (4K Vulkan, the FPS mod at
+144) and writes each load's flips (`pacing stop FILE`), `summ.py` prints
+them and `shotdiff.py` compares lockstep shots of two runs. The script is not
+self-contained: it imports `soak.py`, `rw.py` and `rc.py` from the author's
+local soak and bench folders (they are not in this repo; set
+`MAPHITCH_HELPERS` to the directories holding them) and launches a local play
+stage (`--stage`, a folder with `ffx-rust.exe` and `play-vulkan.cmd`).
+Without those, read it as a record of the method, not a tool you can run.
+A long interval is one over 2.5 frames (`--frame-ms`, default the window's
+median), and `lost_ms` counts what the long ones take beyond one frame.
+
+On a quiet machine a 12 s window holding a map load has P99 15-18 ms (P50
+8-9 ms) and 4-7 intervals over 25 ms that sum to 220-1,040 ms, nearly all in
+the first 1.3 s: the main thread's real sleeps (the loading screen's
+`SleepThreadInMillisecond` 140 and 60 ms), waits on semaphores for the
+loader, and `iggy::create_from_memory` asking the SWF thread for each menu
+player. The render thread is busy 7 ms of every 8.5 ms flip at 4K, the
+loader only 0.4 s of CPU in the window.
+
+One experiment on the loading sleeps is inconclusive, possibly worse.
+Shortening the loading screen's two sleeps to one frame (7 ms) was tried
+with 4 loads in each arm, run in the order A1, A2, B1, B2 on a busier machine
+than the figures above. The original sleeps' windows held 715-1,121 flips
+(P99 18-43 ms); the shortened ones 433-1,003 (P99 29-189 ms), and most of
+the shortened windows ran their load to the end of the 12 s window. Such
+windows cannot be compared with those where the load finished early by
+flips or P99, and sequential arms confound the change with drift in the
+machine's load. A render-lock meeting point is a guess, not measured. The
+change and its switch were reverted, so nothing in the repo reruns this; a
+rerun needs the change again, interleaved arms (ABAB), and the time from
+`loadsave` until the map is reached instead of flips in a fixed window.
+
+The shots of a lockstep load on the real clock differ between two runs of the
+same build: `shotdiff.py` on the two runs of the original sleeps (ab-A1,
+ab-A2, 4K) finds all 8,294,400 pixels different at ticks 4 and 12 and
+2.3-2.5 million at ticks 24, 48 and 96, so shots do not show a fade
+unchanged.
 
 **Timing a run.** The harness's `timing` answers, since the last
 `timing`: updates and flips; the host time an update spends in
