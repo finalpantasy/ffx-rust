@@ -417,8 +417,11 @@ E  <test binary>  0x<address>          -                    the original's code 
 ```
 
 A port runs as plain Rust inside the test, so no dispatch shows which port
-a test used; the `D` line, a test calling the original at that address and
-comparing, is the evidence. A test file's own `impl Host for ...` also calls
+a test used. A `D` line says only that a test called the original at that
+address. It does not show that the same test also ran the port: a setup call
+that builds state in the original, or a case whose Rust side is skipped,
+records a `D` too. Read the share of ports with a `D` as an upper bound on the
+share compared with the original, not as a count of comparisons. A test file's own `impl Host for ...` also calls
 the original through `Oracle::call` for the port's callbacks. The analysis
 counts a `D` from inside such a block as a callback (`C`). `E` lines need
 `FFX_ORACLE_COVERAGE_ENTRY=<file>` (function starts, one hex address per
@@ -428,8 +431,13 @@ bounds coverage from above: a callee the original ran inside a tested caller
 was compared as part of the caller's result, not on its own.
 A test that calls the original through machine code it wrote (`check_deep_n` in
 `tests/vfx.rs` pushes a `call sym` thunk and `Oracle::call`s the thunk) has no `D`
-for `sym`, only an `E`; the report calls a port with an `E` and a name in a test
-file `thunk` and does not list it as untested.
+for `sym`, only an `E`. The report calls a port `thunk`, and does not list it as
+untested, only when the `E` came from the binary built from a test file that
+defines a `check_deep*` helper and names the address outside a stub list
+(`r24_log_stubs`, which replaces the function on both sides) and outside a
+generator seed (`Xorshift(0x...)`). A name in some other test file, or an `E`
+from some other binary, is not enough: that port stays in the untested list
+with evidence `callee`.
 
 ```bash
 tools/port-coverage.py entries > entry.txt

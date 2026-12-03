@@ -25,8 +25,13 @@
 //! `impl ... Host for` block of a test file to the callbacks.
 //!
 //! Addresses are `ffx.sym` addresses (the image rebased to `0x00400000`).
-//! `D` is the evidence that matters: a test pairs that call with the port
-//! of the same function. `E` is a weaker, upper bound: a function the
+//! `D` says the original was called by a test, nothing more: the line does
+//! not show that the same test also ran the port. A test can call an address
+//! for setup (a helper that builds state in the original), and a case whose
+//! Rust side is skipped or optional still records its `D`. So the share of
+//! ports with a `D` is an upper bound on the share compared with the
+//! original, and a `D` is the best cheap evidence that a comparison exists.
+//! `E` is a weaker, upper bound: a function the
 //! original ran as the callee of another does not mean the port's callee
 //! was compared on its own (it was compared inside the caller's result).
 //! `E` lines need `FFX_ORACLE_COVERAGE_ENTRY=<file>`, a list of function

@@ -24,7 +24,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The environment variable that turns the counting on.
@@ -130,6 +130,19 @@ pub fn parse(text: &str) -> Vec<(u32, String, u64)> {
         .collect()
 }
 
+/// Writes `text` to `out` through a temporary file, so a reader never
+/// sees half of it. The writer thread and the exit-time [`flush`] can come
+/// here together; the lock keeps them off the same temporary file (without
+/// it, one rename takes the file from under the other's).
+fn write_file(out: &Path, text: &str) -> std::io::Result<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _held = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = out.with_extension("part");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, out))
+}
+
 fn write(r: &Registry) {
     let rows: Vec<(u32, &str, u64)> = r
         .addrs
@@ -138,12 +151,7 @@ fn write(r: &Registry) {
         .zip(r.live.iter())
         .map(|((&a, &name), n)| (a, name, n.load(Ordering::Relaxed)))
         .collect();
-    let tmp = r.out.with_extension("part");
-    // through a temporary file, so a reader never sees half of it
-    if std::fs::write(&tmp, render(&rows))
-        .and_then(|()| std::fs::rename(&tmp, &r.out))
-        .is_err()
-    {
+    if write_file(&r.out, &render(&rows)).is_err() {
         eprintln!("hook-hits: cannot write {}", r.out.display());
     }
 }
@@ -191,7 +199,31 @@ mod tests {
                 (0x0050_0000, "b".to_string(), u64::MAX)
             ]
         );
-        assert!(parse("address\tname\tcalls\ngarbage\n0xzz\tx\t1\n").is_empty());
+        assert_eq!(
+            parse("address\tname\tcalls\ngarbage\n0xzz\tx\t1\n"),
+            Vec::new()
+        );
+    }
+
+    /// Two writers (the 2-second thread and the exit flush) never fail on
+    /// the shared temporary file.
+    #[test]
+    fn concurrent_writes_to_one_file_all_succeed() {
+        let dir = std::env::temp_dir().join(format!("ffx-hook-hits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("hits.tsv");
+        let text = render(&[(0x0040_0010, "a", 1)]);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (out, text) = (out.clone(), text.clone());
+                std::thread::spawn(move || (0..200).all(|_| write_file(&out, &text).is_ok()))
+            })
+            .collect();
+        for t in threads {
+            assert!(t.join().unwrap(), "a concurrent write failed");
+        }
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn nothing(_: &Args) -> Ret {

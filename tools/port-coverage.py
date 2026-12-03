@@ -16,8 +16,9 @@ Two measurements, one join (docs/porting.md, "Coverage"):
   tools/port-coverage.py report --oracle F... --play F... [--tsv OUT] [--top N]
 
 `report` prints a Markdown summary. With --tsv it writes every port that ran
-in play, has no direct oracle call and is not `thunk` (a test names it and the original ran it, called by
-machine code the test wrote: `check_deep_n` in tests/vfx.rs does this, so no `Oracle::call` names it), most-called
+in play, has no direct oracle call and is not `thunk` (the original entered it in the binary of a test file
+that writes thunks with a `check_deep*` helper and names the address outside a stub list or seed:
+`check_deep_n` in tests/vfx.rs calls the address by machine code, so no `Oracle::call` names it), most-called
 first. The `evidence` column says which of thunk/callee/named/none the port has. A `D` line whose
 call site lies inside an `impl ... Host for ...` block of a test file is a
 callback the test's host makes for a port under test, not a test of the
@@ -141,6 +142,9 @@ def note(addr, e, hook_rows, oracle):
     if re.match(r"VirtualAlloc", name):
         return ("heap primitive over the host's VirtualAlloc: not callable inside Unicorn; cover it with the "
                 "hook-smoke run (docs/hooking.md), not an oracle case")
+    if e["tests"] and oracle.entered.get(addr):
+        return (f"named in {', '.join(e['tests'][:2])} (a stub list or a seed, or another binary than the one that "
+                f"entered it: {', '.join(sorted(oracle.entered[addr])[:2])}); no test calls it: add a direct case")
     if e["tests"]:
         return (f"a test file names it ({', '.join(e['tests'][:3])}) but no run called it, even with the field and "
                 "battle snapshots: check what gates the case")
@@ -154,14 +158,69 @@ def note(addr, e, hook_rows, oracle):
     return f"new test: no oracle binary calls any of the {len(sibs) + 1} hooks of ported/{mod}.rs"
 
 
+def binary_stem(binary):
+    """`vfx-1a2b3c` (a cargo test binary) -> `vfx`: the test file it was built from."""
+    return re.sub(r"-[0-9a-f]{16}$", "", binary)
+
+
+# a call whose name says it replaces the function (a recording stub) or seeds a generator is not a test
+# of the address it carries
+NOT_A_TEST_CALL = re.compile(r"stub|recorder|Xorshift|seed", re.I)
+
+
+def enclosing_call(text, pos):
+    """The name of the innermost call whose argument list holds `pos` ('' for none). Bare tuples are looked
+    through (`f(a, &[(0x1, 2), (0x3, 4)])` names `f` for the second tuple); a `{` ends the search."""
+    parens = braces = 0
+    for i in range(pos - 1, max(pos - 4000, 0) - 1, -1):
+        ch = text[i]
+        if ch == ")":
+            parens += 1
+        elif ch == "}":
+            braces += 1
+        elif ch == "{":
+            if braces == 0:
+                return ""
+            braces -= 1
+        elif ch == "(":
+            if parens:
+                parens -= 1
+                continue
+            m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", text[:i])
+            if m:
+                return m.group(1)
+    return ""
+
+
+def thunk_evidence(addr, e, oracle):
+    """The test file that calls `addr` through machine code it wrote (a thunk), or None.
+
+    All three must hold: the original's code entered the address (E) in the binary built from that same
+    test file; the file defines a `check_deep*` thunk writer; and it names the address somewhere other
+    than a stub list or a generator seed (`r24_log_stubs(.., &[(0x0086_39e0, 2)])` replaces the function on
+    both sides, it compares nothing)."""
+    stems = {binary_stem(b) for b in oracle.entered.get(addr, ())}
+    lit = re.compile(r"0x%04x_?%04x(?![0-9a-fA-F_])" % (addr >> 16, addr & 0xFFFF), re.I)
+    for t in e["tests"]:
+        if pathlib.PurePosixPath(t).stem not in stems:
+            continue
+        try:
+            text = (TESTS / t).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "fn check_deep" not in text:
+            continue
+        if any(not NOT_A_TEST_CALL.search(enclosing_call(text, m.start())) for m in lit.finditer(text)):
+            return t
+    return None
+
+
 def status(addr, e, oracle):
-    """How an address with no direct call stands: `thunk` (a test names it and the original ran it, the
-    call made by machine code a test wrote, as `check_deep_n` does), `callee` (the original ran it only
-    inside another function), `named` (a test names it, no run reached it), `none`."""
-    ran = bool(oracle.entered.get(addr))
-    if ran and e["tests"]:
+    """How an address with no direct call stands: `thunk` (see `thunk_evidence`), `callee` (the original
+    ran it, in some other function or binary), `named` (a test names it, no run reached it), `none`."""
+    if oracle.entered.get(addr) and thunk_evidence(addr, e, oracle):
         return "thunk"
-    if ran:
+    if oracle.entered.get(addr):
         return "callee"
     return "named" if e["tests"] else "none"
 

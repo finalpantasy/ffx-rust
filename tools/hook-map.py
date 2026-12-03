@@ -34,7 +34,7 @@ SKIP = ("std::", "core::", "super::", "crate::", "Self::")
 
 def entries():
     for path in sorted(PORTED.glob("*.rs")):
-        lines = path.read_text().splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         alias = {}
         for line in lines:
             if m := USE_AS.match(line):
@@ -75,7 +75,7 @@ def test_index():
     lit = re.compile(r"0x([0-9a-fA-F]{4})_?([0-9a-fA-F]{4})\b")
     for path in sorted(TESTS.glob("*.rs")):
         rel = path.name
-        for m in lit.finditer(path.read_text()):
+        for m in lit.finditer(path.read_text(encoding="utf-8", errors="replace")):
             found.setdefault(f"0x{(m.group(1) + m.group(2)).lower()}", set()).add(rel)
     return found
 
