@@ -761,13 +761,22 @@ again. What is still excused, unbounded:
 fx-overdrive's cloth ring (`vs bb9bf1c768e1480f` `vb5`, 352 B, one draw in
 battle-overdrive-2) was the last unbounded entry. It differs in all three runs (o1,
 o2, ffx-rust.exe) in the last bits of 7 of its 22 vertices (x, y, z; w equal), up to
-8 ulp: it is bounded at 16 ulp now (2026-12-03, `results/43-overdrive.md`). Not the cloth wind: with the same
-CRT seeds for the cloth jobs (ctrl work 0's count written at lockstep), the same
-wind and the same updates, two original runs still differ by 5 ulp and two
-ffx-rust.exe runs by 0, while another seed moves these vertices by about 3e5 ulp.
-So FFX.exe's own cloth step rounds differently from run to run there (by thread
-scheduling; which operation was not traced), and ffx-rust.exe lands inside that
-spread. A cloth bug that moves a vertex further fails.
+8 ulp: it is bounded at 16 ulp now (2026-12-03).
+
+| Runs | Vertices that differ | Max |
+|---|---|---|
+| o1 / o2 (originals) | 7 of 22, x y z only | 8 ulp |
+| o1 / ffx-rust.exe | 4 of 22 | 5 ulp |
+| o2 / ffx-rust.exe | 7 of 22 | 8 ulp |
+| p1 / p2 (originals, same seeds, wind and updates) | 4 of 22 | 5 ulp |
+| p3 / p4 (ffx-rust.exe, same seeds, wind and updates) | 0 | 0 |
+| o1 / p1 (other cloth seeds) | | about 335,000 ulp |
+
+The p runs write ctrl work 0's count (the cloth jobs' CRT seed) at lockstep, so they
+share the wind and every update. Not the cloth wind, then: another seed moves these
+vertices by about 3e5 ulp, not a few. The difference is consistent with FFX.exe
+run-to-run jitter in its own cloth step; the mechanism was not traced. ffx-rust.exe
+lands inside that spread. A cloth bug that moves a vertex further fails.
 
 `tools/gate-selftest.sh` runs the clear count, the tolerance conversion and
 `compare-captures.py` (equal, different, `#@ target`, scene sections, the second
