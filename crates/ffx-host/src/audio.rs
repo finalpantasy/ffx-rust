@@ -357,15 +357,22 @@ impl Audio {
     ///
     /// With `FFX_AUDIO_HOLD=1` under a harness, the mixer is held until the
     /// harness loads a save or the `audiomark start` ([`Audio::release`]),
-    /// and without it the mixer runs from the start. The references of the
-    /// original code (`menu-browse`, 2026-12-02) are the runs in which FMOD's first
-    /// `EventSystem::update` came at the boundary of the load, after the
-    /// boot and the title ran without one (`updates 1` at the start mark,
-    /// sample 1,600). The original's other mode, an update every frame
-    /// from the boot on, leaves the title's sounds and the load's fade-in
-    /// mid-phase at the mark by as many blocks as the boot took frames
-    /// (158 to 163 in six runs), so two runs of it never agree sample for
-    /// sample, and the references are only ever recorded in the first.
+    /// and without it the mixer runs from the start. The original's FMOD
+    /// `EventSystem::update` ran in two modes at the start of a `load
+    /// direct` capture (docs/harness.md, "Where the original's mixer
+    /// starts"): in one the first update came at the boundary of the load,
+    /// after the boot and the title ran without one (`updates 1` at the
+    /// start mark, sample 1,600); in the other, an update every frame from
+    /// the boot on, which leaves the title's sounds and the load's fade-in
+    /// mid-phase at the mark by as many blocks as the boot took frames (158
+    /// to 163 in six menu-browse runs), so two runs of it never agree
+    /// sample for sample. The hold makes the original start in the first
+    /// mode and the port does the same. Five of the six references
+    /// (menu-browse, battle-attack, event-besaid, movie-fmv, battle-shout)
+    /// were recorded with the hold on, 2026-12-02, each pair of original
+    /// runs agreeing sample for sample; the older every-frame references
+    /// of event-besaid, movie-fmv and battle-shout are replaced.
+    /// battle-ifrit has none (its save slot is missing).
     ///
     /// # Errors
     /// When the marks file can't be made.

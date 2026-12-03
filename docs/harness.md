@@ -1557,8 +1557,8 @@ ended on such a volume left the gain at the last ramp step instead of
 zero. `Voice` in `crates/ffx-sound/src/mixer.rs` now ends such a ramp
 at zero (test `a_ramp_to_a_volume_below_silent_ends_silent`).
 
-battle-attack. The original did not repeat against itself (96,064
-frames, largest 0.0055). That is the start, not a random pick: of two
+battle-attack. The first held originals did not repeat against
+themselves (96,064 frames, largest 0.0055). That was the start: of two
 back-to-back runs the first had its first update after the mark
 (`updates 0`, sample 0) and the second before it (`updates 1`, sample
 1,600), and compared with a window aligned at the marks they are a block
@@ -1568,18 +1568,61 @@ the port) matches the port sample for sample over its whole length
 frame 189 or 199) also differ from those in the first 31 blocks after the
 mark, largest 0.017, and are identical after that: the game's state at
 the mark depends on how many frames the boot took, which the replay does
-not pin. Which of the two start timings a run gets is not decided by the
-hook; two captures of one replay can still disagree in the first second.
+not pin.
+
+The start timing is therefore not pinned by the hook: whether the first
+FMOD update falls before or after `audiomark start` is a race between the
+release at the load and the `FmodManager` thread, and it was not removed.
+What was measured (2026-12-02, after the two start timings above): four
+further held originals of battle-attack (two `--record` pairs) all had
+the update before the mark (`updates 1`, sample 1,600, mark at frame 160
+to 162), so the stored pair agrees with itself and the port matches it.
+Four runs do not bound the race, and a re-record that lands the other way
+would store a pair the port cannot match. `run-all.sh --audio --record`
+prints the pair's start mark and warns when it differs from the stored
+reference's, so a flipped pair is seen at record time; when the two runs
+of a pair disagree it stores nothing. The `--audio` gate for battle-attack
+compares against that one start timing only.
 
 Rust port against the original with the hold (`run-all.sh --audio`,
 2026-12-02, same build), frames compared and differing frames: menu-browse
 658,871 and 0 (both references), event-besaid 1,216,000 and 0, movie-fmv
 510,400 and 0, battle-shout 671,863 and 0, battle-attack 1,583,543 and 0.
-The event-besaid and movie-fmv references are the older every-frame-mode
-recordings; battle-attack's reference is one original run (the one with
-the update before the mark), since the original does not repeat there.
-battle-ifrit needs save slot 5, which this checkout does not have, and was
-not run.
+The earlier event-besaid, movie-fmv and battle-shout references were the
+every-frame recordings from before the hold (event-besaid's mark said
+`updates` equal to its frame, 223), and the held port matched the first two
+of them too, with the clocks apart at the mark (event-besaid 356,800 on
+the original, 104,000 on the port); why the windows agree although the
+phase differs was not traced (probably the window's sounds all start after
+the mark). battle-shout's port run had no capture then. Those references
+were replaced. The held originals of event-besaid
+(mark at sample 102,400, 64 updates), movie-fmv (275,200) and
+battle-shout (188,800) were recorded with the hold released at the load
+and each pair repeats sample for sample (1,216,000, 510,400 and 671,863
+frames); the port matches both stored references of each. The
+event-besaid port's mark is at sample 104,000 against the original's
+102,400, one block of 1,600 apart in where the window starts, and the
+windows are identical.
+
+battle-ifrit needs save slot 5, which this checkout does not have: it was
+not run, its reference is the old one, and its `--audio` run is
+unverified under the hold (its Thunder Plains music keeps the phase real
+time gave it, below).
+
+Cases the hold does not cover: a replay with neither a `loadsave` /
+`devsave` that took nor an `audiomark start` never releases the hold, so
+its WAV stays empty (a failed load does not release; its retry does).
+The release from `audiomark start` runs with the main thread held at the
+boundary, as the mark itself does, so in lockstep it is at a boundary; the
+hold is tested only for its state (`audio_wav.rs`, `the_hold_needs_the_variable_a_harness_and_a_file`,
+`release_ends_the_hold_and_can_repeat`), the rest by the replays above.
+
+The mixer's ramp rule (a ramp ending below the silence threshold ends
+at zero) rests on one measured ramp, the title music's last block in
+menu-browse (target 2.2e-9). The unit test only checks the rule, with no
+vector from the original. The five replays match with the rule on, but
+none was shown to contain another ramp that ends between about 1e-9 and
+2e-5, where the original's behavior is not measured.
 
 
 Under Fahrenheit (ffx-remix's test installs, `fhstage0.exe`, 2026-11-07),
