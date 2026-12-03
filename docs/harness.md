@@ -3003,6 +3003,65 @@ any entry Circle did nothing on this turn, and takes the first entry left
 tools/replays/battlekit-encounter.txt` walks into the battle at update 2146
 and wins it in 4 turns, back on the field.
 
+## Minigame coverage
+
+Status of the minigame replays (lane `minigames`, 2026-12-03). Both
+replays below were recorded twice against the original in the lane's own
+run folders; ffx-rust matched both. They are on the extra list
+(`run-all.sh --extra`), but nobody has recorded them into the shared
+extra shot set yet: `run-all.sh --extra --record minigame-lightning
+sphere-grid-save88` does that once per machine, and until then the
+extra run prints "not recorded" for them. `sphere-grid-save88` is on the
+list only where `FFX_SAVES_FROM` holds `FINAL FANTASY X/ffx_005` (a copy
+of the player's save 88, never committed); `minigame-lightning` needs
+only developer save 51.
+
+- `tools/replays/minigame-lightning.txt`: lightning dodging on the Thunder
+  Plains from developer save 51 (`kami0000`). After a short walk the party
+  stands still; `g_SaveData + 0x3fc` (`0x0112ce8c`, u16) steps when a bolt
+  comes down, and Circle on the next frame dodges it (`+0x3fe` counts the
+  dodge some frames later). The script waits for bolts 6, 8, 10 and 12
+  and presses Circle there: four dodges (`+0x3fe` 1 to 5), no encounter
+  (`0x0112a8e0` stays 0). Two findings from probe runs, the same in the
+  original and in ffx-rust: Circle 6 to 40 frames before the step, or
+  tapped every 6 frames, dodges nothing; Circle at the bolt right after a
+  dodged one stopped the bolts (no step for 900 frames; cause not
+  traced), and after bolt 13 none came for 900 frames either. The
+  replay is deliberately limited to bolts 6 to 12 because of that
+  unexplained stop. Result: trace events the same (6 ranges, original,
+  second original and ffx-rust), 4 of 4 shots 0 pixels apart. The
+  comparison reads the sequence of distinct values in each traced range,
+  so it would not show a small drift in when a bolt comes down.
+- `tools/replays/sphere-grid-save88.txt`: the Sphere Grid menu (not a
+  minigame) on save slot 5 holding a byte-for-byte copy of the player's
+  save 88 (`FFX_SAVES_FROM` must hold it as `ffx_005`; "Sandbox
+  settings"). The Power Sphere press on Rikku's grid is refused, the item
+  counts stay, Move to the Strength node changes the party record (S.Lv 2
+  to 1). The original refuses the Power Sphere the same way: trace events
+  the same (6 ranges), 10 of 10 shots 0 pixels apart between the two
+  originals and ffx-rust. The refusal is the game's (no node beside
+  Rikku's active ones can take a Power Sphere), not a port bug. Loading
+  slot 88 directly (`load direct 88`) did not boot the original in three
+  earlier tries; the cause was not established.
+- GAP blitzball: devsave 24 (map 72, story 427, pre-match cutscene) and
+  devsave 28 (map 72, story 518, locker room) reach the building, not the
+  match; one original survey stayed in the locker room through 48 Circle
+  presses. No replay.
+- GAP Remiem race: developer save 84 starts in Remiem Temple (map 290,
+  scenario 2400) beside the blue orb, on foot; in two Rust probes Circle
+  beside the orb changed nothing on the shots. No replay.
+- GAP chocobo training: developer saves 82 and 85 start at the Calm Lands
+  agency (map 223, entrance 4, scenario 2400); the trainer was not
+  reached. Developer save 80 is Macalania Woods (map 183, `mcfr1100`);
+  whether the butterfly hunt is open there was not checked. Save 81 is
+  map 329 (scenario 2385). Monster Arena
+  (devsave 83, map 307) and cactuar (63, 64): not run.
+
+The Windows-native paths in `ffx-harness` (`launcher_command`,
+`windows_path`, the Documents folder) are covered by unit tests only
+(`cargo test -p ffx-harness --lib`); no original-game run went through them
+in this lane's last round, only the Rust side of the replay above.
+
 ## Tests
 
 `crates/ffx-harness` launches the game (`Game::launch`, background mode)
