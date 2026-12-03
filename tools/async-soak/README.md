@@ -39,3 +39,19 @@ python -I tools/async-soak/sum.py vk-async                   # every cycle
 - The GPU is shared: a run beside another process that keeps it busy (a
   browser, another game) slows its presents and the stage's read-backs by 30 to
   100 ms each, with or without the render worker. Read `nvidia-smi` first.
+- `SOAK_INPUT` picks what the 14 s of input do: `random` (the default: a
+  random d-pad walk, a Circle press 3 times in 10), `nocircle` (the same walk
+  with no Circle: every save of the script stands beside a save sphere, so a
+  Circle press sooner or later opens the save screen, a full-screen 4K Flash
+  movie that costs 640 MB and half the frame rate for as long as it is open;
+  that is what made the earlier soaks "collapse", `docs/host.md`, "A
+  full-screen movie costs a 4K stage") or `menu` (tries to open and hold a
+  menu; it did not open one on the script's saves). `SOAK_SEED=N` seeds the
+  walk, so a sync and an async run press the same buttons.
+- `FFX_HOST_SWF_TRACE=1` with `--env FFX_HOST_NOTES=1` puts the stage's
+  players and device memory, and the process's private bytes, in `run.log`
+  (`iggy-trace` and `gfx-trace` lines): look at them to see which movie was
+  open when the frame rate or the memory changed.
+- `cargo run --release -p ffx-swf --example stage-bench -- saveload_jp 3840
+  2160 120 6 [--reuse]`: one stage's cost per frame at a display size, with
+  no game and no soak.

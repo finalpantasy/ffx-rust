@@ -22,6 +22,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -52,6 +53,9 @@ pub use ruffle_core::external::Value as RuffleValue;
 /// host's profile reads them as tallies).
 pub static RENDER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static CAPTURE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The part of [`CAPTURE_US`] spent copying the mapped rows into the
+/// image's own bytes (the rest is the wait for the GPU and the map).
+pub static COPY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The GPU device every stage shares.
 pub struct Gpu {
@@ -81,6 +85,45 @@ impl Gpu {
         Ok(Self {
             descriptors: Arc::new(Descriptors::new(instance, adapter, device, queue)),
         })
+    }
+}
+
+impl Gpu {
+    /// The device's live resources and its memory, on one line (a
+    /// diagnostic of the stage thread: textures, views, buffers and bind
+    /// groups wgpu holds, and the allocator's used and reserved bytes).
+    #[must_use]
+    pub fn report(&self) -> String {
+        let d = &self.descriptors;
+        let mut s = String::new();
+        if let Some(r) = d.wgpu_instance.generate_report() {
+            let h = &r.hub;
+            let _ = write!(
+                s,
+                "textures {} views {} buffers {} bind_groups {} samplers {} pipelines {} | ",
+                h.textures.num_allocated,
+                h.texture_views.num_allocated,
+                h.buffers.num_allocated,
+                h.bind_groups.num_allocated,
+                h.samplers.num_allocated,
+                h.render_pipelines.num_allocated,
+            );
+        }
+        if let Some(a) = d.device.generate_allocator_report() {
+            let _ = write!(
+                s,
+                "used {} MB reserved {} MB in {} blocks",
+                a.total_allocated_bytes >> 20,
+                a.total_reserved_bytes >> 20,
+                a.blocks.len(),
+            );
+            let mut big: Vec<_> = a.allocations.iter().collect();
+            big.sort_by_key(|x| std::cmp::Reverse(x.size));
+            for x in big.iter().take(6) {
+                let _ = write!(s, " [{} MB {}]", x.size >> 20, x.name);
+            }
+        }
+        s
     }
 }
 
@@ -463,6 +506,12 @@ impl Stage {
         }
     }
 
+    /// The display size now.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
     /// `IggyPlayerSetDisplaySize`.
     pub fn set_size(&mut self, w: u32, h: u32) {
         if (w, h) != self.size && w > 0 && h > 0 {
@@ -546,6 +595,21 @@ impl Stage {
     /// # Errors
     /// The renderer gave no image, or the stage is supersampled.
     pub fn capture_premultiplied(&mut self) -> Result<(u32, u32, Vec<u8>)> {
+        self.capture_premultiplied_into(Vec::new())
+    }
+
+    /// [`Stage::capture_premultiplied`] into `spare`'s allocation (emptied
+    /// first): a 4K image is 33 MB, and a new vector of that size is 8,000
+    /// fresh pages the OS zeroes on first touch, 3 ms of the 4 a frame's
+    /// copy took (`examples/stage-bench.rs`); the caller passes the
+    /// previous image's bytes back.
+    ///
+    /// # Errors
+    /// The renderer gave no image, or the stage is supersampled.
+    pub fn capture_premultiplied_into(
+        &mut self,
+        mut spare: Vec<u8>,
+    ) -> Result<(u32, u32, Vec<u8>)> {
         if self.ss > 1 {
             return Err(anyhow!("a supersampled stage has no premultiplied image"));
         }
@@ -567,10 +631,22 @@ impl Stage {
         let t = std::time::Instant::now();
         let rows =
             ruffle_render_wgpu::utils::capture_image(&device, buffer, dims, None, |rgba, _| {
-                let mut out = Vec::with_capacity(dims.height * dims.unpadded_bytes_per_row);
-                for row in rgba.chunks(dims.padded_bytes_per_row as usize) {
-                    out.extend_from_slice(&row[..dims.unpadded_bytes_per_row.min(row.len())]);
+                let t = std::time::Instant::now();
+                spare.clear();
+                let mut out = spare;
+                out.reserve(dims.height * dims.unpadded_bytes_per_row);
+                if dims.padded_bytes_per_row as usize == dims.unpadded_bytes_per_row {
+                    // no row padding (a width of a multiple of 64): one copy
+                    out.extend_from_slice(rgba);
+                } else {
+                    for row in rgba.chunks(dims.padded_bytes_per_row as usize) {
+                        out.extend_from_slice(&row[..dims.unpadded_bytes_per_row.min(row.len())]);
+                    }
                 }
+                COPY_US.fetch_add(
+                    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 out
             });
         CAPTURE_US.fetch_add(

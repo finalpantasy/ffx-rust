@@ -295,6 +295,23 @@ fn live(
     })
 }
 
+/// Whether `FFX_HOST_SWF_TRACE` is set: a line about the stage's players,
+/// its device's resources and the process's private bytes at each create,
+/// destroy and every 5 seconds of draws (the map-change soak's diagnostic,
+/// `docs/host.md`).
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FFX_HOST_SWF_TRACE").is_some())
+}
+
+/// The bytes of an image nobody else holds, to draw the next one into
+/// (cleared by the draw); nothing when the game still holds the image or
+/// there is none.
+fn recycled(old: Option<Image>) -> Vec<u8> {
+    old.and_then(|i| Image::try_unwrap(i).ok())
+        .map_or_else(Vec::new, |(_, _, bytes)| bytes)
+}
+
 /// Every player's Ruffle stage, one request at a time.
 struct Stages {
     gpu: Option<Gpu>,
@@ -313,6 +330,9 @@ impl Stages {
         match req {
             Req::Create(p, swf, size) => {
                 self.create(p, &swf, size);
+                if trace_on() {
+                    self.trace("create");
+                }
                 None
             }
             Req::Destroy(p) => {
@@ -321,6 +341,9 @@ impl Stages {
                     "iggy: stage {p:#x} gone: {} players",
                     self.players.len()
                 ));
+                if trace_on() {
+                    self.trace("destroy");
+                }
                 None
             }
             Req::Size(p, (w, h)) => {
@@ -370,6 +393,20 @@ impl Stages {
                     "swf_capture_us",
                     ffx_swf::stage::CAPTURE_US.swap(0, Relaxed),
                 );
+                if trace_on() {
+                    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+                    let due = LAST.lock().is_ok_and(|mut l| {
+                        let now = std::time::Instant::now();
+                        let due = l.is_none_or(|t| now.duration_since(t).as_secs() >= 5);
+                        if due {
+                            *l = Some(now);
+                        }
+                        due
+                    });
+                    if due {
+                        self.trace("5 s");
+                    }
+                }
                 if took > 20_000 {
                     // the 1st, 2nd, 4th, ... of them
                     static SLOW: std::sync::atomic::AtomicU64 =
@@ -386,6 +423,30 @@ impl Stages {
                 r
             }
         }
+    }
+
+    /// The trace line (`FFX_HOST_SWF_TRACE`): why, the process's private
+    /// MB, each player's display size and kept image, the device's report.
+    fn trace(&self, why: &str) {
+        let mut players: Vec<_> = self
+            .players
+            .iter()
+            .map(|(p, s)| {
+                let (w, h) = s.size();
+                let kept = self.drawn.images.get(p).map_or(0, |i| i.2.len() >> 10);
+                format!("{p:#x}={w}x{h}/{kept}K")
+            })
+            .collect();
+        players.sort();
+        let gpu = self.gpu.as_ref().map(ffx_swf::stage::Gpu::report);
+        crate::log::note(&format!(
+            "iggy-trace: {why}: private {} MB, {} players [{}], kept {}, ruffle {}",
+            crate::perf::private_mb(),
+            self.players.len(),
+            players.join(" "),
+            self.drawn.images.len(),
+            gpu.unwrap_or_default(),
+        ));
     }
 
     fn draw(&mut self, p: u32, out: Option<std::path::PathBuf>) -> Option<Image> {
@@ -405,7 +466,11 @@ impl Stages {
                 Err(e) => crate::log::note(&format!("iggy: no image of {p:#x}: {e}")),
             }
         }
-        match s.capture_premultiplied() {
+        // the player's last image, if nobody else holds it, gives its bytes
+        // to this one (a full-screen image is 33 MB at 4K, and a new vector
+        // that size costs 3 ms of page faults a draw)
+        let spare = recycled(self.drawn.images.remove(&p));
+        match s.capture_premultiplied_into(spare) {
             Ok(img) => {
                 let image = Image::new(img);
                 self.drawn.images.insert(p, Image::clone(&image));
@@ -551,7 +616,7 @@ fn vector_aa_on() -> bool {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{Drawn, Image, Req, render_for, vector_aa_on_in};
+    use super::{Drawn, Image, Req, recycled, render_for, vector_aa_on_in};
 
     #[test]
     fn a_players_image_is_kept_until_a_request_changes_the_player() {
@@ -595,6 +660,18 @@ mod tests {
         assert_eq!(d.size.get(&7), Some(&(2, 2)));
         d.after(&Req::Destroy(7));
         assert!(!d.size.contains_key(&7) && !d.mouse.contains_key(&7));
+    }
+
+    #[test]
+    fn an_image_nobody_holds_gives_its_bytes_to_the_next_draw() {
+        let held = Image::new((2, 2, vec![7; 16]));
+        let spare = recycled(Some(Image::clone(&held)));
+        // the game still holds it: a new vector
+        assert_eq!(spare.capacity(), 0);
+        let alone = Image::new((2, 2, vec![7; 16]));
+        let spare = recycled(Some(alone));
+        assert!(spare.capacity() >= 16);
+        assert_eq!(recycled(None).capacity(), 0);
     }
 
     #[test]

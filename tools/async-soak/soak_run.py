@@ -162,6 +162,10 @@ def soak_phase(hn, port, secs, slots, pid, out):
     th = threading.Thread(target=watch, daemon=True)
     th.start()
     cycles = []
+    # SOAK_SEED=N: the same random walk in every run (the sync and the async
+    # run of one script press the same buttons)
+    if os.environ.get("SOAK_SEED"):
+        random.seed(int(os.environ["SOAK_SEED"]))
     dirs = ["up", "right", "down", "left"]
     n = 0
     t_end = t0 + secs
@@ -209,14 +213,40 @@ def soak_phase(hn, port, secs, slots, pid, out):
         cmd("pacing start")
         tm = time.monotonic() + (0 if slot.startswith("d") else 14)
         i = random.randrange(4)
+        mode = os.environ.get("SOAK_INPUT", "random")
+        if mode == "menu":
+            # the save screen held open (the load point is next to a save sphere; a full-screen Flash movie), the cursor
+            # moving down and up once a second, then closed
+            cmd("press circle 3 10")
+            time.sleep(3.0)
+            cmd("pacing stop")
+            cmd("pacing start")
+            tm = time.monotonic() + 10
+            while time.monotonic() < tm and time.monotonic() < t_end:
+                cmd(f"press {dirs[2 - (i % 2) * 2]} 3 10")
+                i += 1
+                time.sleep(1.0)
+            pr = cmd("pacing stop")
+            cyc["move_pacing"] = pr[:260]
+            cmd("frametime start")
+            time.sleep(4.0)
+            cyc["ft"] = cmd("frametime stop", 6000)
+            cmd("press cross 3 10")
+            time.sleep(1.0)
+            cmd("press cross 3 10")
+            time.sleep(1.0)
+            tm = 0
         while time.monotonic() < tm and time.monotonic() < t_end:
             cmd(f"press {dirs[i % 4]} {random.choice((20, 45, 70))} 4")
-            if random.random() < 0.3:
+            # SOAK_INPUT=nocircle: the random walk never presses the
+            # confirm button, so it opens no menu or save screen
+            if mode == "random" and random.random() < 0.3:
                 cmd("press circle 3 6")
             i += random.choice((0, 1, 1, 3))
-        pr = cmd("pacing stop")
-        cyc["move_pacing"] = pr[:260]
-        if not slot.startswith("d"):
+        if mode != "menu":
+            pr = cmd("pacing stop")
+            cyc["move_pacing"] = pr[:260]
+        if not slot.startswith("d") and mode != "menu":
             cmd("frametime start")
             time.sleep(4.0)
             ft = cmd("frametime stop", 6000)

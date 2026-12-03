@@ -2103,6 +2103,35 @@ thread):
   read-back, which waits for Ruffle's device: about 1 ms with the GPU free,
   30 to 110 ms when another process keeps it busy, the same with and
   without the render worker).
+- **A full-screen movie costs a 4K stage** (2026-12-03, the map-change
+  soak's collapse). The game sets each player's display size to the
+  window's: a menu movie (the save screen, the main menu) is a Ruffle stage
+  of 3840x2160 at 4K, against 150x150 for the compass. A frame of it is a
+  33 MB read-back and a 33 MB copy (`stage-bench saveload_jp 3840 2160 120`,
+  no game: tick 0.6 ms, render 0.2 ms, read-back 5.3 ms of which 3.6 ms the
+  copy into a fresh vector, whose 8,000 pages the OS zeroes on first
+  touch), and a menu with filters or masks holds about 640 MB of pooled
+  4K textures on Ruffle's device (the trace line, below: `used 95 MB`
+  with the title movie, 735 MB with the save screen). Both come and go with
+  the stage: 6 create, draw and drop cycles of one 4K stage leave the
+  device at 97 MB and the time per frame unchanged, and a run that never
+  opens a menu holds its private bytes within 1 % for the last 360 s of
+  an 8 minute soak. A menu's frame rate is the game's own 30 ticks a
+  second (the FPS unlock has nothing to redraw between ticks there) plus
+  repeated frames. The read-back now draws into the previous image's bytes
+  when the game no longer holds it (`Stage::capture_premultiplied_into`,
+  `iggy::swf::recycled`): 5.5 to 3.4 ms a 4K frame in `stage-bench`
+  (`--reuse`), and the async soak's menu went from 22 to 31 frames a second
+  (median of the frames the FPS unlock reports with the 4K stage open).
+- `FFX_HOST_SWF_TRACE=1` (with `FFX_HOST_NOTES=1`; feature `swf`): at each
+  stage create and destroy, and every 5 s of draws, a line
+  `iggy-trace: ... private N MB, K players [id=WxH/kept image KB ...],
+  ruffle textures T views V buffers B ... used U MB reserved R MB [the six
+  biggest allocations]` (the stage device's resources and memory), and
+  every 5 s of presents `gfx-trace: private N MB, wgpu used U MB reserved R
+  MB` for the game's device. The counts and the allocator say whether a
+  stage leaks (they fell back to 3 textures and 18 MB at every destroy in
+  the soaks).
 - `FFX_HOST_IGGY_OUT=DIR` (passed through by `tools/run-game.sh --rust`)
   writes every 30th image of each player as a straight-alpha PNG.
 

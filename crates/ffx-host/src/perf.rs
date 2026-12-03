@@ -1006,3 +1006,29 @@ mod tests {
         );
     }
 }
+
+/// The process's private bytes in MB (0 off Windows).
+#[cfg(windows)]
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn private_mb() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a zeroed counters struct of the size the call is told
+    unsafe {
+        let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) == 0 {
+            return 0;
+        }
+        (c.PrivateUsage as u64) >> 20
+    }
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub fn private_mb() -> u64 {
+    0
+}
