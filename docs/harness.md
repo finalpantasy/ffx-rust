@@ -2714,6 +2714,154 @@ opens its window on whatever desktop the script runs on: start the whole
 script on a hidden desktop (`CreateDesktopW`, never switched to) when no
 window may show.
 
+## Battle kit
+
+Opt-in commands that wait on the game's own state and drive a battle, so a
+sweep gets into a fight, wins it and comes back to the field without a
+person. They are in `crates/ffx-host/src/battlekit.rs`, as harness
+commands (the TCP harness) and as lines of an in-process `--replay`
+script. Nothing runs unless a command asks: a player's run never reads or
+presses anything for them. They write no game memory; the only output is
+the pad (`clock.buttons`, the PS2 mask `Input_KeyHeld` answers from).
+
+| Command | Does |
+|---|---|
+| `waitstate <cond> [frames]` | until the condition holds, at most `frames` updates (default 3000) |
+| `autobattle [turns=N] [start=F] [frames=F] [cmds=...]` | fights the battle (see below); one summary line |
+| `encounter [frames=F] [seg=N]` | walks back and forth on the field until a random battle starts (default 6000 updates, a direction change every 90) |
+| `loadsave <slot or path> [frames]`, `devsave <n> [frames]` | replay only: Start taps through the title, then the harness's load |
+| `battle <field> <group> <formation>` | replay only: the request `screens::start_battle` writes (memory poke, no walking) |
+
+`loadsave`/`devsave` in a replay differ from the harness's command of the
+same name in what comes before the load: the TCP harness is driven by a
+client that taps through the title itself (Start every 24 updates, 3 held;
+30 updates of the title proper before the load), while a replay has no
+client, so the script's step does the taps (`TAP_EVERY`, `TITLE_SETTLE`,
+as the Rust client) and retries the load while the game answers "no save
+data manager" or "no event runs". The load itself is `harness::load_save`.
+
+Conditions: `battle`, `no-battle`, `battle-ended`, `win`, `escape`,
+`gameover` (a battle was seen and phase 0 is back, with that end),
+`map=<n>` (decimal or `0x`), `menu`, `no-menu`, `movie`, `no-movie`,
+`window` (a character's command window is open) and `field` (the player
+has control and nothing is on top: no battle, no menu, no movie, no jump
+pending).
+
+State read at each boundary (addresses in `symbols/ffx.sym`): the battle
+phase `g_BtlStatus` `0x0112a8e0` (1 the battle proper, 2 and
+`0x17..=0x21` the end, 0 none), the end kind `g_BtlEndKind`
+`0x0112a8e3` (1 game over, 2 and 4 win, 3 and 5 escape; `g_BtlEndForced`
+`0x0112c9f1` from `0x17` until the kind is known at `0x1d`), the map
+`g_SaveData +0` `0x0112ca90`, control work 0 bit 1 `0x01325ba0`, the
+jump request `0x0133084c`, the menu mask `g_TkMenuMainActiveMask`
+`0x018408ec`, the movie player `g_FMVPlayerManager` `0x00cded3c` `+0x6d0`,
+and the command window: `g_BtlWindowOpen` `0x023cc08c`, `g_BtlActionDepth`
+`0x023cc092` and the window records `0x0133c950` (`0xf0` bytes a level;
+kind `+2`, ids pointer `+0x20`, cursor `+0x42`, count `+0x44`).
+
+### autobattle
+
+Reads the command window, not timing. At each of the party's turns it
+waits until the window has stood still for 8 updates, then moves the cursor
+with the d-pad and presses Circle, one press (4 updates held, 10 of gap)
+at a time. By default it chooses Attack (`0x3000`, found by its name) on the first target,
+where the cursor starts. `cmds=` gives a command per turn (commas or
+semicolons), then Attack once the list is used:
+
+- a name, matched against the game's own names for the commands
+  (`g_KernelCommand` `0x0112a92c`, command.bin, read as the menu does:
+  exact, then prefix, then contained, case-insensitive; `_` is a space):
+  `Bribe`, `Summon`, `Overdrive`;
+- a level per `:` or a trailing row number, 1-based: `Summon 2` is
+  Summon, then the second entry of its list;
+- a raw id (`0x3000` is Attack, `0x3001` Item) or a row (`3`) for anything a name does not reach.
+
+A command the window does not offer (no such name, or a Circle that does
+nothing three times: no MP, a disabled entry) is given up for that turn:
+it backs out with Cross and attacks. The summary counts these as
+`fallbacks` and names the misses. After the end it taps Circle through the
+text and the results until the field has control again for 3 updates (a
+game over ends at the battle's end: there is no field). It gives up after
+`turns=` turns (default 40, `result=giveup`), `frames=` updates in all
+(default 30000) or `start=` updates without a battle (default 1800;
+both `result=timeout`).
+
+Only the top level is walked up and down. Inside a sub-menu a one-entry
+move tries Left or Right first (the lists have two columns) and Down once
+that leaves the cursor in place. Names exist for the party's commands
+only (`id >> 12 == 3`); items, spells and aeons are chosen by row or id.
+
+### The summary line
+
+One line per `autobattle`, in the log (`FFX_HOST_NOTES` or not) and the
+reply:
+
+```
+battlekit: summary battle=<field>/<group>/<formation> turns=<n> result=<win|escape|gameover|other|giveup|timeout|none> end_kind=<n> frames=<n> presses=<n> fallbacks=<n> misses=<a|b|-> map=<from>><to> field=<yes|no>
+```
+
+`battlekit::parse_summary` reads it back (`key=value`, no spaces in
+values). `tools/battlekit/parse_summary.py` does the same for a sweep
+runner: `python -I tools/battlekit/parse_summary.py LOG...` prints one
+JSON object per log.
+
+### Reaching a random battle
+
+`encounter` holds Left, Right, Up and Down for 45 updates each, in that
+order, while the player has control (it lets go in a message or a fade),
+and ends on the first update with a battle phase or a request. It writes
+no memory: the game's own step counter and `MsBattleEncountExe` start the
+battle, as for a player. It ends with `err no battle in N updates` and the
+steps taken where the map has none or the counter is not due (a save on a
+map without random encounters; raise `frames=`).
+
+The original has a route that needs no walking: `screens::start_battle`
+(the Rust client's `battle <field> <group> <formation>`) writes the battle
+request and starts it. That is a memory poke, so it does not exercise the
+encounter table; use it only to test a specific group.
+
+### In-process replay
+
+`tools/replays/battlekit-field-battle.txt` is the proof: load a save,
+wait for the field, walk to a battle, win it, wait for the field. Run
+through `tools/battlekit/run.py`, which copies the save, starts a hidden
+or headless run with `FFX_RUST_AUDIO_OUT=0` and prints the summary and the
+settings file it used. The run's `GameSetting.ini` is always
+`tools/sandbox/GameSetting.ini` (comment lines dropped), never the
+player's: the key bindings decide which pad bit confirms (Circle confirms,
+Cross cancels, as in every battle replay).
+
+The proof replay starts its battle with `battle 10 0 8` (a memory poke, so
+it does not exercise the encounter table). `tools/replays/battlekit-encounter.txt`
+uses `encounter` instead.
+
+`encounter` fails with `left map A (for B)` when the walk crosses into
+another map (a jump request or a new map number) before a battle: a battle
+there is the next map's event, not an encounter of this one. On the
+save slot 1 tried here (map 389) the walk reaches map 367 after about 1260
+updates and starts its scripted fight (battle 86/0/0, the boss at 1000 HP);
+Attack works in it (`TOCheckBtlCommandUse`'s inputs for both characters:
+HP above 0, `+0xdd4` 1, `+0xdcd` and `+0x6d8` 0, Attack's command bit
+clear, extra MP `0x0133f106` 0), but one Attack a turn takes it down by
+about 17 HP, so `autobattle` times out. Start `encounter` from a save
+whose walk stays on a map with random encounters.
+
+The kit logs each command window with its character's
+`TOCheckBtlCommandUse` inputs and the HP of every actor in the battle
+(`battlekit: window ...`, and `battlekit: stuck ...` when Circle does
+nothing), so a command the game refuses shows which check refused it.
+
+The earlier failure (`TOCheckBtlCommandUse(3, 0x3000)` negative after
+`encounter`) is the game's own: slot 29 (map 18, Mi'ihen Highroad) walks into
+Kimahri's Lancet lesson (battle 10/0/8), whose script turns his basic
+commands off with `MsSetCommandUse` (actor `+0x690` word 0 = `0x3f`:
+Attack, Item and the next four), so the original refuses Attack too.
+`autobattle`'s default choice skips a command whose `+0x690` bit is set and
+any entry Circle did nothing on this turn, and takes the first entry left
+(Special, then Lancet). Proof: `tools/battlekit/run.py --save 29 --replay
+tools/replays/battlekit-encounter.txt` walks into the battle at update 2146
+and wins it in 4 turns, back on the field.
+
 ## Tests
 
 `crates/ffx-harness` launches the game (`Game::launch`, background mode)

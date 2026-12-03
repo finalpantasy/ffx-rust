@@ -1,0 +1,15 @@
+# Battle kit, random-encounter variant. Use a save whose walk stays on a map
+# with random encounters: `encounter` fails when the walk leaves the map
+# (docs/harness.md, "Known open"); slot 29 (Mi'ihen Highroad) is the proof.
+# Load a field save, wait
+# for the player's control, walk until a random battle starts, win it with
+# the auto driver, wait for the field again. In-process (`ffx-rust --replay`);
+# tools/battlekit/run.py fills {SAVE} (a slot of the copied saves) and {CMDS}
+# (an `autobattle` command list, empty: Attack on the first enemy).
+loadsave {SAVE} 6000
+# the map's event has run 64..127 updates: the field takes input (docs/harness.md, "Field")
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+waitstate field 600
+encounter frames=9000
+autobattle turns=40 start=600 frames=2500 cmds={CMDS}
+waitstate field 900

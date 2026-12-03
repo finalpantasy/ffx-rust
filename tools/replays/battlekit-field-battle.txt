@@ -1,0 +1,13 @@
+# Battle kit proof (docs/harness.md, "Battle kit"): load a field save, wait
+# for the player's control, start a battle the original's way (`battle`:
+# field 10, group 0, formation 8), win it with the auto driver, wait for the
+# field again. In-process (`ffx-rust --replay`); tools/battlekit/run.py fills
+# {SAVE} (a slot of the copied saves) and {CMDS} (an `autobattle` command
+# list, empty: Attack on the first enemy).
+loadsave {SAVE} 6000
+# the map's event has run 64..127 updates: the field takes input (docs/harness.md, "Field")
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+waitstate field 600
+battle 10 0 8
+autobattle turns=40 start=600 frames=2500 cmds={CMDS}
+waitstate field 900
