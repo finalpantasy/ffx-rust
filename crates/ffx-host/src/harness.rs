@@ -609,11 +609,6 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
             }
             Job::LoadSave(spec, lockstep) => {
                 let r = load_save(e, &spec);
-                // a held capture mixer starts with this boundary's turn
-                // (after a load that took; a retry does not release it)
-                if r.is_ok() {
-                    e.shared().audio.release();
-                }
                 crate::log::note(&format!("harness: loadsave {spec} at frame {frame}: {r:?}"));
                 if lockstep && r.is_ok() {
                     LOCKSTEP_REQUEST.store(false, Ordering::Release);
@@ -627,9 +622,6 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
             }
             Job::DevSave(n, lockstep) => {
                 let r = crate::devsave::load(e, n);
-                if r.is_ok() {
-                    e.shared().audio.release();
-                }
                 crate::log::note(&format!("harness: devsave {n} at frame {frame}: {r:?}"));
                 // as for loadsave: the map's load in lockstep from here
                 if lockstep && r.is_ok() {

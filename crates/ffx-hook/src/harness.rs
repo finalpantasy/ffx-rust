@@ -1616,11 +1616,6 @@ fn run_main_jobs(frame: u32) {
             Job::LoadSave(spec, lockstep) => {
                 let r = crate::loadsave::load(&spec);
                 log(&format!("loadsave {spec} at frame {frame}: {r:?}"));
-                // a held capture mixer starts with this boundary's turn
-                // (after a load that took; a retry does not release it)
-                if r.is_ok() {
-                    crate::audio_wav::release();
-                }
                 // `loadsave <save> lockstep`: hold here, at the boundary the
                 // load was made at, so the map's load runs in lockstep from
                 // its first update. A `lockstep on` sent after the event
@@ -1638,9 +1633,6 @@ fn run_main_jobs(frame: u32) {
             Job::DevSave(n, lockstep) => {
                 let r = crate::devsave::load(n);
                 log(&format!("devsave {n} at frame {frame}: {r:?}"));
-                if r.is_ok() {
-                    crate::audio_wav::release();
-                }
                 // as for loadsave: the map's load in lockstep from here
                 if lockstep && r.is_ok() {
                     LOCKSTEP_REQUEST.store(false, Ordering::Release);

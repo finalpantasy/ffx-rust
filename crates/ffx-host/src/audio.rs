@@ -338,7 +338,7 @@ pub struct Audio {
     blocks: AtomicU64,
     /// The capture's mixer waits for the map's load: `EventSystem::update`
     /// mixes nothing and counts nothing until [`Audio::release`] (the
-    /// harness's `loadsave` and `devsave`). See [`Audio::capture`].
+    /// harness's `audiomark start`). See [`Audio::capture`].
     held: AtomicBool,
 }
 
@@ -356,16 +356,13 @@ impl Audio {
     /// Call before the run.
     ///
     /// With `FFX_AUDIO_HOLD=1` under a harness, the mixer is held until the
-    /// harness loads a save or the `audiomark start` ([`Audio::release`]),
-    /// and without it the mixer runs from the start. The references of the
-    /// original code (`menu-browse`, 2026-12-02) are the runs in which FMOD's first
-    /// `EventSystem::update` came at the boundary of the load, after the
-    /// boot and the title ran without one (`updates 1` at the start mark,
-    /// sample 1,600). The original's other mode, an update every frame
-    /// from the boot on, leaves the title's sounds and the load's fade-in
-    /// mid-phase at the mark by as many blocks as the boot took frames
-    /// (158 to 163 in six runs), so two runs of it never agree sample for
-    /// sample, and the references are only ever recorded in the first.
+    /// `audiomark start` ([`Audio::release`]; the mark reads the count
+    /// first, so the window starts at block 0 and its first block is the
+    /// first update after the mark), and without it the mixer runs from
+    /// the start. The original's FMOD update free-runs from the boot (or
+    /// from the load) in two modes that left the title's sounds mid-phase
+    /// at the mark by a varying number of blocks, so two runs of it never
+    /// agreed sample for sample; held, they do (`docs/harness.md`).
     ///
     /// # Errors
     /// When the marks file can't be made.
@@ -398,16 +395,17 @@ impl Audio {
     /// `turns`: FMOD ticks in turns ([`crate::clock::Clock::fmod_turn_state`]),
     /// `late`: turns the boundary gave up waiting for.
     pub fn mark(&self, name: &str, frame: u32, turns: bool, late: u32) -> String {
-        // the window starts here: a mixer still held would count nothing in it
+        // read before the release: the window starts at block 0 and its
+        // first block is the first update after this boundary
+        let blocks = self.blocks.load(Ordering::Acquire);
         if name == "start" {
             self.release();
         }
-        let blocks = self.blocks.load(Ordering::Acquire);
         self.mark_line(&mark_line(name, frame, blocks, late, turns));
         mark_reply(frame, blocks, late)
     }
 
-    /// The harness loaded a save or marked `start`: the held mixer ([`Audio::capture`]) runs
+    /// The harness marked `start`: the held mixer ([`Audio::capture`]) runs
     /// from the next `EventSystem::update` on.
     pub fn release(&self) {
         self.held.store(false, Ordering::Release);
