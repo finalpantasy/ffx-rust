@@ -287,22 +287,28 @@ pub fn select(found: &[Mod], config: &Config, selection: &Selection) -> Vec<Mod>
             .collect(),
         Selection::Enabled => {
             let off = |m: &Mod| config.disabled.contains(&m.id);
-            let mut out: Vec<Mod> = config
-                .order
-                .iter()
-                .filter_map(|id| by_id(id))
-                .filter(|m| !off(m))
-                .collect();
+            let listed = |m: &Mod| config.order.contains(&m.id);
             // loose game files (the external file loader's folder) load
-            // first, so a mod folder of its own wins over them
-            for loose in [true, false] {
-                for m in found.iter().filter(|m| m.loose == loose) {
-                    let listed = config.order.contains(&m.id);
-                    if !listed && !off(m) && m.default_on() {
-                        out.push(m.clone());
-                    }
-                }
-            }
+            // first, always, so every mod folder wins over them; then the
+            // listed mods in order, then the rest
+            let mut out: Vec<Mod> = found
+                .iter()
+                .filter(|m| m.loose && !off(m) && (listed(m) || m.default_on()))
+                .cloned()
+                .collect();
+            out.extend(
+                config
+                    .order
+                    .iter()
+                    .filter_map(|id| by_id(id))
+                    .filter(|m| !m.loose && !off(m)),
+            );
+            out.extend(
+                found
+                    .iter()
+                    .filter(|m| !m.loose && !listed(m) && !off(m) && m.default_on())
+                    .cloned(),
+            );
             out
         }
     }
@@ -351,10 +357,10 @@ impl FileIndex {
                     .collect();
                 tops.sort();
                 for top in tops {
-                    walk(&top, &mut paths);
+                    walk(&top, &mut paths, 0);
                 }
             } else {
-                walk(&root, &mut paths);
+                walk(&root, &mut paths, 0);
             }
             for path in paths {
                 let Ok(rel) = path.strip_prefix(&root) else {
@@ -412,16 +418,29 @@ fn is_mod_file(name: &str) -> bool {
         || name.ends_with(".md")
 }
 
-/// Every file under `dir`, sorted.
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+/// How deep [`walk`] goes (archive paths are at most about 12 folders deep).
+const MAX_DEPTH: u32 = 16;
+
+/// Every file under `dir`, sorted; links are not followed.
+fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for p in entries {
-        if p.is_dir() {
-            walk(&p, out);
+    let mut entries: Vec<(PathBuf, std::fs::FileType)> = entries
+        .flatten()
+        .filter_map(|e| Some((e.path(), e.file_type().ok()?)))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, kind) in entries {
+        // a link (symlink, junction) could loop: not followed
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            walk(&p, out, depth + 1);
         } else {
             out.push(p);
         }
@@ -907,6 +926,15 @@ mod tests {
         );
         let found = discover(&[mods, efl]);
         let run = select(&found, &Config::default(), &Selection::Enabled);
+        let ids: Vec<&str> = run.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["loose-files", "aa"]);
+        // named in mods.toml (the launcher does that for every mod it turns on):
+        // still after the loose files
+        let named = Config {
+            order: vec!["aa".into()],
+            disabled: Vec::new(),
+        };
+        let run = select(&found, &named, &Selection::Enabled);
         let ids: Vec<&str> = run.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["loose-files", "aa"]);
         let index = FileIndex::build(&run);

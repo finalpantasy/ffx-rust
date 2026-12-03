@@ -312,20 +312,20 @@ Mods, GitHub and GitLab (survey of 2026-12-02).
 
 | Mod class | Examples | In ffx-rust | Why |
 |---|---|---|---|
-| Loose files in `data/mods` | ffgriever's External File Loader (EFL) mods: retextures, FMV and font replacements, gamepad icons, kernel edits | Works: drop the files in place | ffx-rust reads `<game folder>/data/mods/<archive path>` as the mod "Loose game files". The loader's own `dinput8.dll` and `hook.ini` are not used |
+| Loose files in `data/mods` | ffgriever's External File Loader (EFL) mods: retextures, FMV and font replacements, gamepad icons, kernel edits | Should work: drop the files in place (synthetic mods tested; no real mod run) | ffx-rust reads `<game folder>/data/mods/<archive path>` as the mod "Loose game files". The loader's own `dinput8.dll` and `hook.ini` are not used |
 | The same files in a folder of their own | a mod made for ffx-rust's `mods/<name>/files/`, the 32-bit hook's `mods/<name>/<archive path>` | Works | "For players" above |
-| Unpacked archive trees | VBF Browser or VBFExtract output, a randomizer's output folder (FFXRando) | Works: put the folder into `mods/<name>/` or `data/mods` | A path counts from the first place that looks like an archive path (`ffx_data/gamedata/...`, `ffx_ps2/ffx/...`), so a wrapper folder in front does no harm, even one named `FFX_Data` |
-| Fahrenheit's file part | `mods/<id>/efl/x/<archive path>` in a Fahrenheit mod | Works with steps: copy the mod's folder into ffx-rust's `mods/` and turn it on | Only the files are used; its `<id>.dll` does not run. Its `efl/x2/` (FFX-2) is skipped |
+| Unpacked archive trees | VBF Browser or VBFExtract output, a randomizer's output folder (FFXRando) | Should work: put the folder into `mods/<name>/` or `data/mods` | A path counts from the first place that looks like an archive path (`ffx_data/gamedata/...`, `ffx_ps2/ffx/...`), so a wrapper folder in front does no harm, even one named `FFX_Data` |
+| Fahrenheit's file part | `mods/<id>/efl/x/<archive path>` in a Fahrenheit mod | Should work, with steps: copy the mod's folder into ffx-rust's `mods/` and turn it on | Only the files are used; its `<id>.dll` does not run. Its `efl/x2/` (FFX-2) is skipped |
 | Repacked `FFX_Data.vbf` | a VBF Browser or `ffx vbf pack` archive replacing `data/FFX_Data.vbf` | Should work | The game's own archive code reads it, with the same header MD5 check as `FFX.exe`. `ffx vbf pack` writes a valid one (`docs/formats/vbf.md`); not run in a game |
-| Voice, music, sound effects, FMV, fonts, UI images | FMVs Remastered, voice swaps, gamepad icon sets | Works as files | The sound reader (`FmodFile_open`) and the movie reader (`VbfMkvReader_Open`) open their file with `PStreamFile`, as the font and texture loads do, so the hook that serves mod files sees them. A file the game's own code cannot decode fails here as it does in `FFX.exe` |
+| Voice, music, sound effects, FMV, fonts, UI images | FMVs Remastered, voice swaps, gamepad icon sets | Should work (files reach the game; not run in a game) | The sound reader (`FmodFile_open`) and the movie reader (`VbfMkvReader_Open`) open their file with `PStreamFile`, as the font and texture loads do, so the hook that serves mod files sees them. A file the game's own code cannot decode fails here as it does in `FFX.exe` |
 | Textures and models | Catachrism's retextures, 4K and 8K character packs, Re-Remastered | The files reach the game; whether the picture matches is the texture work's | A `.phyre` file is read like any other. UnX's `UnX_Res/inject/textures/*.dds` form is a DLL feature and is not read |
-| Randomizers and data editors that write files | FFXRando (nyterage), ffx-rust's own `ffx ... import --mod-dir` | Works: the output is game files | As the unpacked trees. Archipelago's FFX client and the speedrun cutscene remover are code (below) |
+| Randomizers and data editors that write files | FFXRando (nyterage), ffx-rust's own `ffx ... import --mod-dir` | Should work: the output is game files (not run in a game) | As the unpacked trees. Archipelago's FFX client and the speedrun cutscene remover are code (below) |
 | Fahrenheit code mods | Archipelago FFX client, FFXCSRRando | Does not run | 32-bit modules that patch `FFX.exe` and read raw 32-bit pointers: `docs/fahrenheit-backend.md` |
 | DLL wrappers for the 32-bit game | UnX / Untitled Project X (`dxgi.dll`), ffgriever's module loader (`dinput8.dll`) | Do not load | ffx-rust.exe is 64-bit and loads nothing from the game folder. Some of what they did has an ffx-rust mod or setting (FPS unlock, the launcher's window settings) |
 | ReShade | FFX ReShade presets, E3FX | Untested, see below | A 64-bit ReShade next to `ffx-rust.exe` should attach to Direct3D 11 |
-| Cheat Engine tables | the Nexus and gamepressure tables | Works with steps, see below | Static addresses translate by a fixed rule; pointer chains need Lua |
+| Cheat Engine tables | the Nexus and gamepressure tables | Should work with steps, see below (reads translate by rule; a write is untried) | Static addresses translate by a fixed rule; pointer chains need Lua |
 | Trainers and memory tools | WeMod, the +21 trainer, Farplane, the cutscene remover | Do not attach | They look for a process named `FFX.exe` and read 32-bit pointers |
-| Save editors | FFXED, the checksum repair tools | Works | ffx-rust reads and writes the same files in the same folder with the same checksum (`docs/formats/save.md`; the cross-read is `tools/saves-roundtrip.sh`) |
+| Save editors | FFXED, the checksum repair tools | Should work (same files; not run with an editor) | ffx-rust reads and writes the same files in the same folder with the same checksum (`docs/formats/save.md`; the cross-read is `tools/saves-roundtrip.sh`) |
 
 ### Player steps
 
@@ -333,12 +333,13 @@ Mods, GitHub and GitLab (survey of 2026-12-02).
    `ffx_ps2`) into `<game folder>\data\mods\`, or into a folder of its own
    under `mods\` beside `ffx-rust.exe`. It runs at the next start.
    `ffx-rust.log` says what it replaced: `mods: <n> game files replaced`,
-   then `mods: <path> from <mod>` for each file the game opens.
+   then `mods: <archive path> from <mod id>`, once for each file the game
+   opens.
 2. **Two mods with the same file.** The one that loads later wins and the
-   log says so. Mods load in the order of `mods.toml`, then the loose
-   files of `data/mods` (the mod `loose-files`), then the other mods by id:
-   a mod folder of its own wins over loose files unless `mods.toml`
-   orders it otherwise.
+   log says so. The loose files of `data/mods` (the mod `loose-files`)
+   load first, always; then the mods `mods.toml` lists, in its order, then
+   the other mods by id. A mod folder of its own therefore wins over loose
+   files.
 3. **To turn them off.** Uncheck "Loose game files" in the launcher or the
    F8 window, or start with `FFX_NO_MODS=1`. Removing the files does the
    same.
@@ -359,8 +360,8 @@ module loader that hosts it). What each means in ffx-rust:
 
 | Setting | In the loader | In ffx-rust |
 |---|---|---|
-| `[Paths]` (any keys) | folders searched in order for a file, the first that has it wins; relative ones from the game folder; default `data/mods` | `data/mods` is always read. Other folders: put each in `mods/<name>/` beside ffx-rust. Order is `mods.toml`'s; the loose files of `data/mods` load first, so a mod folder of its own wins over them |
-| `[Logging] logAccess` | logs each file read from a folder or from the VBF | `ffx-rust.log` always names each replaced file (`mods: <path> from <mod>`). `FFX_HOOK_LOG_OPENS` is the 32-bit hook's |
+| `[Paths]` (any keys) | folders searched in order for a file, the first that has it wins; relative ones from the game folder; default `data/mods` | `data/mods` is always read. Other folders: put each in `mods/<name>/` beside ffx-rust. Order is `mods.toml`'s; the loose files of `data/mods` load first, always, so a mod folder of its own wins over them |
+| `[Logging] logAccess` | logs each file read from a folder or from the VBF | `ffx-rust.log` always names each replaced file (`mods: <archive path> from <mod id>`). `FFX_HOOK_LOG_OPENS` is the 32-bit hook's |
 | `[General] allowNoVbf` | removes the check that `FFX_Data.vbf` exists, so the game starts from unpacked files alone | Not supported: ffx-rust reads the archive for every file a mod does not replace |
 
 The loader matches a path with the file system, so case does not matter on
