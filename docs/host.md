@@ -1722,6 +1722,13 @@ polls leave the render thread. The picture is the same frames.
   `gfx_submit`, `gfx_show`, `gfx_poll_wait` and the new `gfx_work` (decoding
   and the calls outside those spans) add up to its busy time.
 
+Every request (`create`, `read`, ...) is also timed: `frametime stop` has the
+tallies `ask_wait_us` (the render thread's wait for the reply), `ask_queue_us`
+(the request's wait in the worker's queue) and `ask_run_us` (the worker's run
+of it). A `create` in a steady frame costs the render thread the worker's
+whole backlog, so Iggy's composite keeps a texture for each image size
+instead of making one again at each draw.
+
 Off unless `FFX_HOST_ASYNC_BACKEND=1` (opt-in, whatever the run). Never with another back end than wgpu, a gate capture
 (`FFX_HOST_GFX_CAPTURE`), a trace on file, a run that stops after some
 presents (the replays' and gates' way) or VR. The harness's lockstep keeps
@@ -2066,7 +2073,10 @@ thread):
   stored in `GDraw`'s state (`[0x01a858b4] + 0x780`, the back buffer: the
   menus draw after the scene) at its origin (`+0x6c8`, `+0x6cc`), on the
   render thread at the draw's place among the game's own calls. A
-  `R8G8B8A8` texture updated with each image, a quad of the image's size
+  `R8G8B8A8` texture updated with each image (one texture and view for each
+  image size in use, six at most: the HUD's movie covers the screen, the
+  compass's is 150 x 150, and both draw at every frame, so a single texture
+  was made again, with a 33 MB upload at 4K, twice a frame), a quad of the image's size
   (one texel per pixel, `Load`: no filtering), `GDraw`'s blend (`ONE`,
   `INV_SRC_ALPHA`), no culling, no scissor, no depth target; then the
   layer binds the game's state again from its record. The shaders are
@@ -2076,6 +2086,22 @@ thread):
   left out of the recording: the stream keeps what the game drew, and
   `GDraw`'s draws stay the allowed difference ("The first comparison").
   The report counts the images composited.
+- **A kept image** (`iggy::swf::Drawn`): the game draws at its frame rate
+  (144 a second with the FPS unlock) and ticks at 30, and each draw is a
+  render and a read-back on Ruffle's own GPU device. The stage thread keeps
+  each player's image and hands it out again until a request changes the
+  player: a tick, a call, an event, a new display size or a new mouse
+  position (the game sets the same size and the same position every frame,
+  and those change nothing). In the soaks 70 % of the draws were kept
+  (`swf_draw_kept` of the `frametime` tallies). `FFX_HOST_IGGY_OUT` draws
+  anew every time.
+- **Where the time goes** (`frametime stop`): the asking thread's wait for
+  the stage thread is a `wait` line per request kind (`swf_draw`,
+  `swf_tick`, `swf_call`, `swf_event`, `swf_size`), and the stage's draws
+  split into `swf_render_us` (Ruffle's render) and `swf_capture_us` (the
+  read-back, which waits for Ruffle's device: about 1 ms with the GPU free,
+  30 to 110 ms when another process keeps it busy, the same with and
+  without the render worker).
 - `FFX_HOST_IGGY_OUT=DIR` (passed through by `tools/run-game.sh --rust`)
   writes every 30th image of each player as a straight-alpha PNG.
 

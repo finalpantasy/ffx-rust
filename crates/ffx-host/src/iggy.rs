@@ -475,7 +475,7 @@ fn draw(e: &mut Exec, args: &Args) -> Ret {
     #[cfg(feature = "swf")]
     {
         let image = swf::draw(e, p);
-        composite(e, image.as_ref());
+        composite(e, image.as_deref());
     }
     Ret::VOID
 }

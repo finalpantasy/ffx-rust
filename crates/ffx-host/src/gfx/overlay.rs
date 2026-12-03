@@ -45,9 +45,9 @@ const TEXTURES: u32 = BASE + 0x10;
 /// The most textures at once (egui makes one, the font atlas, unless a
 /// mod shows images).
 const MAX_TEXTURES: u32 = 64;
-// clear of Iggy's composite's ids (0xffff_ff00 to 0xffff_ff05), and the
+// clear of Iggy's composite's ids (0xffff_ff00 to 0xffff_ff0f), and the
 // last texture's view below u32::MAX
-const _: () = assert!(BASE > 0xffff_ff05 && TEXTURES + 2 * MAX_TEXTURES < u32::MAX);
+const _: () = assert!(BASE > 0xffff_ff0f && TEXTURES + 2 * MAX_TEXTURES < u32::MAX);
 
 /// `DXGI_FORMAT_R8G8B8A8_UNORM`.
 const RGBA8: u32 = 28;

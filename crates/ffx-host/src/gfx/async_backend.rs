@@ -105,7 +105,7 @@ enum Reply {
 enum Msg {
     /// Records, in order.
     Records(Vec<u8>),
-    Req(Req),
+    Req(Req, Instant),
 }
 
 /// What the render thread and the worker share.
@@ -319,11 +319,17 @@ impl AsyncBackend {
         self.requests.set(self.requests.get() + 1);
         self.send_slab();
         let tx = self.tx.as_ref()?;
-        if tx.send(Msg::Req(req)).is_err() {
+        let t = Instant::now();
+        if tx.send(Msg::Req(req, t)).is_err() {
             self.st.failed.store(true, Ordering::Release);
             return None;
         }
-        if let Ok(r) = self.rx.recv() {
+        let reply = self.rx.recv();
+        crate::perf::tally(
+            "ask_wait_us",
+            u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),
+        );
+        if let Ok(r) = reply {
             Some(r)
         } else {
             self.st.failed.store(true, Ordering::Release);
@@ -567,7 +573,18 @@ impl Worker {
             let _span = crate::perf::span(crate::perf::Kind::GfxWorker);
             match msg {
                 Msg::Records(buf) => self.records(buf),
-                Msg::Req(req) => self.request(req),
+                Msg::Req(req, sent) => {
+                    crate::perf::tally(
+                        "ask_queue_us",
+                        u64::try_from(sent.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    );
+                    let t = Instant::now();
+                    self.request(req);
+                    crate::perf::tally(
+                        "ask_run_us",
+                        u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    );
+                }
             }
         }
     }

@@ -6,7 +6,10 @@
 //! the render thread's commands:
 //!
 //! - a texture of the image (`R8G8B8A8_UNORM`, premultiplied, updated with
-//!   each draw) and its view;
+//!   each draw) and its view, one pair for each image size in use (the
+//!   HUD's movie and the compass's differ, and both draw every frame: a
+//!   single pair was made again at each draw, and with the render worker
+//!   each `create` waits for the worker to run everything queued);
 //! - a quad over the image's rectangle (the viewport at `GDraw`'s origin,
 //!   one texel per pixel: `Load`, no filtering), no depth target;
 //! - `GDraw`'s blend for every draw the pilot logged (blend state 1,
@@ -36,20 +39,69 @@ const VS: u32 = OWN;
 const PS: u32 = OWN + 1;
 const BLEND: u32 = OWN + 2;
 const RASTER: u32 = OWN + 3;
-const TEXTURE: u32 = OWN + 4;
-const VIEW: u32 = OWN + 5;
+/// The first texture and view of the composite's images; [`texture`] and
+/// [`view`] give the ones of each slot.
+const IMAGES: u32 = OWN + 4;
+/// Image textures kept, one per size: a game with two movies of different
+/// sizes (the full screen HUD and the 150 x 150 compass) draws both every
+/// frame, and one texture would be made again at each draw.
+const SLOTS: usize = 6;
+// the overlay's ids start at 0xffff_ff20
+const _: () = assert!(SLOTS < 8 && IMAGES + 2 * 8 <= OWN + 0x20);
+
+// (`slot` is below `SLOTS`)
+#[allow(clippy::cast_possible_truncation)]
+const fn texture(slot: usize) -> u32 {
+    IMAGES + 2 * slot as u32
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn view(slot: usize) -> u32 {
+    IMAGES + 2 * slot as u32 + 1
+}
 
 /// `DXGI_FORMAT_R8G8B8A8_UNORM`.
 const RGBA8: u32 = 28;
 /// `D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP`.
 const STRIP: u32 = 5;
 
-/// The objects once made: whether the shaders and states are, and the
-/// texture's size.
+/// The objects once made: whether the shaders and states are, and the size
+/// of each image texture (0 x 0: none), the next one to give up when a size
+/// is new and every slot is in use.
 #[derive(Debug, Default)]
 pub(super) struct Objects {
     made: bool,
-    size: (u32, u32),
+    sizes: [(u32, u32); SLOTS],
+    next: usize,
+}
+
+/// What [`Objects::pick`] decided for an image size.
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    /// The slot's texture has this size: update it.
+    Have(usize),
+    /// Make a texture in the slot; `evict`: release the one it holds.
+    New { slot: usize, evict: bool },
+}
+
+impl Objects {
+    /// The slot for an image of `size`: its own if it has one, else an
+    /// unused one, else the one given up longest ago.
+    fn pick(&mut self, size: (u32, u32)) -> Pick {
+        if let Some(slot) = self.sizes.iter().position(|&s| s == size) {
+            return Pick::Have(slot);
+        }
+        let (slot, evict) = match self.sizes.iter().position(|&s| s == (0, 0)) {
+            Some(slot) => (slot, false),
+            None => {
+                let slot = self.next;
+                self.next = (slot + 1) % SLOTS;
+                (slot, true)
+            }
+        };
+        self.sizes[slot] = (0, 0);
+        Pick::New { slot, evict }
+    }
 }
 
 /// `D3D11_BLEND_DESC`: no alpha to coverage, one target: `ONE`,
@@ -74,7 +126,9 @@ pub(super) fn raster_desc() -> Vec<u8> {
 }
 
 impl Gfx {
-    fn composite_objects(&mut self, (w, h): (u32, u32), rows: &[u8]) -> bool {
+    /// The slot whose texture holds the `w` x `h` image `rows` now (its
+    /// texture is made, or updated when the size has one), or `None`.
+    fn composite_objects(&mut self, (w, h): (u32, u32), rows: &[u8]) -> Option<usize> {
         let ok = |hr: u32| hr >> 31 == 0;
         if !self.composite.made {
             let made = ok(self.backend.create(
@@ -103,42 +157,47 @@ impl Gfx {
                 },
             ));
             if !made {
-                return false;
+                return None;
             }
             self.composite.made = true;
         }
-        if self.composite.size == (w, h) {
-            self.backend
-                .op(&Op::Update(TEXTURE, 0, None, rows, w * 4, 0));
-        } else {
-            self.backend.release(VIEW);
-            self.backend.release(TEXTURE);
-            self.composite.size = (0, 0);
-            // width, height, 1 mip, 1 layer, RGBA8, 1 sample, DEFAULT,
-            // SHADER_RESOURCE, no CPU access, no flags
-            let desc = [w, h, 1, 1, RGBA8, 1, 0, 0, 0x8, 0, 0];
-            let init = [(w * 4, 0, rows.to_vec())];
-            let made = ok(self.backend.create(
-                TEXTURE,
-                &Create::Texture {
-                    dims: 2,
-                    desc: &desc,
-                    init: &init,
-                },
-            )) && ok(self.backend.create(
-                VIEW,
-                &Create::View {
-                    class: class::SRV,
-                    resource: TEXTURE,
-                    desc: None,
-                },
-            ));
-            if !made {
-                return false;
+        let (slot, evict) = match self.composite.pick((w, h)) {
+            Pick::Have(slot) => {
+                self.backend
+                    .op(&Op::Update(texture(slot), 0, None, rows, w * 4, 0));
+                return Some(slot);
             }
-            self.composite.size = (w, h);
+            Pick::New { slot, evict } => (slot, evict),
+        };
+        if evict {
+            self.backend.release(view(slot));
+            self.backend.release(texture(slot));
         }
-        true
+        crate::perf::tally("composite_new_size", 1);
+        // width, height, 1 mip, 1 layer, RGBA8, 1 sample, DEFAULT,
+        // SHADER_RESOURCE, no CPU access, no flags
+        let desc = [w, h, 1, 1, RGBA8, 1, 0, 0, 0x8, 0, 0];
+        let init = [(w * 4, 0, rows.to_vec())];
+        let made = ok(self.backend.create(
+            texture(slot),
+            &Create::Texture {
+                dims: 2,
+                desc: &desc,
+                init: &init,
+            },
+        )) && ok(self.backend.create(
+            view(slot),
+            &Create::View {
+                class: class::SRV,
+                resource: texture(slot),
+                desc: None,
+            },
+        ));
+        if !made {
+            return None;
+        }
+        self.composite.sizes[slot] = (w, h);
+        Some(slot)
     }
 
     /// Draws `rows` (`w` x `h`, premultiplied RGBA) over the render target
@@ -154,9 +213,9 @@ impl Gfx {
         if w == 0 || h == 0 || rows.len() < (w as usize) * (h as usize) * 4 {
             return false;
         }
-        if !self.composite_objects((w, h), rows) {
+        let Some(slot) = self.composite_objects((w, h), rows) else {
             return false;
-        }
+        };
         #[allow(clippy::cast_precision_loss)]
         let viewport = [
             origin.0 as f32,
@@ -176,7 +235,7 @@ impl Gfx {
         b.op(&Op::Shader(b'v', VS));
         b.op(&Op::Shader(b'g', 0));
         b.op(&Op::Shader(b'p', PS));
-        b.op(&Op::Resources(b'p', 0, &[VIEW]));
+        b.op(&Op::Resources(b'p', 0, &[view(slot)]));
         b.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
         self.rebind();
         true
@@ -337,6 +396,60 @@ mod tests {
             let size = u32::from_le_bytes([code[24], code[25], code[26], code[27]]);
             assert_eq!(size as usize, code.len());
         }
+    }
+
+    #[test]
+    fn two_movies_of_different_sizes_keep_their_textures() {
+        let (hud, compass) = ((3840, 2160), (150, 150));
+        let mut o = Objects::default();
+        assert_eq!(
+            o.pick(hud),
+            Pick::New {
+                slot: 0,
+                evict: false
+            }
+        );
+        o.sizes[0] = hud;
+        assert_eq!(
+            o.pick(compass),
+            Pick::New {
+                slot: 1,
+                evict: false
+            }
+        );
+        o.sizes[1] = compass;
+        // every later frame draws both: no new texture
+        for _ in 0..100 {
+            assert_eq!(o.pick(hud), Pick::Have(0));
+            assert_eq!(o.pick(compass), Pick::Have(1));
+        }
+    }
+
+    #[test]
+    fn a_new_size_past_the_slots_gives_up_the_oldest_in_turn() {
+        let mut o = Objects::default();
+        for i in 0..SLOTS {
+            let size = (100 + u32::try_from(i).unwrap(), 100);
+            let Pick::New { slot, evict } = o.pick(size) else {
+                panic!("a new size")
+            };
+            assert_eq!((slot, evict), (i, false));
+            o.sizes[slot] = size;
+        }
+        for i in 0..SLOTS {
+            let size = (200 + u32::try_from(i).unwrap(), 100);
+            assert_eq!(
+                o.pick(size),
+                Pick::New {
+                    slot: i,
+                    evict: true
+                }
+            );
+            o.sizes[i] = size;
+        }
+        // the first six sizes are gone, the new ones stay
+        assert_eq!(o.pick((200, 100)), Pick::Have(0));
+        assert!(matches!(o.pick((100, 100)), Pick::New { .. }));
     }
 
     #[test]
