@@ -315,6 +315,10 @@ fn run() -> ExitCode {
     // the graphics API (docs/host.md): GameSetting.ini in a player's run,
     // FFX_HOST_GFX and FFX_HOST_WGPU_BACKEND in any
     ffx_host::graphics_api::load(settings.as_deref(), player_run, &mut opts.gfx.backend);
+
+    // restored content (docs/restored-content.md): off unless the player
+    // turned it on (or FFX_RESTORED names it)
+    ffx_host::restored::load(&mod_roots, settings.as_deref(), player_run);
     let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
     // VR's world/UI split (crate::gfx::split): its hooks when a mod asked
     // for VR in its Load or FFX_XR=split

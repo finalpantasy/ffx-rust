@@ -3014,6 +3014,11 @@ impl Gfx {
                     if state.len() == 256 {
                         // the keyboard: the keys a harness test holds
                         crate::harness::keyboard_state(&mut state);
+                        // the restored chords (docs/restored-content.md), as on
+                        // the real path in input.rs: a harness game reaches them
+                        if crate::restored::any() {
+                            crate::restored::poll_hotkeys(&mut state);
+                        }
                     }
                     mem.write_bytes(a[2], &state);
                 }

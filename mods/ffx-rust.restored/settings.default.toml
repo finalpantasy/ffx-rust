@@ -1,0 +1,25 @@
+# Restored content: pieces the original developers left in the game's data and
+# the program that ffx-rust can bring back. They are unofficial and off by
+# default. ffx-rust reads the file at the start of a game: a change made in the
+# F8 window applies from your next game. A newer ffx-rust replaces only
+# settings.default.toml. The player's values are in settings.toml beside the
+# mods' other settings; FFX_RESTORED overrides both (docs/restored-content.md).
+
+# @label Restored content
+[restored]
+# The master switch. While it is off the game runs exactly as the original.
+# @label Restored content
+# @restart
+enabled = false
+# The 110 developer saves the game's archive holds. Ctrl+Shift+F5 loads the
+# next one, Ctrl+Shift+F6 the previous. For players who want to look around and
+# for modders; they can break your game's progress.
+# @label Developer saves
+# @restart
+developer-saves = true
+# The developers' test rooms (Ctrl+Shift+F1 to F4). NOT WORKING YET: the game
+# stops while it opens test01 and test30 (docs/restored-content.md), so this
+# stays off. It is here for modders who want to look into it.
+# @label Test rooms (does not work yet)
+# @restart
+test-rooms = false

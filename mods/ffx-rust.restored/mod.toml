@@ -1,0 +1,6 @@
+id = "ffx-rust.restored"
+name = "Restored content"
+version = "1.0.0"
+description = "Unofficial extras from leftovers in the game's own data. Off by default; nothing changes until you turn Restored content on. Changes apply from your next game."
+api = 1
+enabled = true

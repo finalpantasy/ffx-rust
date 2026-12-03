@@ -21,6 +21,15 @@ pub enum Request {
     /// Load developer save `n` (1..=110, the developers' own saves in the
     /// player's archive: `crate::devsave`) and start its map.
     DevSave(i32),
+    /// Jump to map (event) `map` at `entrance`, as a script's `MapChange`
+    /// does (`0x0086ff40(map, entrance, 1)`): the restored test rooms (docs/restored-content.md). `map` indexes
+    /// `eventid.bin`.
+    MapJump {
+        /// The event's number in `eventid.bin`.
+        map: u16,
+        /// The entrance.
+        entrance: u8,
+    },
     /// Start a battle as a random encounter does (`MsBattleEncountExe`'s
     /// request, as the harness's `start_battle`): the battle field's record
     /// (`field`, e.g. 3 `cdsp00`), its group and formation. Answered once
@@ -151,6 +160,22 @@ impl Requests {
 
 /// The boundary before update `frame` (the main thread, `crate::clock`).
 pub(crate) fn boundary(e: &mut Exec, frame: u32) {
+    // a test room or developer save asked for with the restored keys (restored::poll_hotkeys)
+    if let Some(n) = crate::restored::take_save() {
+        let r = crate::devsave::load(e, n);
+        if r.is_ok() {
+            crate::restored::saved(n);
+        }
+        crate::log::note(&format!(
+            "restored: developer save {n} at frame {frame}: {r:?}"
+        ));
+    }
+    if let Some((map, entrance)) = crate::restored::take_jump() {
+        let r = crate::devsave::jump(e, map, entrance);
+        crate::log::note(&format!(
+            "restored: room {map} entrance {entrance} at frame {frame}: {r:?}"
+        ));
+    }
     if !e.shared().requests.waiting.load(Ordering::Acquire) {
         return;
     }
@@ -167,6 +192,13 @@ pub(crate) fn boundary(e: &mut Exec, frame: u32) {
             Request::DevSave(n) => {
                 let r = crate::devsave::load(e, n);
                 crate::log::note(&format!("requests: DevSave({n}) at frame {frame}: {r:?}"));
+                reply(r);
+            }
+            Request::MapJump { map, entrance } => {
+                let r = crate::devsave::jump(e, map, entrance);
+                crate::log::note(&format!(
+                    "requests: MapJump({map}, {entrance}) at frame {frame}: {r:?}"
+                ));
                 reply(r);
             }
             Request::Battle {
