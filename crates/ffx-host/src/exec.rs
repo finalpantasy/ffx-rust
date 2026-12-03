@@ -29,7 +29,7 @@
 
 mod cpu;
 #[cfg(all(test, not(feature = "dev-unicorn")))]
-mod fastpath_tests;
+pub(crate) mod fastpath_tests;
 mod hits;
 pub mod seh;
 pub mod spot;

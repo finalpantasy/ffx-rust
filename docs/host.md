@@ -150,7 +150,7 @@ tools/build-host.sh        # x86_64-pc-windows-msvc, through cargo xwin (Unicorn
   elsewhere); `FFX_NOU_LOAD_SLACK=1` asks for the same on any platform. The
   test skips itself in a debug build (too slow to hold 30 updates/s):
   `FFX_NOU_DEBUG_CLOCK=1` runs it anyway.
-- `FFX_HOST_OPEN_LOG=FILE`: appends every file the game opens (`r PATH` /
+- `FFX_HOST_OPEN_LOG=FILE`: writes (truncates, once per process) every file the game opens (`r PATH` /
   `w PATH`), in any run (the open census of `docs/voice-language.md`);
   `FFX_VOICE_LANGUAGE=jp|follow`: the voice language (same document).
 - `FFX_HOST_NOTES=1`: the run's notes (turns, Iggy calls, FMOD loads, a

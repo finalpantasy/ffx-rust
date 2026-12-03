@@ -1539,4 +1539,116 @@ mod tests {
             "ok frame 9 sample 0 updates 0 free 0 late 0"
         );
     }
+
+    /// A one-event project (`loop/fixture`) on the engine, its group `loop`
+    /// handed out as `group` as `EventProjectI::getGroup` does.
+    #[cfg(not(feature = "dev-unicorn"))]
+    fn group_with_one_event(e: &mut Exec, group: u32) {
+        use ffx_sound::fev::{
+            Bank as ProjectBank, Category, Event, Group, Layer, Project, SoundDef, Wave,
+        };
+        let event = Event {
+            name: "fixture".to_owned(),
+            guid: [0; 16],
+            volume: 1.0,
+            pitch: 0.0,
+            pitch_randomization: 0.0,
+            volume_randomization: 0.0,
+            mode: 0,
+            max_playbacks: 1,
+            flags: 0,
+            layers: vec![Layer {
+                sound_def: 0,
+                oneshot: true,
+            }],
+            category: "master".to_owned(),
+            raw: [0; 36],
+        };
+        let project = Project {
+            name: "fixture".to_owned(),
+            version: 1,
+            banks: vec![ProjectBank {
+                name: "fixture".to_owned(),
+                mode: 0,
+                max_streams: 1,
+            }],
+            category: Category {
+                name: "master".to_owned(),
+                volume: 1.0,
+                pitch: 1.0,
+                children: vec![],
+            },
+            groups: vec![Group {
+                name: "loop".to_owned(),
+                groups: vec![],
+                events: vec![event],
+            }],
+            configs: vec![],
+            sound_defs: vec![SoundDef {
+                name: "fixture".to_owned(),
+                config: 0,
+                waves: vec![Wave {
+                    file: "voice.wav".to_owned(),
+                    bank: 0,
+                    index: 0,
+                    length_ms: 1,
+                    weight: 100,
+                }],
+            }],
+        };
+        with(e, |s| {
+            s.engine.install_project(1, project, "fixture/fixture.fsb");
+            s.call(
+                "EventProjectI::getGroup",
+                &[1],
+                &[(3, group)],
+                &[(1, "loop".to_owned())],
+            );
+        })
+        .unwrap();
+    }
+
+    /// `EventGroupI::getEvent(name, mode, &event)` through the host's
+    /// trap: the result and the word the event pointer holds after.
+    #[cfg(not(feature = "dev-unicorn"))]
+    fn get_event(e: &mut Exec, group: u32, name: &str) -> (u32, u32) {
+        use crate::exec::fastpath_tests::DATA;
+        const NAME: u32 = DATA + 0x100;
+        const OUT: u32 = DATA + 0x200;
+        const UNTOUCHED: u32 = 0xdead_beef;
+        {
+            let mut mem = e.mem();
+            for (i, b) in name.bytes().chain([0]).enumerate() {
+                mem.write(NAME + u32::try_from(i).unwrap(), b);
+            }
+            mem.write(OUT, UNTOUCHED);
+        }
+        let args = Args {
+            stack: vec![group, NAME, 0, OUT],
+            ..Args::default()
+        };
+        let r = object_method(e, (KIND_GROUP << 8) | 8, &args);
+        let out: u32 = e.mem().read(OUT);
+        (r.eax, out)
+    }
+
+    /// FMOD answers a name the group does not hold with
+    /// `FMOD_ERR_EVENT_NOTFOUND` and does not write the event pointer;
+    /// a name it holds is `FMOD_OK` and a handle.
+    #[test]
+    #[cfg(not(feature = "dev-unicorn"))]
+    fn get_event_of_a_missing_name_is_event_not_found_and_writes_nothing() {
+        let mut e = crate::exec::fastpath_tests::boot(crate::table::Table::new(), &[]);
+        group_with_one_event(&mut e, 7);
+        assert_eq!(get_event(&mut e, 7, "010203ga"), (0x59, 0xdead_beef));
+        assert_eq!(get_event(&mut e, 7, "fixture").0, OK);
+        let (r, handle) = get_event(&mut e, 7, "fixture");
+        assert_eq!(r, OK);
+        assert_ne!(handle, 0xdead_beef);
+        assert_ne!(handle, 0);
+        // a group the engine does not follow keeps the old answer: a handle
+        let (r, handle) = get_event(&mut e, 99, "010203ga");
+        assert_eq!(r, OK);
+        assert_ne!(handle, 0xdead_beef);
+    }
 }

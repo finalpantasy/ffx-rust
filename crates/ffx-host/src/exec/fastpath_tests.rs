@@ -23,14 +23,14 @@ use crate::table::{Args, Conv, Entry, Port, Ret, Table};
 /// The synthetic image: one code and one data section.
 pub(super) const IMAGE: u32 = ffx_bridge::IMAGE_BASE;
 pub(super) const TEXT: u32 = IMAGE + 0x1000;
-pub(super) const DATA: u32 = IMAGE + 0x9000;
+pub(crate) const DATA: u32 = IMAGE + 0x9000;
 /// The import address table, in the data section.
 pub(super) const IAT: u32 = DATA + 0x6000;
 const IMAGE_SIZE: u32 = 0x1_0000;
 
 /// An executor over a synthetic image with `table`'s ports and `imports`
 /// (DLL, name) bound as the loader binds `FFX.exe`'s.
-pub(super) fn boot(table: Table, imports: &[(&str, &str)]) -> Exec {
+pub(crate) fn boot(table: Table, imports: &[(&str, &str)]) -> Exec {
     let arena = Arc::new(Arena::new().unwrap());
     arena.map(IMAGE, IMAGE_SIZE, "image").unwrap();
     let image = Image {

@@ -854,6 +854,19 @@ impl<F: Files> Engine<F> {
         self.updates += 1;
     }
 
+    /// Loads an already parsed project under `handle`, as a successful
+    /// `EventSystem::load` of its `.fev` does (`bank`: the bank's path below
+    /// `Sound_PC/`). For hosts and tests that build a project without a file.
+    pub fn install_project(&mut self, handle: u32, project: Project, bank: &str) {
+        self.projects.insert(
+            handle,
+            LoadedProject {
+                project,
+                bank: bank.to_owned(),
+            },
+        );
+    }
+
     /// Whether the group (an `EventProjectI::getGroup` handle) holds an
     /// event of this name: `Some(false)` is what FMOD answers with
     /// `FMOD_ERR_EVENT_NOTFOUND` (0x59), `None` a group or project this

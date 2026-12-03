@@ -126,7 +126,7 @@ Seeing what a scene does: `FFX_HOST_EVENT_TRACE=1` makes the host log
 `end ...`, `not found project/group/name` and `no wave for ...` for every
 sound event (lines starting `fmod:` in the run's log). `FFX_HOST_OPEN_LOG`
 lists the files. `tools/replays/jpvoice-gen.sh n...` writes
-`tools/replays/jpvoice-<n>.txt`: developer save `n` loaded in lockstep, its
+`tools/replays/jpvoice-<n>.txt` (generated, not committed): developer save `n` loaded in lockstep, its
 scene left to run alone for 3,000 updates with the event count read every
 150 updates, so a scene that stalls shows as a count that stops.
 
@@ -136,6 +136,15 @@ scene left to run alone for 3,000 updates with the event count read every
   the ids round-trip), `ffx_host::voice` (precedence: environment, then the
   file in a player's run, then follow; values), the launcher's
   `settings` (the key is parsed and written only when it matters).
+- Host test `get_event_of_a_missing_name_is_event_not_found_and_writes_nothing`
+  (`ffx-host`, `audio.rs`): `EventGroupI::getEvent` through the host's trap
+  answers 0x59 for a name the group does not hold and leaves the event
+  pointer as it was; a name it holds answers 0 and writes a handle.
+- Default voice language against the recorded originals
+  (`tools/replays/run-all.sh --audio`, `FFX_VOICE_LANGUAGE=follow`, with the
+  0x59 change): `event-besaid` (voice, music, footsteps) and `battle-shout`
+  are sample-for-sample identical to both recordings of the original. The
+  original's own Japanese run was not recorded.
 - Oracle (against the original machine code, `cargo test -p ffx-oracle`):
   `sound::sound_init_with_a_japanese_voice` and
   `h4_glue_other_f::l3_create_video_index_map_japanese_voice` run the port
