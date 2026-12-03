@@ -1,0 +1,51 @@
+# Lightning dodging on the Thunder Plains, developer save 51 (kami0000,
+# map 140, scenario 1300; party Lulu, Kimahri, Auron; docs/harness.md,
+# "Developer saves"). Lockstep from the load, pinned. A short walk (up,
+# left, down) away from the save sphere and the tower beside it, then the
+# party stands still (no random encounter; a longer walk north met one).
+# g_SaveData + 0x3fc (0x0112ce8c, u16) counts the bolts: it steps when a
+# bolt comes down, and Circle one frame after the step dodges it (probe
+# runs: Circle 6 to 40 frames before the step and Circle tapped every 6
+# frames dodged nothing; a dodge also moves the later bolts). The dodge
+# shows in +0x3fe some frames later (1 here before the first). Circle at
+# the very next bolt after a dodge stopped the bolts: no step for 900
+# frames, in the original and in ffx-rust alike (cause not traced). So the script waits for every other step (bolts 6, 8, 10, 12)
+# and presses Circle for 2 frames there: four dodges, +0x3fe 1 -> 5.
+# After bolt 13 no bolt came for 900 frames, in both games (two
+# originals and ffx-rust stopped at the same count, 13), so the script
+# stops waiting for bolts at 12.
+# Traced: the map words, the player position, ctrl work 0's count, the
+# lightning block of g_SaveData (+0x3f4 the reward bits, +0x3fc..0x401
+# the counters; docs/formats/save.md), the party records, the battle word
+# 0x0112a8e0 (stays 0: no encounter). Shots minigame-lightning-<n>.bmp:
+# 1 after the walk, 2 after the third dodge, 3 after the fourth, 4 300
+# frames on (bolt 13, not dodged).
+load devsave 51 kami0000 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 1500
+wait 37
+trace 0x0112ca90:16 0x00ccb9a8:12 0x01325d94:4 0x0112ce84:0x10 0x0113205c:0xa68 0x0112a8e0:4
+press up 30 20
+press left 10 20
+press down 60 20
+read 0x0112ce84 16
+shot $OUT\minigame-lightning-1.bmp
+waitfor 0x0112ce8c:2 0600 ffff 900
+press circle 2 0
+waitfor 0x0112ce8c:2 0800 ffff 900
+press circle 2 0
+waitfor 0x0112ce8c:2 0a00 ffff 900
+press circle 2 0
+wait 40
+read 0x0112ce84 16
+shot $OUT\minigame-lightning-2.bmp
+waitfor 0x0112ce8c:2 0c00 ffff 900
+press circle 2 0
+wait 60
+read 0x0112ce84 16
+read 0x0112a8e0 4
+shot $OUT\minigame-lightning-3.bmp
+wait 300
+read 0x0112ce84 16
+shot $OUT\minigame-lightning-4.bmp

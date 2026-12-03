@@ -1,13 +1,18 @@
-# Sphere Grid smoke replay on the player's save 88 (ffx_088: Thunder Plains
-# agency kami0100, map 263 = 0x107, scenario 1315; party Rikku, Lulu, Wakka;
-# Rikku S.Lv 2; Luck 1, Power 64, Mana 79, Speed 80 Spheres). A Rust-only
-# run: there is no original recording to pair it with (so no parity claim;
-# docs/harness.md, "Minigame coverage"), and Sphere Grid is a menu, not a
-# minigame. It needs FFX_SAVES_FROM to hold a copy of the player's saves
-# (never committed; docs/harness.md, "Sandbox settings").
+# Sphere Grid replay on a copy of the player's save 88 loaded as save slot 5
+# (ffx_005 = ffx_088 byte for byte, the stand-in slot 5 of results 27 and
+# 35: Thunder Plains agency kami0100, map 263 = 0x107, scenario 1315; party
+# Rikku, Lulu, Wakka; Rikku S.Lv 2; Luck 1, Power 64, Mana 79, Speed 80
+# Spheres). Sphere Grid is a menu, not a minigame. FFX_SAVES_FROM must
+# hold that copy as ffx_005 (never committed; docs/harness.md, "Sandbox
+# settings"). Recorded against the original twice (2026-12-03): the two
+# originals and ffx-rust have the same trace events and 0 pixels of
+# difference in all 10 shots, the refused Power Sphere (shot 3) included
+# (docs/harness.md, "Minigame coverage"). An earlier version loaded slot
+# 88 directly (`load direct 88`); in three tries the original did not
+# reach memochek.ebp that way (cause not established).
 #
-# Keys, as checked against the shots of a Rust run: main menu (triangle),
-# Sphere Grid, Rikku (the grid, cursor on her MP node); Circle opens the
+# Keys, as checked against the shots (the same in both games): main menu
+# (triangle), Sphere Grid, Rikku (the grid, cursor on her MP node); Circle opens the
 # Move/Use menu (cursor on Move), Down, Circle: Use, the sphere list (Luck
 # Sphere on top). Down, Circle on the Power Sphere: nothing happens and
 # the list stays, because no node of Rikku's grid can take it (every node
@@ -25,7 +30,7 @@
 # Rikku, 2 the sphere list, 3 after the Power Sphere press (list still
 # open), 4 the Move/Use menu, 5 Move, 6 and 7 the cursor on two nodes
 # (S.Lv 1 shown), 8 "Move to this location?", 9 after Yes, 10 settled.
-load direct 88 kami0100 lockstep
+load direct 5 kami0100 lockstep
 lockstep on
 pin
 waitfor 0x01325d94:4 40000000 c0ffffff 1500

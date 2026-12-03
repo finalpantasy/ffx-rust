@@ -3005,30 +3005,48 @@ and wins it in 4 turns, back on the field.
 
 ## Minigame coverage
 
-Status of the minigame replays (lane `minigames`, 2026-12-02). None of them
-is paired with an original recording yet, so none carries a parity claim.
+Status of the minigame replays (lane `minigames`, 2026-12-03). Both
+replays below are in the extra list (`run-all.sh --extra`) and were
+recorded twice against the original; ffx-rust matched both.
 
-- `tools/replays/sphere-grid-save88.txt`: a Rust-only smoke replay of the
-  Sphere Grid menu on the player's save 88 (`ffx_088`, Thunder Plains,
-  Rikku, Lulu, Wakka). Sphere Grid is a menu, not a minigame. It needs
-  `FFX_SAVES_FROM` to point at a copy of the player's saves (the sandbox
-  copies them; the saves are never committed). What a Rust run showed (shots
-  and trace read back): the Power Sphere press is refused because no node of
-  Rikku's grid can take it (Lulu's Power, Mana and Speed Spheres are refused
-  the same way), the item counts never change, and Move to the Strength node
-  changes the party record (S.Lv 2 to 1). The original was not recorded on
-  this save: its boots failed three times in a row (`memochek.ebp` not seen
-  after 3001 frames; the hook log showed `test20`, `memochek`, `loopdemo`
-  repeating). The cause is not known, and no hook-level diagnosis was made.
+- `tools/replays/minigame-lightning.txt`: lightning dodging on the Thunder
+  Plains from developer save 51 (`kami0000`). After a short walk the party
+  stands still; `g_SaveData + 0x3fc` (`0x0112ce8c`, u16) steps when a bolt
+  comes down, and Circle on the next frame dodges it (`+0x3fe` counts the
+  dodge some frames later). The script waits for bolts 6, 8, 10 and 12
+  and presses Circle there: four dodges (`+0x3fe` 1 to 5), no encounter
+  (`0x0112a8e0` stays 0). Two findings from probe runs, the same in the
+  original and in ffx-rust: Circle 6 to 40 frames before the step, or
+  tapped every 6 frames, dodges nothing; Circle at the bolt right after a
+  dodged one stopped the bolts (no step for 900 frames; cause not
+  traced), and after bolt 13 none came for 900 frames either, so the
+  script ends at 12. Result: trace events the same
+  (6 ranges, original, second original and ffx-rust), 4 of 4 shots 0
+  pixels apart.
+- `tools/replays/sphere-grid-save88.txt`: the Sphere Grid menu (not a
+  minigame) on save slot 5 holding a byte-for-byte copy of the player's
+  save 88 (`FFX_SAVES_FROM` must hold it as `ffx_005`; "Sandbox
+  settings"). The Power Sphere press on Rikku's grid is refused, the item
+  counts stay, Move to the Strength node changes the party record (S.Lv 2
+  to 1). The original refuses the Power Sphere the same way: trace events
+  the same (6 ranges), 10 of 10 shots 0 pixels apart between the two
+  originals and ffx-rust. The refusal is the game's (no node beside
+  Rikku's active ones can take a Power Sphere), not a port bug. Loading
+  slot 88 directly (`load direct 88`) did not boot the original in three
+  earlier tries; the cause was not established.
 - GAP blitzball: devsave 24 (map 72, story 427, pre-match cutscene) and
   devsave 28 (map 72, story 518, locker room) reach the building, not the
   match; one original survey stayed in the locker room through 48 Circle
   presses. No replay.
-- GAP lightning dodging: player saves 87 to 89 and devsave 51 should reach
-  it (counters `0x0112ce84`, `0x0112ce8c`). Not run.
-- GAP Monster Arena (devsave 83, map 307), chocobo training and the Remiem
-  race (devsave 84; Calm Lands 82, 85), butterfly hunt (devsaves 80, 81,
-  unverified), cactuar (63, 64): not run.
+- GAP Remiem race: developer save 84 starts in Remiem Temple (map 290,
+  scenario 2400) beside the blue orb, on foot; in two Rust probes Circle
+  beside the orb changed nothing on the shots. No replay.
+- GAP chocobo training: developer saves 82 and 85 start at the Calm Lands
+  agency (map 223, entrance 4, scenario 2400); the trainer was not
+  reached. Developer save 80 is Macalania Woods (map 183, `mcfr1100`);
+  whether the butterfly hunt is open there was not checked. Save 81 is
+  map 329 (scenario 2385). Monster Arena
+  (devsave 83, map 307) and cactuar (63, 64): not run.
 
 The Windows-native paths in `ffx-harness` (`launcher_command`,
 `windows_path`, the Documents folder) are covered by unit tests only
