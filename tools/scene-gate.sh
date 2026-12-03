@@ -4,8 +4,10 @@
 # B the candidate; runs are folders under ${FFX_CAPTURES:-~/ffx-work/m4/captures}
 # made by tools/scene-gate-capture.sh. Two checks, both against the
 # scene's allow file crates/ffx-drawdiff/allow/gate/<scene>.txt (ALLOW=
-# overrides it), plus allow/gate/rust.txt when B is an ffx-rust.exe capture
-# (its folder holds ffx-rust.log: what differs by design, GDraw):
+# overrides it) and its tolerance file allow/gate/<scene>.tolerances.txt
+# (`ulp <n>` rules: a bound, not a free pass), plus allow/gate/rust.txt when B
+# is an ffx-rust.exe capture (its folder holds ffx-rust.log: what differs by
+# design, GDraw):
 # - drawdiff: the scene streams (order, states, decoded constants, ring
 #   bytes, texture and buffer keys);
 # - tools/compare-captures.py: the hashes.txt records (target and back
@@ -22,7 +24,8 @@
 # update counts (rerun).
 set -u
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-[ $# -ge 3 ] || { sed -n '2,22p' "$0"; exit 2; }
+. "$repo/tools/scene-gate-lib.sh"
+[ $# -ge 3 ] || { sed -n '2,24p' "$0"; exit 2; }
 scene="$1"; a="$2"; b="$3"
 case "$scene" in
     draw-field) caps=(fw-101 fw-459 besaid-101) ;;
@@ -37,6 +40,12 @@ c="${FFX_CAPTURES:-$HOME/ffx-work/m4/captures}"
 allow="${ALLOW:-$repo/crates/ffx-drawdiff/allow/gate/$scene.txt}"
 [ -f "$allow" ] || { echo "no allow file $allow" >&2; exit 2; }
 allows=(--allow "$allow")
+# a scene's tolerance file (allow/gate/<scene>.tolerances.txt: `ulp <n>` rules
+# for what rounds differently between two runs, with a bound) goes to drawdiff
+# as --tolerances; allow files hold no `ulp` rules
+tol="$repo/crates/ffx-drawdiff/allow/gate/$scene.tolerances.txt"
+tols=()
+[ -f "$tol" ] && tols=(--tolerances "$tol")
 if [ -f "$c/$b/ffx-rust.log" ]; then
     allows+=(--allow "$repo/crates/ffx-drawdiff/allow/gate/rust.txt")
     echo "B is an ffx-rust capture: allow/gate/rust.txt too"
@@ -61,8 +70,20 @@ out="$(mktemp -d)"
 bad=0
 for cap in "${caps[@]}"; do
     echo "=== $cap"
-    "$DRAWDIFF" "$c/$a/$cap" "$c/$b/$cap" "${allows[@]}" --limit "${LIMIT:-2}" > "$out/$cap.txt" 2>&1 || bad=1
+    "$DRAWDIFF" "$c/$a/$cap" "$c/$b/$cap" "${allows[@]}" "${tols[@]}" --limit "${LIMIT:-2}" > "$out/$cap.txt" 2>&1 || bad=1
     grep -E "^frame|^  (missing|extra|changed|moved) |^    |^result|^error" "$out/$cap.txt" | head -"${LINES_MAX:-30}"
+done
+# every allowed difference of each capture (`--show-allowed`), the tolerance's
+# rules as allow rules (tolerance_as_allow): what the hash step reads (the first
+# draw of a frame with an allowed difference) and the clear count below.
+# The runs above hold the bounds; this one only lists.
+allows_all=("${allows[@]}")
+if [ -f "$tol" ]; then
+    tolerance_as_allow "$tol" "$out/tolerances.as-allow.txt"
+    allows_all+=(--allow "$out/tolerances.as-allow.txt")
+fi
+for cap in "${caps[@]}"; do
+    "$DRAWDIFF" "$c/$a/$cap" "$c/$b/$cap" "${allows_all[@]}" --show-allowed --limit 1000000 > "$out/$cap.all" 2>&1
 done
 # hashes.txt: a hash-mode capture of either program writes one (ffx-rust.exe's
 # holds `frame`, `t` and `p` lines only: compare-captures.py compares what both
@@ -83,7 +104,6 @@ if [ -n "$hashes" ]; then
     [ -f "$c/$b/ffx-rust.log" ] && cmp_allows+=(--allow "$repo/crates/ffx-drawdiff/allow/gate/rust.txt")
     for cap in "${caps[@]}"; do
         scene_of="$(grep -m1 -oE '\(scene [A-Za-z0-9_-]+\)' "$out/$cap.txt" | head -1 | sed -E 's/^.scene ([A-Za-z0-9_-]+).$/\1/')"
-        "$DRAWDIFF" "$c/$a/$cap" "$c/$b/$cap" "${allows[@]}" --show-allowed --limit 1000000 > "$out/$cap.all" 2>&1
         extra=(--noisy-from "$out/$cap.all")
         [ -n "$scene_of" ] && extra+=(--scene "$scene_of")
         [ -n "${REF2:-}" ] && extra+=(--noise-run "$c/$REF2")
@@ -98,16 +118,18 @@ else
 fi
 # What an ffx-rust verdict leaves unchecked (allow/gate/rust.txt):
 # vertex buffers whose original ring is out of bounds in the hook's copy
-# (not in the capture at all), and GDraw's missing depth-stencil clears, of
-# which a capture may lack MAX_MISSING_CLEAR_DEPTH (2) a frame and no more
+# (not in the capture at all), and GDraw's missing depth-stencil clears. Those
+# are counted exactly (gdraw_clears, missing_clears in tools/scene-gate-lib.sh):
+# every frame of bsil0300, besaid-101 and menu-esc lacks the pair
+# (target 16/17 or 2/3: f44 and f45), every frame of any other capture lacks
+# none. Too few or other clears fail too. There is no override.
 oob=0
 if [ -f "$c/$b/ffx-rust.log" ]; then
     for cap in "${caps[@]}"; do
-        "$DRAWDIFF" "$c/$a/$cap" "$c/$b/$cap" "${allows[@]}" --show-allowed --limit 1000000 > "$out/$cap.all" 2>&1
         oob=$((oob + $(grep -cE "ring out of bounds.*\[allowed:" "$out/$cap.all")))
-        worst="$(awk '/^frame /{n=0} /missing +A#[0-9]+ clear-depth.*\[allowed:/{n++; if (n>m) m=n} END{print m+0}' "$out/$cap.all")"
-        if [ "$worst" -gt "${MAX_MISSING_CLEAR_DEPTH:-2}" ]; then
-            echo "$cap: $worst missing depth-stencil clears in a frame, more than the ${MAX_MISSING_CLEAR_DEPTH:-2} GDraw's (rust.txt)"
+        res="$(missing_clears "$(gdraw_clears "$cap")" "$out/$cap.all")"
+        if [ "$res" != ok ]; then
+            echo "$cap: GDraw's missing depth-stencil clears are not what $(gdraw_clears "$cap") pair(s) a frame say (rust.txt): $res"
             bad=1
         fi
     done

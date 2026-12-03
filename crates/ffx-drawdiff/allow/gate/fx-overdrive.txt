@@ -1,13 +1,9 @@
 # allow list of the fx-overdrive gate (tools/replays/draw-fx-overdrive-s5.txt on the stand-in save slot 5;
-# docs/drawdiff.md, "Scene gates"). Seen between the two ORIGINAL runs g-fxod-o1 / g-fxod-o2 (wave 19, 2026-12-02),
-# or by the junk-read policy of allow/gate/battle.txt.
+# docs/drawdiff.md, "Scene gates"), with fx-overdrive.tolerances.txt (the bounded entries). Baseline: the two hash-mode
+# ORIGINAL runs g-fxod-o1 / g-fxod-o2 (2026-12-02) and the port's run g-fxod-rust.
 [*]
 
-constant var=scene field=*.cb0.scene.GlobalTime cause: the f32 time since start rounds differently when the load took another number of updates (1 to 2 ulp between two original runs)
-constant var=ffxLcMatrix field=*.ffxLcMatrix[3].* cause: the effect's translation words are about 3.6e-28 in the original and differ by run (912,144 ulp between o1 and o2): uninitialized, the port writes 0
-constant var=SgSpec_CameraVec field=*.SgSpec_CameraVec[0].z cause: junk read, Ch_DrawMain never writes [ebp-0x2c] (the camera vector's third word); its value depends on what earlier calls left on the stack
-constant var=SgSpec_LightVec field=*.SgSpec_LightVec[0].z cause: junk read, Ch_DrawMain never writes [ebp-0x3c] (the light vector's third word)
-resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt
+resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt (equal between the two original runs; ffx-rust.exe writes a constant ring)
 resource vs=1d1e29b68503e9b0 field=vb2 cause: the animated quad's ring bytes (vb2, 64 B) differ between two original runs (animation phase; seen at battle-overdrive-3 and -4; its other slots are compared)
 resource vs=1d1e29b68503e9b0 field=vb3 cause: the animated quad's ring bytes (vb3, 96 B) differ between two original runs (animation phase; seen at battle-overdrive-3 and -4)
-resource vs=bb9bf1c768e1480f field=vb5 cause: a 352-byte ring (battle-overdrive-2, one draw) that differs between the two original runs (o1 against o2; o2 equals the port); not traced further
+resource vs=bb9bf1c768e1480f field=vb5 cause: the cloth ring (COLOR1, slot 5, 352 B, one draw in battle-overdrive-2) of the skinned shader bb9bf1c768e1480f, the same ring and shader as allow/gate/draw-field.txt (cloth wind from the CRT rand() on JobWorker threads, scheduling-dependent) and kami0100.txt (cloth state carried from before lockstep): all three runs differ (o1 bb014532672c23b8, o2 e2130294509b0342, ffx-rust.exe d34c21710536b631), so the two originals cannot vouch for the port here. The cause is inferred from that match, not traced in this battle; a cloth bug of the port passes this entry in this one draw (the other captures compare the ring)

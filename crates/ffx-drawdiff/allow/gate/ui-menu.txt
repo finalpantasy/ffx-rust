@@ -1,9 +1,9 @@
-# allow list of the ui-menu gate (tools/replays/draw-ui-menu.txt; docs/drawdiff.md, "Scene gates").
-# Every entry was seen between the two ORIGINAL runs g-uimenu-orig / g-uimenu-orig2 (wave 19, 2026-12-02) or is the
-# deck gate's (allow/gate/menu.txt).
+# allow list of the ui-menu gate (tools/replays/draw-ui-menu.txt; docs/drawdiff.md, "Scene gates"): the deck gate's
+# only entry (allow/gate/menu.txt). Baseline: the hash-mode ORIGINAL runs g-uimenu-h-orig / g-uimenu-h-orig2
+# (2026-12-02) agree in every draw of menu-main, menu-items and menu-esc (0 differences with no entry at all). The
+# entries an earlier non-hash pair (g-uimenu-orig / -orig2) needed (the animated quad's rings vb0 and vb3, the item
+# list's row quads with 72 against 48 indices) did not show in the hash-mode pair and are gone; if they come back, the
+# gate fails and names the draw.
 [*]
 
-resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt
-resource vs=1d1e29b68503e9b0 field=vb0 cause: the animated quad's ring bytes (vb0, 48 B) differ between two original runs (animation phase; shots 1 and 2 differ by 26,000 px between the originals and 0 px original against port)
-resource vs=1d1e29b68503e9b0 field=vb3 cause: the animated quad's ring bytes (vb3, 128 B) differ between two original runs (animation phase; same shots as vb0)
-any vs=31670161ed2ed991 cause: the menu-items list's row quads: their count differs between two original runs (72 against 48 indices in one draw)
+resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt (the original's words are what the caller left, equal between the two original runs; ffx-rust.exe writes a constant ring)

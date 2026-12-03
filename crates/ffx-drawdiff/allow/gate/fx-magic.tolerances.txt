@@ -1,0 +1,8 @@
+# tolerances of the fx-magic gate (tools/scene-gate.sh passes this file to drawdiff as --tolerances): what two runs
+# round differently, with a bound. A difference over the bound fails the gate. Observed (wave 19, 2026-12-02): GlobalTime
+# 1 ulp between the two original runs (battle-magic-3) and between original and ffx-rust.exe (battle-magic-2, 133
+# draws); SgSpec_CameraVec[0].z 1 ulp (the original's 1e-45 against the port's 0).
+[*]
+
+ulp 8 var=scene field=*.cb0.scene.GlobalTime cause: the f32 time since start rounds differently when the load took another number of updates (1 ulp in fx-magic; the replay has no `pin`); a bound of 8 ulp, as the older gates saw (bsil0000: 4 to 16, kami0100: 2)
+ulp 8388608 var=SgSpec_CameraVec field=*.SgSpec_CameraVec[0].z cause: junk read, Ch_DrawMain never writes [ebp-0x2c] (the camera vector's third word): the original passes the stale integer 1 (1e-45), the port 0 (junk-read policy, allow/gate/battle.txt); a bound of one denormal range (2^23 ulp, under 1.2e-38), where the word cannot change a pixel; a normal float there fails

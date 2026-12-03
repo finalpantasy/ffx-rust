@@ -1,0 +1,11 @@
+# tolerances of the fx-overdrive gate (tools/scene-gate.sh passes this file to drawdiff as --tolerances): what two runs
+# round differently or leave uninitialized, with a bound. A difference over the bound fails the gate.
+# Observed (2026-12-02): GlobalTime 1 to 2 ulp (o1 against o2, and against ffx-rust.exe); ffxLcMatrix[3].xyz 912,144 ulp
+# between o1 and o2 (3.55e-28 | 3.77e-28) and 299,967,568 ulp between o1 and ffx-rust.exe (3.55e-28 | 0, battle-overdrive-7);
+# SgSpec_CameraVec[0].z 1 ulp and SgSpec_LightVec[0].z 1,767,628 ulp (2.48e-39 | 0).
+[*]
+
+ulp 8 var=scene field=*.cb0.scene.GlobalTime cause: the f32 time since start rounds differently when the load took another number of updates (1 to 2 ulp between two original runs; the replay has no `pin`); a bound of 8 ulp, as the older gates saw (bsil0000: 4 to 16, kami0100: 2)
+ulp 320000000 var=ffxLcMatrix field=*.ffxLcMatrix[3].* cause: the effect's translation words are uninitialized in the original (about 3.6e-28 and differ by run) and the port writes 0; a bound of 3.2e8 ulp is a magnitude below about 1.6e-27, 4.5 times the largest value seen (3.77e-28), so a real translation (any value a pixel can see) fails
+ulp 8388608 var=SgSpec_CameraVec field=*.SgSpec_CameraVec[0].z cause: junk read, Ch_DrawMain never writes [ebp-0x2c] (the camera vector's third word): the original passes the stale integer 1 (1e-45), the port 0 (junk-read policy, allow/gate/battle.txt); a bound of one denormal range (2^23 ulp, under 1.2e-38), where the word cannot change a pixel; a normal float there fails
+ulp 8388608 var=SgSpec_LightVec field=*.SgSpec_LightVec[0].z cause: junk read, Ch_DrawMain never writes [ebp-0x3c] (the light vector's third word): the original's denormal (2.48e-39) against the port's 0; the same one-denormal-range bound

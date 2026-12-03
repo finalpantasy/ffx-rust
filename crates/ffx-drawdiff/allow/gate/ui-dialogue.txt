@@ -1,7 +1,7 @@
-# allow list of the ui-dialogue gate (tools/replays/draw-ui-dialogue.txt; docs/drawdiff.md, "Scene gates").
-# Seen between the two ORIGINAL runs g-uidlg-orig / g-uidlg-orig2 (wave 19, 2026-12-02).
+# allow list of the ui-dialogue gate (tools/replays/draw-ui-dialogue.txt; docs/drawdiff.md, "Scene gates"). Baseline:
+# the hash-mode ORIGINAL runs g-uidlg-h-orig / g-uidlg-h-orig2 (2026-12-02) agree in every draw of title and choice
+# (0 differences with no entry at all). The entries an earlier non-hash pair (g-uidlg-orig / -orig2) needed (the animated
+# quad's ring vb0, GlobalTime 7 ulp) did not show in the hash-mode pair and are gone.
 [*]
 
-resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt
-resource vs=1d1e29b68503e9b0 field=vb0 cause: the animated quad's ring bytes (vb0, 48 B) differ between two original runs (animation phase; seen at title and choice; its other slots are compared)
-constant var=scene field=*.cb0.scene.GlobalTime cause: the f32 time since start rounds differently when the load took another number of updates (1 ulp between two original runs of fx-magic, 7 ulp in ui-dialogue)
+resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt (the original's words are what the caller left, equal between the two original runs; ffx-rust.exe writes a constant ring)
