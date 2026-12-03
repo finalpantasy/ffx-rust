@@ -1,0 +1,70 @@
+# Probe of the Iggy (Flash) HUD tips (iggy-hud.txt shows a tip 30 frames
+# after each key in the original; the same shots on ffx-rust show some
+# tips and miss others): the first three keys of iggy-hud.txt (F1: Turbo
+# x2, x4, off), a shot every 10 frames from 10 to 90 after each. Shots
+# (iggy-hud-tips-<key>-<frames>.bmp). Not part of run-all.sh: run it with
+# FFX_REPLAY_SHOTS_EXTRA's tooling by hand (`replay`, original and ffx-rust).
+load direct 1 cdsp0000 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 1500
+wait 37
+trace 0x0112ca90:4 0x00c42200:4 0x00c421d8:4 0x00ce82b4:4 0x0133d6e0:4 0x012fb7cc:4
+key 3b 4 6
+shot $OUT\iggy-hud-tips-1-10.bmp
+wait 10
+shot $OUT\iggy-hud-tips-1-20.bmp
+wait 10
+shot $OUT\iggy-hud-tips-1-30.bmp
+wait 10
+shot $OUT\iggy-hud-tips-1-40.bmp
+wait 10
+shot $OUT\iggy-hud-tips-1-50.bmp
+wait 10
+shot $OUT\iggy-hud-tips-1-60.bmp
+wait 10
+shot $OUT\iggy-hud-tips-1-70.bmp
+wait 10
+shot $OUT\iggy-hud-tips-1-80.bmp
+wait 10
+shot $OUT\iggy-hud-tips-1-90.bmp
+wait 60
+key 3b 4 6
+shot $OUT\iggy-hud-tips-2-10.bmp
+wait 10
+shot $OUT\iggy-hud-tips-2-20.bmp
+wait 10
+shot $OUT\iggy-hud-tips-2-30.bmp
+wait 10
+shot $OUT\iggy-hud-tips-2-40.bmp
+wait 10
+shot $OUT\iggy-hud-tips-2-50.bmp
+wait 10
+shot $OUT\iggy-hud-tips-2-60.bmp
+wait 10
+shot $OUT\iggy-hud-tips-2-70.bmp
+wait 10
+shot $OUT\iggy-hud-tips-2-80.bmp
+wait 10
+shot $OUT\iggy-hud-tips-2-90.bmp
+wait 60
+key 3b 4 6
+shot $OUT\iggy-hud-tips-3-10.bmp
+wait 10
+shot $OUT\iggy-hud-tips-3-20.bmp
+wait 10
+shot $OUT\iggy-hud-tips-3-30.bmp
+wait 10
+shot $OUT\iggy-hud-tips-3-40.bmp
+wait 10
+shot $OUT\iggy-hud-tips-3-50.bmp
+wait 10
+shot $OUT\iggy-hud-tips-3-60.bmp
+wait 10
+shot $OUT\iggy-hud-tips-3-70.bmp
+wait 10
+shot $OUT\iggy-hud-tips-3-80.bmp
+wait 10
+shot $OUT\iggy-hud-tips-3-90.bmp
+wait 60
+wait 60

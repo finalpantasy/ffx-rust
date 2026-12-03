@@ -10,8 +10,11 @@
 #   bytes, texture and buffer keys);
 # - tools/compare-captures.py: the hashes.txt records (target and back
 #   buffer contents, held scene inputs), with the allow file's noise; left
-#   out (and said so) when a run has none (ffx-rust.exe's captures).
+#   out (and said so, in the verdict line too) when a run has none
+#   (ffx-rust.exe's captures).
 # Scenes: bsil0000, bsil0300 (replay besaid), kami0100 (replay kami),
+# ui-menu, ui-dialogue, fx-magic, fx-overdrive (replays draw-ui-menu, draw-ui-dialogue,
+# draw-fx-magic, draw-fx-overdrive; allow files hold only what a run showed),
 # menu (replay deck), battle (replay battle), draw-field (fw-101, fw-459, besaid-101; as
 # ~/ffx-work/m4/draw-field-gate.sh). References (original code, current
 # harness pins and the cloth order): dg-<replay>-s1 (docs/drawdiff.md,
@@ -19,11 +22,15 @@
 # update counts (rerun).
 set -u
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-[ $# -ge 3 ] || { sed -n '2,19p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,22p' "$0"; exit 2; }
 scene="$1"; a="$2"; b="$3"
 case "$scene" in
     draw-field) caps=(fw-101 fw-459 besaid-101) ;;
     bsil0000 | bsil0300 | kami0100 | menu | battle) caps=("$scene") ;;
+    ui-menu) caps=(menu-main menu-items menu-esc) ;;
+    ui-dialogue) caps=(title choice) ;;
+    fx-magic) caps=(battle-magic-1 battle-magic-2 battle-magic-3) ;;
+    fx-overdrive) caps=(battle-overdrive-2 battle-overdrive-3 battle-overdrive-4 battle-overdrive-6 battle-overdrive-7) ;;
     *) echo "unknown scene $scene" >&2; exit 2 ;;
 esac
 c="${FFX_CAPTURES:-$HOME/ffx-work/m4/captures}"
@@ -68,6 +75,27 @@ if [ -n "$hashes" ]; then
 else
     echo "=== no hashes.txt in both runs (an ffx-rust capture): target and back buffer hashes not compared"
 fi
+# What an ffx-rust verdict leaves unchecked (allow/gate/rust.txt):
+# vertex buffers whose original ring is out of bounds in the hook's copy
+# (not in the capture at all), and GDraw's missing depth-stencil clears, of
+# which a capture may lack MAX_MISSING_CLEAR_DEPTH (2) a frame and no more
+oob=0
+if [ -f "$c/$b/ffx-rust.log" ]; then
+    for cap in "${caps[@]}"; do
+        "$DRAWDIFF" "$c/$a/$cap" "$c/$b/$cap" "${allows[@]}" --show-allowed --limit 1000000 > "$out/$cap.all" 2>&1
+        oob=$((oob + $(grep -cE "ring out of bounds.*\[allowed:" "$out/$cap.all")))
+        worst="$(awk '/^frame /{n=0} /missing +A#[0-9]+ clear-depth.*\[allowed:/{n++; if (n>m) m=n} END{print m+0}' "$out/$cap.all")"
+        if [ "$worst" -gt "${MAX_MISSING_CLEAR_DEPTH:-2}" ]; then
+            echo "$cap: $worst missing depth-stencil clears in a frame, more than the ${MAX_MISSING_CLEAR_DEPTH:-2} GDraw's (rust.txt)"
+            bad=1
+        fi
+    done
+fi
 rm -rf "$out"
-echo "gate $scene $a $b: $([ $bad = 0 ] && echo PASS || echo FAIL)"
+note=""
+[ -z "$hashes" ] && note="draw stream only, target and back buffer hashes not compared"
+[ "$oob" -gt 0 ] && note="${note:+$note; }$oob vertex-buffer fields not compared (the original's ring is out of bounds)"
+verdict=PASS
+[ $bad = 0 ] || verdict=FAIL
+echo "gate $scene $a $b: $verdict${note:+ ($note)}"
 exit $bad

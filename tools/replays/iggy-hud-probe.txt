@@ -1,0 +1,34 @@
+# Probe: the first F1 on ffx-rust shows the tip "Freecamera on" where the
+# original shows "Turbo x2" (iggy-hud-tips.txt). Reads the free camera
+# (g_FreeCamera 0x00ccc830, its word +0: the capture counter that
+# FreeCamera_handleInput toggles on button 0x40000, tips 0x2ed/0x2ee), its
+# time-stop byte (+0x338), the speed level (g_SpdCtrl_b4 0x00ce82b4) and
+# the encounter mode (0x00c421d8) before the first F1, 4 frames after it
+# and after the second. Not part of run-all.sh.
+load direct 1 cdsp0000 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 1500
+wait 37
+read 0x00ccc830 4
+read 0x00ce82b4 4
+shot $OUT\iggy-hud-probe-0.bmp
+key 3b 4 2
+read 0x00ccc830 4
+readp 0x00ccc830 0 0x8
+readp 0x00ccc830 0x338 4
+read 0x00ce82b4 4
+read 0x00c421d8 4
+shot $OUT\iggy-hud-probe-1.bmp
+wait 20
+readp 0x00ccc830 0 0x8
+read 0x00ce82b4 4
+shot $OUT\iggy-hud-probe-2.bmp
+key 3b 4 2
+readp 0x00ccc830 0 0x8
+read 0x00ce82b4 4
+shot $OUT\iggy-hud-probe-3.bmp
+wait 20
+readp 0x00ccc830 0 0x8
+shot $OUT\iggy-hud-probe-4.bmp
+wait 60

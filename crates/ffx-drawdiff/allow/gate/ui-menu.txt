@@ -1,0 +1,9 @@
+# allow list of the ui-menu gate (tools/replays/draw-ui-menu.txt; docs/drawdiff.md, "Scene gates").
+# Every entry was seen between the two ORIGINAL runs g-uimenu-orig / g-uimenu-orig2 (wave 19, 2026-12-02) or is the
+# deck gate's (allow/gate/menu.txt).
+[*]
+
+resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt
+resource vs=1d1e29b68503e9b0 field=vb0 cause: the animated quad's ring bytes (vb0, 48 B) differ between two original runs (animation phase; shots 1 and 2 differ by 26,000 px between the originals and 0 px original against port)
+resource vs=1d1e29b68503e9b0 field=vb3 cause: the animated quad's ring bytes (vb3, 128 B) differ between two original runs (animation phase; same shots as vb0)
+any vs=31670161ed2ed991 cause: the menu-items list's row quads: their count differs between two original runs (72 against 48 indices in one draw)

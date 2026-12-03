@@ -3013,3 +3013,52 @@ none.
 
 Screens are recognised by mean colours of fixed rectangles; a failing
 check saves its screenshot to `~/ffx-work/harness/`.
+
+### Save slot 5 stand-in (2026-12-02)
+
+The replays that start from "save slot 5" (story 1470, Thunder Plains travel
+agency) cannot find the developers' file. A user save on the same map works
+for the position-independent ones: a copy of a save whose game block starts at
+map 263 (`0x107`) with the last save sphere at map 263, entrance 2. The copy
+is byte-identical for the original and the port (never committed). To install it: make a folder with the
+sandbox's layout, `<dir>/FINAL FANTASY X/ffx_000`, `ffx_001`, ... (the
+user's saves folder, copied), put the stand-in at `<dir>/FINAL FANTASY X/ffx_005`
+(save slot 5, which the replays' `load direct 5` reads) and set
+`FFX_SAVES_FROM=<dir>` (a WSL path; Git Bash on Windows takes its own form,
+docs/harness.md "Replays on Windows"). The harness copies from there into
+each test game's sandbox, so the original and the port read the same bytes
+and the user's real saves are never touched.
+`tools/save-patch.py SRC DST --set BLOCKOFF=HEXBYTES` makes a PC-format variant
+(0x6900 bytes) and recomputes both CRCs (TkCRC, CRC-16 poly 0x1021, init
+0xffff, over 0x64b8 bytes from file `+0x40` with the word at `+0x64f4`
+zeroed; stored as a u16 at header `+0x1a` and at `+0x64f4`);
+`save-patch.py --self-check` and the unit test
+`the_crc_matches_save_patch_py` (`ffx-harness`, `saves.rs`) pin the script's
+CRC to the harness's on one synthetic buffer.
+With such a stand-in the story is 1315, not 1470, and the leader differs. The
+Ifrit summon's magic ID reads `0x130` (the port loads `magic_0304.dll`)
+where the developers' save reads `0x254` (`magic_0596`); the reason is not
+established, and `battle-ifrit-s5.txt` waits for the value the original
+gives (shots 2 to 4 show the Ifrit list entry and Ifrit's name plate, and
+two original runs and the port agree on it). Results on the stand-in
+(two runs of the original, one of the port): `battle-ifrit-s5` shots
+2 to 4 and `settings-shadow` shots 1 to 4 are 0 px apart between all runs; shot 1
+of `battle-ifrit-s5` differs by 220 px between the two original runs (rain)
+and 0 px between the first original and the port; the traces
+(`replay-compare.py --also`) have the same events.
+`event-agency` and `menu-shop` need the developers' spawn and
+leader and stay unrun on a stand-in.
+
+`battle-overdrive-s5.txt` and `draw-fx-overdrive-s5.txt` are the stand-in's
+versions of `battle-overdrive.txt` and `draw-fx-overdrive.txt`: Valefor's entry
+reads magic ID `0x94` there (the developers' save: `0x253`), the effects'
+exact-frame end timings (282 and 258 frames, which belong to the developers'
+effect files) are replaced by a wait for the ID to read `-1`, and Energy
+Blast's ID is not waited for. Two original runs and one run of the port (rc6)
+agree: 14 trace ranges with the same events, shots 1 to 9 0 px apart (shot 1:
+6 px at 1 level). These replays are save-specific: they read the stand-in's ids and need the stand-in at
+slot 5 (each says so in its first line). `event-agency`, `menu-shop`, `saves-read` and
+`saves-write` were not run on the stand-in, so their parity is open. `event-agency` and `menu-shop` stay unrun on the stand-in: from
+its spawn (map `0x107`, entrance 2) Tidus reaches the corridor door but the
+door's event never gives control back (`0x01325ba0` bit 1 stays clear for 1,500
+frames), so the walk to the plains and the counter cannot be scripted from it.

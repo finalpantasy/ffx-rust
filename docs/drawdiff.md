@@ -651,6 +651,54 @@ other values (`0x00490000`, `0x000a0000`, `0x005e0000`), so several
 ports' frames reach that stack word. Not a port bug: the junk read is
 `Ch_DrawMain`'s.
 
+### Scene gates on ffx-rust.exe (fork rc6, 2026-12-02)
+
+Every gate below ran the original (`FFX.exe`, `original` mode) and `ffx-rust.exe`
+(rc6) side by side on the same save, in a hidden-desktop job. Gates that had
+no two-original baseline got one (`-orig2`, `-o2`): what differs between two
+original runs is on the gate's allow list, and a pair is only called a pass
+when the port shows nothing else.
+
+| Gate | Result | What the allow list carries |
+|---|---|---|
+| menu (deck), bsil0000, bsil0300, battle | PASS | as before; bsil0300's 54 GDraw draws missing (rust.txt) |
+| draw-field | PASS | besaid-101's two GDraw `clear-depth` (rust.txt, `[bsil0000]`) |
+| ui-menu | PASS (draw stream only; 6 vertex-buffer fields not compared) | stale NoTexture UVs; the pause menu's 152 GDraw draws and the fullscreen triangle whose ring the hook cannot read (rust.txt) |
+| ui-dialogue | PASS (draw stream only; 66 vertex-buffer fields not compared) | the same GDraw triangles and quads; GlobalTime up to 7 ulp |
+| fx-magic | PASS (draw stream only) | CameraVec junk word, GlobalTime 1 ulp, stale NoTexture UVs |
+| kami0100, fx-overdrive (stand-in slot 5) | PASS (draw stream only) | junk words (CameraVec, LightVec, `ffxLcMatrix[3]`), stale UVs, GlobalTime |
+
+A PASS on a Rust capture is the draw stream alone: `ffx-rust.exe` writes no
+`hashes.txt`, so target and back buffer hashes are not compared, and
+`scene-gate.sh` says so in its verdict line. Where the original's ring is out
+of bounds (below), the verdict line also counts the vertex-buffer fields it
+could not compare.
+
+`rust.txt` holds only what the original's GDraw (Iggy on the game's device)
+draws and ffx-rust.exe composites from Ruffle's image (`composite.rs`): the
+fullscreen triangles' rings read "out of bounds" on the original side (the
+layer writes them, outside the hook's copy of the game's ring writes), so the
+pair cannot match by bytes. The original's bytes are not in the capture at
+all, so no run of the original can check the port's there; that the layer
+writes the ring is inferred from its place, not traced. Those vertex buffers
+(7 vertex shaders; only the scenes that draw them, `[test20]` and `[cdsp0000]`
+in `rust.txt`) are unchecked: 6 fields in ui-menu, 66 in ui-dialogue. The
+shots stand in, and they are weak evidence: 0 to 6 levels apart in ui-menu,
+and 928 and 666 px apart in ui-dialogue (the noise between two original runs
+is of that size). A vertex or position bug in those draws would show only
+there.
+
+The animated quad `vs 1d1e29b68503e9b0` varies between two original runs in
+named slots only (vb2 and vb3 in fx-overdrive, vb0 in ui-dialogue, vb0 and
+vb3 in ui-menu); the allow lists name those slots, so its other slots are
+compared, and `compare-captures.py` (which reads only `field=vb<n>`) honors
+them: `scene-gate.sh fx-overdrive g-fxod-o1 g-fxod-o2` passes both checks.
+GDraw's missing depth-stencil clears are limited to two a frame
+(`MAX_MISSING_CLEAR_DEPTH`, `scene-gate.sh` fails a rust gate above it):
+targets 16 and 17 on bsil0300 and besaid-101, 2 and 3 on the pause menu.
+`scene-gate-capture.sh rust` runs the script without its `snapshot` lines
+(ffx-rust.exe does not serve them; the `wait` before each stays).
+
 ## Noise in cdsp0000
 
 Six original captures (fw1..fw3, a and b) gave 15 pairs, each with 0

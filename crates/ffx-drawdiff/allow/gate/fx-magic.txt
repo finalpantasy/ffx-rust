@@ -1,0 +1,8 @@
+# allow list of the fx-magic gate (tools/replays/draw-fx-magic.txt; docs/drawdiff.md, "Scene gates").
+# Seen between the two ORIGINAL runs g-fxmagic-orig / g-fxmagic-orig2 (wave 19, 2026-12-02), plus the battle gate's
+# junk read (allow/gate/battle.txt: the ported Ch_DrawMain passes 0 where the original leaves 1).
+[*]
+
+constant var=SgSpec_CameraVec field=*.SgSpec_CameraVec[0].z cause: junk read, Ch_DrawMain never writes [ebp-0x2c] (the camera vector's third word); its value depends on what earlier calls left on the stack
+resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt (here the two quads of the effect frame; each original run holds other stale words)
+constant var=scene field=*.cb0.scene.GlobalTime cause: the f32 time since start rounds differently when the load took another number of updates (1 ulp between two original runs of fx-magic, 7 ulp in ui-dialogue)

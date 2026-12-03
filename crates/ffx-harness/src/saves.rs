@@ -1089,6 +1089,14 @@ mod tests {
         s
     }
 
+    /// `tools/save-patch.py --self-check` computes the same CRC for this
+    /// buffer (the script's CRC must match the harness's).
+    #[test]
+    fn the_crc_matches_save_patch_py() {
+        let b: Vec<u8> = (0..FILE_SIZE).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        assert_eq!(computed_crc(&b), Some(0x3067));
+    }
+
     #[test]
     fn the_crc_is_the_games() {
         let data: Vec<u8> = (0..0x1000u32)
