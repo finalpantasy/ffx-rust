@@ -96,6 +96,17 @@ debug GUI (pages CHR/MAP/SYS/BTL/CAM/EFF/EVENT, the event selector and the
 battle console `Ms_Gui_BattleConsoleProc`) is GS-packet based and probably
 draws nothing on PC; that is not verified.
 
+### Checked
+
+A hidden-desktop run from the title screen with both pieces on (1280x720, no
+audio, a copy of the settings folder) took Ctrl+Shift+F5 twice and F1 without
+a crash or a bad access. The run's map words at `0x0112ca90` ended as
+`0x015d 0x015c 0x0010`, where the same run with `FFX_RESTORED=none` (debug flag
+read 0, chords ignored) ended as `0x0017 0x015c 0x02b2`; the title starts the
+opening by itself in both, so the difference is the only sign so far that the
+chords acted. That a developer save or a test room loaded as intended has not
+been confirmed, and neither room has been looked at.
+
 ### Not shipped
 
 No game data is in the repository: the developer saves stay in the player's
