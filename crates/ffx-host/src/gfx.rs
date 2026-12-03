@@ -58,6 +58,14 @@ pub const FEATURE_LEVEL_11_0: u32 = 0xb000;
 const DI_NOTATTACHED: u32 = S_FALSE;
 /// The most lines the text log keeps (the counts go on).
 const LOG_LINES: usize = 50_000;
+/// `Present`s a released object stays in the layer's tables before
+/// [`Gfx::forget_released`] drops it (about 12 s at 144 flips/s).
+const FORGET_GRACE: u32 = 1800;
+/// The most objects one `Present` forgets: a map load releases about
+/// 12,400 in a few seconds, and each costs about 3 us (tables, `Com`, the
+/// heap), so what is due beyond this waits for the next `Present` and no
+/// frame carries the whole bill.
+const FORGET_BATCH: usize = 256;
 
 /// The shared slot ([`crate::exec::Shared::gfx`]): the layer once the
 /// device exists.
@@ -1057,6 +1065,17 @@ pub struct Gfx {
     /// Resources released to no reference whose arena copy is still to be
     /// given back, and the `Present` count then ([`Gfx::free_released`]).
     released: Vec<(u32, u32)>,
+    /// Every object released to no reference, oldest first, with the
+    /// `Present` count then: [`Gfx::forget_released`] drops them from the
+    /// tables once they are old enough (only when nothing keeps a recording
+    /// or a gate store, see [`Gfx::forgets`]).
+    forgettable: std::collections::VecDeque<(u32, u32)>,
+    /// How many objects [`Gfx::forget_released`] has dropped so far.
+    forgotten: u64,
+    /// `Release` and `AddRef` calls on an object the layer does not know
+    /// (forgotten, or never made): a game that releases an object twice or
+    /// keeps a pointer past its last `Release` shows here.
+    stale: u64,
     bound: Bound,
     cmds: Vec<Cmd>,
     /// `Present` calls so far.
@@ -1371,6 +1390,9 @@ impl Gfx {
             descs: HashMap::new(),
             maps: HashMap::new(),
             released: Vec::new(),
+            forgettable: std::collections::VecDeque::new(),
+            forgotten: 0,
+            stale: 0,
             bound: Bound::default(),
             cmds: Vec::new(),
             presents: 0,
@@ -1491,7 +1513,8 @@ impl Gfx {
         }
         format!(
             "resources {} views {} descs {} objects {objects} live {live} copies {} copy_bytes {} \
-             dead {} dead_bytes {} imm {} imm_bytes {} seen_bytes {seen} uncopied {} waiting {}",
+             dead {} dead_bytes {} imm {} imm_bytes {} seen_bytes {seen} uncopied {} waiting {} \
+             forgetting {} forgotten {} stale {}",
             self.resources.len(),
             self.views.len(),
             self.descs.len(),
@@ -1503,6 +1526,9 @@ impl Gfx {
             c[2].1,
             UNCOPIED.load(std::sync::atomic::Ordering::Relaxed),
             self.released.len(),
+            self.forgettable.len(),
+            self.forgotten,
+            self.stale,
         )
     }
 
@@ -2300,7 +2326,9 @@ impl Gfx {
         self.cmds.clear();
         self.region_copies.clear();
         self.presents += 1;
-        self.free_released(e);
+        let mut bound = None;
+        self.free_released(e, &mut bound);
+        self.forget_released(e, &mut bound);
         self.frame_sizes.push((0, 0, 0));
         if self
             .config
@@ -2419,6 +2447,115 @@ impl Gfx {
         Ok(())
     }
 
+    /// The ids the context holds: the resources behind its bound views, its
+    /// bound buffers, and its bound shaders, layout, states and samplers
+    /// (D3D11 keeps a bound object alive; the layer takes no reference, so
+    /// these must not be forgotten, and their blocks not reused, while the
+    /// game can still read them back through `*GetShader`, `OMGetBlendState`
+    /// and the like).
+    fn bound_ids(&self) -> std::collections::HashSet<u32> {
+        let b = &self.bound;
+        let views = b.vs_srv.iter().chain(&b.ps_srv).chain(&b.rtv);
+        let mut bound: std::collections::HashSet<u32> = views
+            .chain([&b.dsv])
+            .filter_map(|v| self.views.get(v).map(|v| v.resource))
+            .collect();
+        bound.extend(b.vertex.iter().chain(&b.vs_cb).chain(&b.ps_cb).map(|s| s.0));
+        bound.insert(b.index.0);
+        bound.extend([b.vs, b.ps, b.gs, b.layout, b.blend, b.depth, b.raster]);
+        bound.extend(b.vs_sampler.iter().chain(&b.ps_sampler));
+        bound
+    }
+
+    /// [`Gfx::bound_ids`], built the first time one `Present` needs it and
+    /// shared by [`Gfx::free_released`] and [`Gfx::forget_released`]: the
+    /// context does not change between them.
+    fn bound_cached<'a>(
+        &self,
+        cache: &'a mut Option<std::collections::HashSet<u32>>,
+    ) -> &'a std::collections::HashSet<u32> {
+        cache.get_or_insert_with(|| self.bound_ids())
+    }
+
+    /// Whether released objects may be dropped for good: not while the
+    /// recording or a gate store names ids across the run.
+    fn forgets(&self) -> bool {
+        self.config.no_record && self.gate.is_none()
+    }
+
+    /// Drops objects released to no reference from every table (leak
+    /// found by the soak lane: each map load left about 12,400 COM
+    /// objects, 4,100 resources, 3,000 views and 3,400 descs behind, and
+    /// 0.36 MB of the guest heap; in an A/B soak the process's private
+    /// bytes per load fell from 10.3 MB to 4.9 MB with this, so about
+    /// 4.9 MB per load is still unattributed, `docs/host.md`). The
+    /// object's table entries go, and its 16-byte block goes back to the
+    /// heap, [`FORGET_GRACE`] `Present`s after the last `Release`: the
+    /// layer has always answered calls on a released object (a game may
+    /// use a stale pointer for a frame or two, and its queued commands
+    /// name ids until the `Present`); a real D3D11 would have freed the
+    /// object at once, so a game that works there does not use one this
+    /// late. Kept: an object that holds a reference again, a bound or
+    /// mapped resource, a bound shader, layout, state or sampler (all
+    /// tried again later: the layer takes no reference for what is bound,
+    /// and a game reads bound objects back), the layer's own objects.
+    /// Never with the recording or a gate store on ([`Gfx::forgets`]).
+    fn forget_released(&mut self, e: &Exec, bound: &mut Option<std::collections::HashSet<u32>>) {
+        if self.forgettable.is_empty() {
+            return;
+        }
+        if !self.forgets() {
+            self.forgettable.clear();
+            return;
+        }
+        let now = self.presents;
+        let due = |q: &std::collections::VecDeque<(u32, u32)>| {
+            q.front()
+                .is_some_and(|&(_, at)| now.wrapping_sub(at) >= FORGET_GRACE)
+        };
+        if !due(&self.forgettable) {
+            return;
+        }
+        let own = [
+            self.device,
+            self.context,
+            self.swap_chain,
+            self.back_buffer,
+            self.factory,
+            self.adapter,
+            self.output,
+            self.dxgi_device,
+        ];
+        let mut later = Vec::new();
+        let mut handled = 0;
+        while handled < FORGET_BATCH && due(&self.forgettable) {
+            let Some((id, _)) = self.forgettable.pop_front() else {
+                break;
+            };
+            handled += 1;
+            // referenced again through a stale pointer: not released
+            if self.com.get(id).is_none_or(|o| o.refs != 0) || own.contains(&id) {
+                continue;
+            }
+            if self.maps.keys().any(|k| k.0 == id) || self.bound_cached(bound).contains(&id) {
+                later.push((id, now));
+                continue;
+            }
+            if let Some(r) = self.resources.remove(&id)
+                && r.copy != 0
+            {
+                e.release(r.copy);
+            }
+            self.views.remove(&id);
+            self.descs.remove(&id);
+            if self.com.forget(id) {
+                e.release(id);
+                self.forgotten += 1;
+            }
+        }
+        self.forgettable.extend(later);
+    }
+
     /// Gives the arena copies of released resources back to the heap
     /// (w4-heap: nothing did, and a map change left 14 MB of them there;
     /// the 512 MB heap lasted 33 map changes). Not for the recording or
@@ -2430,7 +2567,7 @@ impl Gfx {
     /// pointer into the copy); until then it waits here. The resource
     /// forgets the address, so nothing reads the block afterwards: a later
     /// `Map` of the stale object takes a new copy.
-    fn free_released(&mut self, e: &Exec) {
+    fn free_released(&mut self, e: &Exec, bound: &mut Option<std::collections::HashSet<u32>>) {
         if self.released.is_empty() {
             return;
         }
@@ -2438,14 +2575,6 @@ impl Gfx {
             self.released.clear();
             return;
         }
-        let b = &self.bound;
-        let views = b.vs_srv.iter().chain(&b.ps_srv).chain(&b.rtv);
-        let mut bound: std::collections::HashSet<u32> = views
-            .chain([&b.dsv])
-            .filter_map(|v| self.views.get(v).map(|v| v.resource))
-            .collect();
-        bound.extend(b.vertex.iter().chain(&b.vs_cb).chain(&b.ps_cb).map(|s| s.0));
-        bound.insert(b.index.0);
         let now = self.presents;
         let mut waiting = Vec::new();
         for (id, at) in std::mem::take(&mut self.released) {
@@ -2453,41 +2582,75 @@ impl Gfx {
             if self.com.get(id).is_none_or(|o| o.refs != 0) {
                 continue;
             }
-            let Some(r) = self
+            if !self
                 .resources
-                .get_mut(&id)
-                .filter(|r| r.copy != 0 || !r.seen.is_empty())
-            else {
+                .get(&id)
+                .is_some_and(|r| r.copy != 0 || !r.seen.is_empty())
+            {
                 continue;
-            };
+            }
             if now.wrapping_sub(at) < 2
-                || bound.contains(&id)
                 || self.maps.keys().any(|k| k.0 == id)
+                || self.bound_cached(bound).contains(&id)
             {
                 waiting.push((id, at));
                 continue;
             }
-            if r.copy != 0 {
-                e.release(std::mem::take(&mut r.copy));
+            if let Some(r) = self.resources.get_mut(&id) {
+                if r.copy != 0 {
+                    e.release(std::mem::take(&mut r.copy));
+                }
+                r.seen = Vec::new();
             }
-            r.seen = Vec::new();
         }
         self.released = waiting;
+    }
+
+    /// A `Release` or `AddRef` on an object the layer does not know: counted
+    /// (the harness's `heap` line, `stale`), named once in `unhandled`, and
+    /// answered 0.
+    fn stale_call(&mut self, method: &str) -> u32 {
+        if self.stale == 0 {
+            self.unhandled.insert(format!(
+                "IUnknown::{method} on a forgotten or unknown object"
+            ));
+        }
+        self.stale += 1;
+        0
+    }
+
+    /// `IUnknown::AddRef`: the new count, 0 for an unknown object.
+    fn add_ref(&mut self, this: u32) -> u32 {
+        match self.com.add_ref(this) {
+            0 => self.stale_call("AddRef"),
+            n => n,
+        }
     }
 
     /// `IUnknown::Release`: the new count; at 0 the back end's object goes,
     /// a view lets go of its resource, and the stream says so.
     fn release(&mut self, this: u32) -> u32 {
+        if self.com.get(this).is_none() {
+            // forgotten ([`Gfx::forget_released`]) or never made
+            return self.stale_call("Release");
+        }
         let n = self.com.release(this);
         if n == 0 {
             self.backend.release(this);
             self.split_released(this);
             crate::input::release(this);
             self.released.push((this, self.presents));
+            let forgets = self.forgets();
+            if forgets {
+                self.forgettable.push_back((this, self.presents));
+            }
             if let Some(v) = self.views.get(&this) {
                 let r = v.resource;
                 if self.com.release(r) == 0 {
                     self.released.push((r, self.presents));
+                    if forgets {
+                        self.forgettable.push_back((r, self.presents));
+                    }
                 }
             }
             if self.resources.contains_key(&this)
@@ -2521,7 +2684,7 @@ impl Gfx {
         let hr = match (iface, name) {
             ("IUnknown", "QueryInterface") => self.query_interface(e, this, class, a[1], a[2]),
             // (`method` runs these two itself: `Route`)
-            ("IUnknown", "AddRef") => self.com.add_ref(this),
+            ("IUnknown", "AddRef") => self.add_ref(this),
             ("IUnknown", "Release") => self.release(this),
             // ID3D11DeviceChild
             ("ID3D11DeviceChild", "GetDevice") => {
@@ -3273,7 +3436,7 @@ pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
     let mut padded = [0u32; 12];
     let a = padded_words(&mut padded, &args.stack);
     let r = match route {
-        Route::AddRef => Some(g.com.add_ref(a[0])),
+        Route::AddRef => Some(g.add_ref(a[0])),
         Route::Release => Some(g.release(a[0])),
         Route::Context(c) => g.context_call(e, c, name, a),
         _ => g.call(e, class, iface, name, a),
@@ -3408,7 +3571,7 @@ pub(crate) fn direct(e: &Exec, index: usize, stack: &[u32]) -> Ret {
     let mut padded = [0u32; 12];
     let a = padded_words(&mut padded, stack);
     let r = match d.route {
-        Route::AddRef => Some(g.com.add_ref(a[0])),
+        Route::AddRef => Some(g.add_ref(a[0])),
         Route::Release => Some(g.release(a[0])),
         Route::Context(c) => g.context_call(e, c, d.name, a),
         _ => {
@@ -4143,11 +4306,328 @@ mod tests {
             // released: the copy and the bytes go
             assert_eq!(g.release(fixed), 0);
             g.presents += 2;
-            g.free_released(&e);
+            g.free_released(&e, &mut None);
             let r = &g.resources[&fixed];
             assert_eq!((r.copy, r.seen.len()), (0, 0));
             assert_eq!(e.alloc(SIZE), p);
         }
+    }
+
+    /// Leak fix (2026-12-02): a released object is dropped from every table
+    /// and its block goes back to the heap, [`FORGET_GRACE`] presents after
+    /// its last `Release`; not while it is bound or mapped, or holds a
+    /// reference again, and never with the recording or a gate store on
+    /// (they name ids across the run). Needs `FFX_GAME_DIR`.
+    #[test]
+    fn a_released_object_is_forgotten_after_the_grace_period() {
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        // (no_record, gate): only the first forgets
+        for (no_record, gate) in [(true, false), (false, false), (true, true)] {
+            let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+            let config = Config {
+                backend: Choice::Null,
+                no_record,
+                gate,
+                ..Config::default()
+            };
+            let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+            let forgets = no_record && !gate;
+            let at = e.alloc(64);
+            let make = |g: &mut Gfx| -> u32 {
+                e.mem().write(at, [256u32, 2, 1, 0x1_0000, 0, 0]);
+                assert_eq!(g.create_buffer(&e, &[g.device, at, 0, at + 32]), S_OK);
+                e.mem().read(at + 32)
+            };
+            let free = || e.shared().heap.lock().unwrap().stats().3;
+            let (gone, bound, kept, again) =
+                (make(&mut g), make(&mut g), make(&mut g), make(&mut g));
+            let live = g.com.counts().0;
+            let before = free();
+            g.bound.vertex[0] = (bound, 16, 0);
+            for id in [gone, bound, again] {
+                assert_eq!(g.release(id), 0);
+            }
+            assert_eq!(g.forgettable.len(), if forgets { 3 } else { 0 });
+            // not yet: the tables still name it (a stale pointer works)
+            g.presents += FORGET_GRACE - 1;
+            g.forget_released(&e, &mut None);
+            assert!(g.resources.contains_key(&gone) && g.com.get(gone).is_some());
+            // the game takes a reference again through a stale pointer
+            g.com.add_ref(again);
+            g.presents += 1;
+            g.forget_released(&e, &mut None);
+            if !forgets {
+                // recording or gate: everything stays, nothing is queued
+                assert!(g.resources.contains_key(&gone) && g.com.get(gone).is_some());
+                assert_eq!((g.com.counts().0, g.forgotten), (live, 0));
+                continue;
+            }
+            assert!(!g.resources.contains_key(&gone));
+            assert!(g.com.get(gone).is_none());
+            assert_eq!(g.com.counts().0, live - 1);
+            assert!(free() >= before, "the block is the heap's again");
+            // bound: kept, tried again; a live or re-referenced one: kept
+            assert!(g.resources.contains_key(&bound) && g.com.get(bound).is_some());
+            assert!(g.resources.contains_key(&again) && g.com.get(again).is_some());
+            assert!(g.resources.contains_key(&kept));
+            assert_eq!(g.forgotten, 1);
+            assert_eq!(g.forgettable.len(), 1, "the bound one waits");
+            // unbound: it goes one grace period later
+            g.bound.vertex[0] = (0, 0, 0);
+            g.presents += FORGET_GRACE;
+            g.forget_released(&e, &mut None);
+            assert!(!g.resources.contains_key(&bound) && g.com.get(bound).is_none());
+            assert!(g.forgettable.is_empty());
+            // a stale Release or AddRef of a forgotten object: no panic, 0
+            assert_eq!(g.release(gone), 0);
+            assert_eq!(g.com.add_ref(gone), 0);
+            assert!(g.forgettable.is_empty());
+            // the heap hands the block out again: a new object under the
+            // old id is a new object, not the forgotten one
+            let mut seen = false;
+            for _ in 0..64 {
+                let id = make(&mut g);
+                seen |= id == gone || id == bound;
+                if seen {
+                    assert_eq!(g.com.get(id).map(|o| o.refs), Some(1));
+                    assert!(g.resources.contains_key(&id));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Leak fix, review round: the paths the buffer test leaves out. A view
+    /// released before its resource (the resource goes with the view's
+    /// reference), a mapped resource (waits until unmapped), a bound state
+    /// or sampler id (waits until unbound, so its id is not reused under a
+    /// game that can still read it back), the id of a forgotten state
+    /// reused by a new object, and the count of calls on forgotten
+    /// objects. Needs `FFX_GAME_DIR`.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one scenario a path
+    fn a_released_view_a_mapped_resource_and_a_bound_state_are_forgotten_late() {
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+        let config = Config {
+            backend: Choice::Null,
+            no_record: true,
+            ..Config::default()
+        };
+        let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+        let at = e.alloc(64);
+        let state_desc = e.alloc(264);
+        e.mem().write_bytes(state_desc, &[0u8; 264]);
+        let make = |g: &mut Gfx| -> u32 {
+            e.mem().write(at, [256u32, 2, 1, 0x1_0000, 0, 0]);
+            assert_eq!(g.create_buffer(&e, &[g.device, at, 0, at + 32]), S_OK);
+            e.mem().read(at + 32)
+        };
+        let make_view = |g: &mut Gfx, r: u32| -> u32 {
+            assert_eq!(
+                g.create_view(&e, class::SRV, &[g.device, r, 0, at + 36]),
+                S_OK
+            );
+            e.mem().read(at + 36)
+        };
+        let make_state = |g: &mut Gfx| -> u32 {
+            assert_eq!(
+                g.create_state(&e, StateKind::Blend, &[g.device, state_desc, at + 40]),
+                S_OK
+            );
+            e.mem().read(at + 40)
+        };
+        let gone = |g: &Gfx, id: u32| {
+            !g.resources.contains_key(&id)
+                && !g.views.contains_key(&id)
+                && !g.descs.contains_key(&id)
+                && g.com.get(id).is_none()
+        };
+
+        // view path: the game releases the resource first, then the view;
+        // the resource lives on through the view's reference
+        let (res, other) = (make(&mut g), make(&mut g));
+        let view = make_view(&mut g, res);
+        assert_eq!(g.release(res), 1);
+        assert_eq!(g.release(view), 0);
+        // the view's last Release took the resource's last reference
+        assert_eq!(g.com.get(res).map(|o| o.refs), Some(0));
+        assert!(g.forgettable.iter().any(|&(id, _)| id == view));
+        assert!(g.forgettable.iter().any(|&(id, _)| id == res));
+        g.presents += FORGET_GRACE - 1;
+        g.forget_released(&e, &mut None);
+        assert!(!gone(&g, view) && !gone(&g, res));
+        g.presents += 1;
+        g.forget_released(&e, &mut None);
+        assert!(
+            gone(&g, view) && gone(&g, res),
+            "view and resource go together"
+        );
+        assert!(g.forgettable.is_empty());
+        // a view that still holds its resource keeps it, whatever the game
+        // released
+        let view2 = make_view(&mut g, other);
+        assert_eq!(g.release(other), 1);
+        g.presents += FORGET_GRACE;
+        g.forget_released(&e, &mut None);
+        assert!(g.resources.contains_key(&other) && g.com.get(view2).is_some());
+
+        // mapped: waits while mapped, goes once unmapped
+        let mapped = make(&mut g);
+        assert_eq!(g.map(&e, &[g.context, mapped, 0, 4, 0, at + 44]), S_OK);
+        assert!(g.maps.keys().any(|k| k.0 == mapped));
+        assert_eq!(g.release(mapped), 0);
+        g.presents += FORGET_GRACE;
+        g.forget_released(&e, &mut None);
+        assert!(g.resources.contains_key(&mapped) && g.com.get(mapped).is_some());
+        assert_eq!(g.forgettable.len(), 1, "the mapped one waits");
+        g.unmap(&e, &[g.context, mapped, 0]);
+        g.presents += FORGET_GRACE;
+        g.forget_released(&e, &mut None);
+        assert!(gone(&g, mapped));
+
+        // a bound state and a bound sampler id: kept while bound
+        let state = make_state(&mut g);
+        g.bound.blend = state;
+        let sampler_like = make_state(&mut g);
+        g.bound.ps_sampler[3] = sampler_like;
+        assert_eq!(g.release(state), 0);
+        assert_eq!(g.release(sampler_like), 0);
+        g.presents += FORGET_GRACE;
+        g.forget_released(&e, &mut None);
+        assert!(g.descs.contains_key(&state) && g.com.get(state).is_some());
+        assert!(g.descs.contains_key(&sampler_like) && g.com.get(sampler_like).is_some());
+        g.bound.blend = 0;
+        g.bound.ps_sampler[3] = 0;
+        g.presents += FORGET_GRACE;
+        g.forget_released(&e, &mut None);
+        assert!(gone(&g, state) && gone(&g, sampler_like));
+
+        // calls on forgotten ids: 0, counted, named once
+        assert_eq!(g.stale, 0);
+        assert_eq!(g.release(state), 0);
+        assert_eq!(g.add_ref(state), 0);
+        assert_eq!(g.stale, 2);
+        assert_eq!(
+            g.unhandled
+                .iter()
+                .filter(|n| n.contains("forgotten or unknown"))
+                .count(),
+            1
+        );
+
+        // the block goes back to the heap: a new object under the id of a
+        // forgotten state is a buffer, with none of the state's entries
+        let mut seen = false;
+        for _ in 0..64 {
+            let id = make(&mut g);
+            if id == state || id == sampler_like {
+                assert_eq!(g.com.get(id).map(|o| o.refs), Some(1));
+                assert!(g.resources.contains_key(&id));
+                assert!(!g.descs.contains_key(&id), "no stale state description");
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "the heap reused a forgotten state's block");
+
+        // a backlog goes FORGET_BATCH a Present
+        let backlog: Vec<u32> = (0..FORGET_BATCH * 2 + 10).map(|_| make(&mut g)).collect();
+        let before = g.forgotten;
+        for &id in &backlog {
+            assert_eq!(g.release(id), 0);
+        }
+        g.presents += FORGET_GRACE;
+        g.forget_released(&e, &mut None);
+        assert_eq!(g.forgotten - before, FORGET_BATCH as u64);
+        g.forget_released(&e, &mut None);
+        assert_eq!(g.forgotten - before, 2 * FORGET_BATCH as u64);
+        g.forget_released(&e, &mut None);
+        assert_eq!(g.forgotten - before, backlog.len() as u64);
+        assert!(g.forgettable.is_empty());
+    }
+
+    /// Cost of the per-`Present` housekeeping with a steady stream of
+    /// releases (a loading map releases about 12,400 objects over a few
+    /// seconds): `cargo test ... -- --ignored --nocapture`. Needs
+    /// `FFX_GAME_DIR`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn forget_and_free_released_cost_per_present() {
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+        let config = Config {
+            backend: Choice::Null,
+            no_record: true,
+            ..Config::default()
+        };
+        let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+        let at = e.alloc(64);
+        let mut worst = std::time::Duration::ZERO;
+        let mut total = std::time::Duration::ZERO;
+        let frames = 3_000u32;
+        for _ in 0..frames {
+            // 100 objects a frame, as a loading map does at its busiest
+            for _ in 0..100 {
+                e.mem().write(at, [256u32, 2, 1, 0x1_0000, 0, 0]);
+                assert_eq!(g.create_buffer(&e, &[g.device, at, 0, at + 32]), S_OK);
+                let id: u32 = e.mem().read(at + 32);
+                assert_eq!(g.release(id), 0);
+            }
+            g.presents += 1;
+            let t = std::time::Instant::now();
+            let mut bound = None;
+            g.free_released(&e, &mut bound);
+            g.forget_released(&e, &mut bound);
+            let d = t.elapsed();
+            total += d;
+            worst = worst.max(d);
+        }
+        eprintln!(
+            "housekeeping per Present over {frames} frames, 100 releases each: mean {:?}, worst {:?}; forgotten {}, queued {}",
+            total / frames,
+            worst,
+            g.forgotten,
+            g.forgettable.len()
+        );
+        // a whole map load at once: 12,400 releases come due together
+        let ids: Vec<u32> = (0..12_400)
+            .map(|_| {
+                e.mem().write(at, [256u32, 2, 1, 0x1_0000, 0, 0]);
+                assert_eq!(g.create_buffer(&e, &[g.device, at, 0, at + 32]), S_OK);
+                let id: u32 = e.mem().read(at + 32);
+                assert_eq!(g.release(id), 0);
+                id
+            })
+            .collect();
+        g.presents += FORGET_GRACE * 2;
+        let (mut worst, mut n) = (std::time::Duration::ZERO, 0u32);
+        let queued = g.forgettable.len();
+        let total_start = std::time::Instant::now();
+        while !g.forgettable.is_empty() {
+            let t = std::time::Instant::now();
+            g.forget_released(&e, &mut None);
+            worst = worst.max(t.elapsed());
+            n += 1;
+        }
+        eprintln!(
+            "burst of {} ({queued} queued): {n} Presents, worst {:?}, all in {:?}",
+            ids.len(),
+            worst,
+            total_start.elapsed()
+        );
     }
 
     /// w4-heap (2026-11-30): a released resource's copy goes back to the
@@ -4185,7 +4665,7 @@ mod tests {
         // a `Present`, as far as the copies go
         let present = |g: &mut Gfx| {
             g.presents += 1;
-            g.free_released(&e);
+            g.free_released(&e, &mut None);
         };
         let free = || e.shared().heap.lock().unwrap().stats().3;
         let (ring, other, cb) = (make(&mut g, 1), make(&mut g, 1), make(&mut g, 4));

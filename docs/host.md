@@ -995,8 +995,46 @@ interfaces a class's vtable declares (its chain) and `IDXGIDevice` for
 the device, by the IIDs in the same file; `ID3D11Debug` and
 `ID3D11InfoQueue` (the game asks for both, `0x00b31450`/`0x00b31460`) get
 `E_NOINTERFACE`, as a device created without the debug flag answers.
-`AddRef`/`Release` count; a released block is never reused, so a stale
-pointer still names its object in the log.
+`AddRef`/`Release` count. A released object stays in the tables, and its
+block is not reused, so a stale pointer still names its object (in the
+log, and for a frame or two of the game's own use). Without the recording
+and a gate store (`Config::no_record`, no `gate`) the layer drops it 1,800
+`Present`s after its last `Release` (`Gfx::forget_released`, at most 256 an
+update: its resource, view and description entries, its `Com` entry, its
+arena copy and its 16-byte block go back; a bound or mapped resource, and a
+bound shader, layout, state or sampler, waits, because the layer takes no
+reference for what is bound and a game can read it back; an object that
+holds a reference again stays). Before that, every map load left about
+12,400 objects, 4,100 resources, 3,000 views and 3,400 descriptions in the
+tables and 0.36 MB of the guest heap. That is the D3D11 tables' share of
+the host's growth, not all of it. In a soak A/B (4K, Vulkan, a `loadsave`
+every 30 s from four saves in the same order on both builds, the 14 loads
+after the first 130 s) the process's private bytes grew by about 10.3 MB a
+load before and about 4.9 MB a load after (a straight-line fit of the 10 s
+samples: 10.4 and 5.0), and the guest heap's growth fell from about 0.77 MB
+to under 2 KB a minute. The other 4.9 MB a load is not attributed. A
+`VirtualQueryEx` diff of a 450 s run on the fixed build (private committed
+pages every 45 s) puts the growth after warm-up in large read-write private
+allocations, not 16-byte blocks: 35 new allocations of 0.3 to 26 MB (174 MB)
+and 19 grown ones (38 MB) between 130 s and 445 s. It cannot tell the guest
+arena from the host's own allocations. The arena has no unmap and
+`VirtualFree` answers 1 without freeing anything (`imports.rs`), so guest
+`VirtualAlloc` regions are a suspect; nothing here shows they are the
+cause. A harness line that counts the arena's regions and bytes is the next
+step. The soak runs do not show the frame pacing unchanged either way: two
+A/B pairs run on a busy machine moved with their place in the run order
+(30 to 120 flips per second for one build, `update_ms` moving with
+`flip_ms`, long `CdReadSync` stalls), and an earlier pair read 125 flips per
+second before and 107 after. What was measured is the work itself
+(`forget_and_free_released_cost_per_present` in `gfx.rs`, `--ignored`): about
+2.5 us for each forgotten object, no cost while the queue is empty, a mean
+of 0.27 ms a `Present` at a steady 100 releases a frame, and at most 256
+objects (about 1.3 ms) in one `Present` when a backlog of 192,000 came due
+at once. The harness's `heap` line counts `forgetting`, `forgotten` and
+`stale` (a `Release` or `AddRef` on an object the layer no longer knows,
+also named once in `gfx unhandled`). A call on a forgotten handle answers 0
+(`Release`, `AddRef`) or the method's default; a real D3D11 would have freed the object at the
+last `Release`.
 
 **The layer.** Every method reads its arguments out of the arena,
 keeps what the API would know (resource and view descriptions, the
