@@ -1,6 +1,6 @@
-# Battle kit, random-encounter variant. KNOWN OPEN: on the saves tried the first
-# command window never takes Attack (docs/harness.md, "Known open"); the proof is
-# battlekit-field-battle.txt. Load a field save, wait
+# Battle kit, random-encounter variant. Use a save whose walk stays on a map
+# with random encounters: `encounter` fails when the walk leaves the map
+# (docs/harness.md, "Known open"). Load a field save, wait
 # for the player's control, walk until a random battle starts, win it with
 # the auto driver, wait for the field again. In-process (`ffx-rust --replay`);
 # tools/battlekit/run.py fills {SAVE} (a slot of the copied saves) and {CMDS}

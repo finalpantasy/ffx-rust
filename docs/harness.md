@@ -2796,13 +2796,26 @@ The proof replay starts its battle with `battle 10 0 8` (a memory poke, so
 it does not exercise the encounter table). `tools/replays/battlekit-encounter.txt`
 uses `encounter` instead.
 
-Known open: after `encounter` on the saves tried, the first command window
-(actor 3) is open (state 4, control on, step `SCROLL_DONE`, Circle reaches
-the menu pad word) but `TOBtlGetMainPad`'s `TOCheckBtlCommandUse(3, 0x3000)`
-returns negative, so `TOBtlSetNextAction` never runs and `autobattle` ends
-`giveup` or `timeout`. The same kit wins the poked battle. Cause not found
-(candidates: `MsChrUnableToAct` or the command bit for that actor, a pending
-action record at `0x0112ac70`).
+`encounter` fails with `left map A (for B)` when the walk crosses into
+another map (a jump request or a new map number) before a battle: a battle
+there is the next map's event, not an encounter of this one. On the
+save slot 1 tried here (map 389) the walk reaches map 367 after about 1260
+updates and starts its scripted fight (battle 86/0/0, the boss at 1000 HP);
+Attack works in it (`TOCheckBtlCommandUse`'s inputs for both characters:
+HP above 0, `+0xdd4` 1, `+0xdcd` and `+0x6d8` 0, Attack's command bit
+clear, extra MP `0x0133f106` 0), but one Attack a turn takes it down by
+about 17 HP, so `autobattle` times out. Start `encounter` from a save
+whose walk stays on a map with random encounters.
+
+The kit logs each command window with its character's
+`TOCheckBtlCommandUse` inputs and the HP of every actor in the battle
+(`battlekit: window ...`, and `battlekit: stuck ...` when Circle does
+nothing), so a command the game refuses shows which check refused it.
+
+Known open: the earlier report of `TOCheckBtlCommandUse(3, 0x3000)` turning
+Attack down after `encounter` came from a save not recorded; it is likely
+the same case (a scripted fight on the next map, where events turn
+commands off with `MsSetCommandUse`), not confirmed.
 
 ## Tests
 

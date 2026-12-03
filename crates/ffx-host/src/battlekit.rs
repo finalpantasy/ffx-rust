@@ -70,6 +70,11 @@ const RECORD_IDS: u32 = 0x20;
 const RECORD_CURSOR: u32 = 0x42;
 const RECORD_COUNT: u32 = 0x44;
 const MAX_IDS: u32 = 128;
+/// `0x011334d4`: the actors' table (`MsGetChr`), `0xf90` bytes each.
+const CHR_TOP: u32 = 0x0113_34d4;
+const ACTOR_SIZE: u32 = 0xf90;
+/// The extra MP `TOCheckBtlCommandUse` hands `MsCheckUseCommand`.
+const EXTRA_MP: u32 = 0x0133_f106;
 /// `g_KernelCommand` (command.bin's table) and the save config's kana bit
 /// (`g_SaveMenu` `0x0113079c`, bit 3), which picks the name's variant.
 const KERNEL_COMMAND: u32 = 0x0112_a92c;
@@ -195,6 +200,70 @@ pub struct State {
     /// Their names, where the game has one (commands, `id >> 12 == 3`);
     /// empty strings elsewhere. As long as `ids`.
     pub names: Vec<String>,
+    /// What `TOCheckBtlCommandUse` reads for the window's character.
+    pub check: Check,
+}
+
+/// The inputs of `TOCheckBtlCommandUse(g_BtlWindowChr, Attack)`: its actor's
+/// `MsChrUnableToAct` bytes, command-bit word and MP, and the extra MP.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Check {
+    pub actor: u32,
+    pub hp: i32,
+    pub mp: i32,
+    pub in_battle: u8,
+    pub dcd: u8,
+    pub d8: u8,
+    pub bits: u16,
+    pub extra: u16,
+    /// Every actor in the battle (`+0xdd4` set): its index and HP.
+    pub hps: Vec<(u8, i32)>,
+}
+
+impl Check {
+    fn read(mem: &impl Peek, chr: i16) -> Self {
+        let mut c = Self {
+            extra: mem.u16(EXTRA_MP),
+            ..Self::default()
+        };
+        if !(0..0x1f).contains(&chr) {
+            return c;
+        }
+        let top = mem.u32(CHR_TOP);
+        if top == 0 {
+            return c;
+        }
+        for i in 0..0x1f_u8 {
+            let b = top.wrapping_add(u32::from(i) * ACTOR_SIZE);
+            if mem.u8(b + 0xdd4) != 0 {
+                c.hps.push((i, mem.u32(b + 0x5d0).cast_signed()));
+            }
+        }
+        let a = top.wrapping_add(u32::from(chr.cast_unsigned()) * ACTOR_SIZE);
+        c.actor = a;
+        c.hp = mem.u32(a + 0x5d0).cast_signed();
+        c.mp = mem.u32(a + 0x5d4).cast_signed();
+        c.in_battle = mem.u8(a + 0xdd4);
+        c.dcd = mem.u8(a + 0xdcd);
+        c.d8 = mem.u8(a + 0x6d8);
+        c.bits = mem.u16(a + 0x690);
+        c
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "actor {:#x} hp {} mp {} dd4 {} dcd {} 6d8 {} bits690 {:#06x} extra {} hps {:?}",
+            self.actor,
+            self.hp,
+            self.mp,
+            self.in_battle,
+            self.dcd,
+            self.d8,
+            self.bits,
+            self.extra,
+            self.hps
+        )
+    }
 }
 
 impl State {
@@ -230,9 +299,13 @@ impl State {
             cursor: 0,
             ids: Vec::new(),
             names: Vec::new(),
+            check: Check::default(),
         };
         let fmv = mem.u32(FMV_MANAGER);
         s.movie = fmv != 0 && mem.u8(fmv.wrapping_add(FMV_PLAYING)) != 0;
+        if s.window != 0 && depth >= 0 {
+            s.check = Check::read(mem, s.window_chr);
+        }
         if depth >= 0 {
             let record = WINDOW_RECORDS + u32::from(depth.min(7).cast_unsigned()) * RECORD_SIZE;
             s.kind = mem.u8(record + RECORD_KIND);
@@ -963,7 +1036,7 @@ impl AutoBattle {
                 self.last_cursor = None;
             }
             crate::log::note(&format!(
-                "battlekit: window {:#x} chr {} depth {} kind {} cursor {} of {} at {} (phase {})",
+                "battlekit: window {:#x} chr {} depth {} kind {} cursor {} of {} at {} (phase {}) {}",
                 s.window,
                 s.window_chr,
                 s.depth,
@@ -971,7 +1044,8 @@ impl AutoBattle {
                 s.cursor,
                 s.ids.len(),
                 s.frame,
-                s.phase
+                s.phase,
+                s.check.line()
             ));
             self.shape = shape;
             self.shape_since = s.frame;
@@ -1049,6 +1123,12 @@ impl AutoBattle {
             // Circle does nothing here (no MP, a disabled entry): give the
             // plan up for this turn and back out to Attack
             self.confirms_here = 0;
+            crate::log::note(&format!(
+                "battlekit: stuck at {} chr {} {}",
+                s.frame,
+                s.window_chr,
+                s.check.line()
+            ));
             if !self.fell_back {
                 self.fell_back = true;
                 self.fallbacks += 1;
@@ -1119,13 +1199,23 @@ impl Walker {
     }
 
     /// The pad for this frame, or the end: `Ok(Some(line))` when a battle
-    /// started, `Err` when the limit passed.
+    /// started, `Err` when the limit passed or the walk left the map.
     ///
     /// # Errors
-    /// When no battle started in time.
+    /// When no battle started in time, or the walk crossed into another
+    /// map: a battle there is the next map's event (a boss, a scripted
+    /// fight), not an encounter of this one.
     pub fn step(&mut self, s: &State) -> Result<(u32, Option<String>), String> {
         let first = *self.first.get_or_insert(s.frame);
         let map0 = *self.map0.get_or_insert(s.map);
+        if s.jump || s.map != map0 {
+            return Err(format!(
+                "left map {map0} (for {}) after {} updates, walked {}: start from a save away from the exits",
+                s.map,
+                s.frame - first,
+                self.moved
+            ));
+        }
         if s.phase != 0 || s.requested {
             return Ok((
                 0,
@@ -1996,6 +2086,39 @@ mod tests {
         assert!(
             line.starts_with("battlekit: encounter battle=34/0/2 frames=13 moved=12 map=67>67"),
             "{line}"
+        );
+        // a walk into the next map: its battle is that map's event
+        let mut w = Walker::new(1000, 3);
+        let _ = w.step(&field(0));
+        let jump = frame_state(
+            5,
+            State {
+                map: 67,
+                jump: true,
+                control: true,
+                ..State::default()
+            },
+        );
+        assert!(
+            w.step(&jump)
+                .unwrap_err()
+                .starts_with("left map 67 (for 67)")
+        );
+        let mut w = Walker::new(1000, 3);
+        let _ = w.step(&field(0));
+        let next = frame_state(
+            6,
+            State {
+                map: 68,
+                phase: 4,
+                battle: (86, 0, 0),
+                ..State::default()
+            },
+        );
+        assert!(
+            w.step(&next)
+                .unwrap_err()
+                .starts_with("left map 67 (for 68)")
         );
         // the limit
         let mut w = Walker::new(10, 3);
