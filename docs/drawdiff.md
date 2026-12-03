@@ -663,20 +663,39 @@ when the port shows nothing else.
 |---|---|---|
 | menu (deck), bsil0000, bsil0300, battle | PASS | as before; bsil0300's 54 GDraw draws missing (rust.txt) |
 | draw-field | PASS | besaid-101's two GDraw `clear-depth` (rust.txt, `[bsil0000]`) |
-| ui-menu | PASS | stale NoTexture UVs; the pause menu's 152 GDraw draws and the fullscreen triangle whose ring the hook cannot read (rust.txt) |
-| ui-dialogue | PASS | the same GDraw triangles; GlobalTime up to 7 ulp |
-| fx-magic | PASS | CameraVec junk word, GlobalTime 1 ulp, stale NoTexture UVs |
-| kami0100, fx-overdrive (stand-in slot 5) | PASS | junk words (CameraVec, LightVec, `ffxLcMatrix[3]`), stale UVs, GlobalTime |
+| ui-menu | PASS (draw stream only; 6 vertex-buffer fields not compared) | stale NoTexture UVs; the pause menu's 152 GDraw draws and the fullscreen triangle whose ring the hook cannot read (rust.txt) |
+| ui-dialogue | PASS (draw stream only; 66 vertex-buffer fields not compared) | the same GDraw triangles and quads; GlobalTime up to 7 ulp |
+| fx-magic | PASS (draw stream only) | CameraVec junk word, GlobalTime 1 ulp, stale NoTexture UVs |
+| kami0100, fx-overdrive (stand-in slot 5) | PASS (draw stream only) | junk words (CameraVec, LightVec, `ffxLcMatrix[3]`), stale UVs, GlobalTime |
+
+A PASS on a Rust capture is the draw stream alone: `ffx-rust.exe` writes no
+`hashes.txt`, so target and back buffer hashes are not compared, and
+`scene-gate.sh` says so in its verdict line. Where the original's ring is out
+of bounds (below), the verdict line also counts the vertex-buffer fields it
+could not compare.
 
 `rust.txt` holds only what the original's GDraw (Iggy on the game's device)
 draws and ffx-rust.exe composites from Ruffle's image (`composite.rs`): the
 fullscreen triangles' rings read "out of bounds" on the original side (the
 layer writes them, outside the hook's copy of the game's ring writes), so the
-pair cannot match by bytes. The shots agree: 0 px (ui-menu 1 and 2, fx-magic),
-at most 6 levels (the pause menu's dim layer), or the noise between two
-original runs (ui-dialogue). `fx-overdrive` between the two originals alone
-passes the draw stream but fails `compare-captures.py` on one `vs 1d1e2`
-vertex-buffer record per capture 3 and 4: that is the originals' own noise.
+pair cannot match by bytes. The original's bytes are not in the capture at
+all, so no run of the original can check the port's there; that the layer
+writes the ring is inferred from its place, not traced. Those vertex buffers
+(7 vertex shaders; only the scenes that draw them, `[test20]` and `[cdsp0000]`
+in `rust.txt`) are unchecked: 6 fields in ui-menu, 66 in ui-dialogue. The
+shots stand in, and they are weak evidence: 0 to 6 levels apart in ui-menu,
+and 928 and 666 px apart in ui-dialogue (the noise between two original runs
+is of that size). A vertex or position bug in those draws would show only
+there.
+
+The animated quad `vs 1d1e29b68503e9b0` varies between two original runs in
+named slots only (vb2 and vb3 in fx-overdrive, vb0 in ui-dialogue, vb0 and
+vb3 in ui-menu); the allow lists name those slots, so its other slots are
+compared, and `compare-captures.py` (which reads only `field=vb<n>`) honors
+them: `scene-gate.sh fx-overdrive g-fxod-o1 g-fxod-o2` passes both checks.
+GDraw's missing depth-stencil clears are limited to two a frame
+(`MAX_MISSING_CLEAR_DEPTH`, `scene-gate.sh` fails a rust gate above it):
+targets 16 and 17 on bsil0300 and besaid-101, 2 and 3 on the pause menu.
 `scene-gate-capture.sh rust` runs the script without its `snapshot` lines
 (ffx-rust.exe does not serve them; the `wait` before each stays).
 

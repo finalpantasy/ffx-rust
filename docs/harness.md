@@ -2790,7 +2790,9 @@ exact-frame end timings (282 and 258 frames, which belong to the developers'
 effect files) are replaced by a wait for the ID to read `-1`, and Energy
 Blast's ID is not waited for. Two original runs and one run of the port (rc6)
 agree: 14 trace ranges with the same events, shots 1 to 9 0 px apart (shot 1:
-6 px at 1 level). `event-agency` and `menu-shop` stay unrun on the stand-in: from
+6 px at 1 level). These replays are save-specific: they read the stand-in's ids and need the stand-in at
+slot 5 (each says so in its first line). `event-agency`, `menu-shop`, `saves-read` and
+`saves-write` were not run on the stand-in, so their parity is open. `event-agency` and `menu-shop` stay unrun on the stand-in: from
 its spawn (map `0x107`, entrance 2) Tidus reaches the corridor door but the
 door's event never gives control back (`0x01325ba0` bit 1 stays clear for 1,500
 frames), so the walk to the plains and the counter cannot be scripted from it.

@@ -1,3 +1,4 @@
+# NEEDS the stand-in save slot 5 (tools/save-patch.py, docs/harness.md "Save slot 5 stand-in"): its ids and spawn are the stand-in's, not the developers' save's.
 # battle-overdrive for the stand-in save slot 5 (docs/harness.md, "Save slot 5 stand-in"): Valefor's entry reads magic ID 0x94
 # there, not 0x253, and Energy Blast is not 0x25c; the ids are not waited for and the exact-frame end-of-effect
 # timings (which belong to the developers' 0x253/0x25c effect files) are replaced by a wait for the ID to read -1.

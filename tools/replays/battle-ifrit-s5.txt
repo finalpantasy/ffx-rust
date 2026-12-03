@@ -1,3 +1,4 @@
+# NEEDS the stand-in save slot 5 (tools/save-patch.py, docs/harness.md "Save slot 5 stand-in"): its ids and spawn are the stand-in's, not the developers' save's.
 # Another battle and summon (M4 coverage 2), battle-ifrit.txt for a stand-in
 # save slot 5 (docs/harness.md, "Save slot 5 stand-in"): the Thunder Plains
 # (battle field 34, kami00, battle map 0x412 with its rain and lightning;

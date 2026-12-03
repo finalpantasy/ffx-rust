@@ -3,5 +3,5 @@
 [*]
 
 resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt
-resource vs=1d1e29b68503e9b0 field=vb* cause: ring bytes differ between two original runs (animation phase)
+resource vs=1d1e29b68503e9b0 field=vb0 cause: the animated quad's ring bytes (vb0, 48 B) differ between two original runs (animation phase; seen at title and choice; its other slots are compared)
 constant var=scene field=*.cb0.scene.GlobalTime cause: the f32 time since start rounds differently when the load took another number of updates (1 ulp between two original runs of fx-magic, 7 ulp in ui-dialogue)

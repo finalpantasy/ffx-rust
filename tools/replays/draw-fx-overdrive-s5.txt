@@ -1,3 +1,4 @@
+# NEEDS the stand-in save slot 5 (tools/save-patch.py, docs/harness.md "Save slot 5 stand-in"): its ids and spawn are the stand-in's, not the developers' save's.
 # draw-fx-overdrive for the stand-in save slot 5, as battle-overdrive-s5.txt: Valefor's entry reads magic ID 0x94,
 # the ids of the entry's end and of Energy Blast are not waited for (the ID reads -1 at the effect's end instead).
 # Draw captures for the effects census (docs/formats/effects-draw.md): a hash

@@ -8,5 +8,6 @@ constant var=ffxLcMatrix field=*.ffxLcMatrix[3].* cause: the effect's translatio
 constant var=SgSpec_CameraVec field=*.SgSpec_CameraVec[0].z cause: junk read, Ch_DrawMain never writes [ebp-0x2c] (the camera vector's third word); its value depends on what earlier calls left on the stack
 constant var=SgSpec_LightVec field=*.SgSpec_LightVec[0].z cause: junk read, Ch_DrawMain never writes [ebp-0x3c] (the light vector's third word)
 resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt
-resource vs=1d1e29b68503e9b0 field=vb* cause: ring bytes of these quads differ between two original runs (animation phase)
+resource vs=1d1e29b68503e9b0 field=vb2 cause: the animated quad's ring bytes (vb2, 64 B) differ between two original runs (animation phase; seen at battle-overdrive-3 and -4; its other slots are compared)
+resource vs=1d1e29b68503e9b0 field=vb3 cause: the animated quad's ring bytes (vb3, 96 B) differ between two original runs (animation phase; seen at battle-overdrive-3 and -4)
 resource vs=bb9bf1c768e1480f field=vb5 cause: a 352-byte ring (battle-overdrive-2, one draw) that differs between the two original runs (o1 against o2; o2 equals the port); not traced further

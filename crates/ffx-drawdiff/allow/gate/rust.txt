@@ -16,34 +16,44 @@
 # depth-stencil clears before them, target16 R24G8 / target17 D24S8, which no
 # other draw of the scene uses).
 [bsil0300]
-missing kind=clear-depth cause: GDraw's own depth-stencil clears before the autosave prompt; ffx-rust composites Ruffle's image instead (composite.rs)
+missing kind=clear-depth cause: GDraw's own depth-stencil clears before the autosave prompt (exactly two, target16 / target17; the script's MAX_MISSING_CLEAR_DEPTH=2 fails a third); ffx-rust composites Ruffle's image instead (composite.rs)
 any vs=3ed98be438f1788c cause: GDraw's draws of the autosave prompt; ffx-rust composites Ruffle's image instead (composite.rs)
 any vs=db4c42c82f869fe7 cause: GDraw's draws of the autosave prompt; ffx-rust composites Ruffle's image instead (composite.rs)
 any vs=0259336042bd8dbd cause: GDraw's draws of the autosave prompt; ffx-rust composites Ruffle's image instead (composite.rs)
 
 # GDraw's own fullscreen triangles and quads (Plain count 3, vb0 36 B and vb1 24 B; the title's blur passes) are in the
-# original's stream with a ring the hook's copy of the game's writes does not hold ("ring out of bounds"): the layer
-# writes it, not the game. ffx-rust.exe's capture holds the bytes (the same 877cdeaf321dceda and c5bf32aa85f3a2e3 in every
-# run), so the pair cannot match by bytes (g-uimenu, g-uidlg, 2026-12-02; the shots are 0 px apart or at the noise of two
-# original runs). A pair whose original side reads "out of bounds" is not compared.
-[*]
-resource vs=b7829326eaf816e0 field=vb* cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy
-resource vs=3ff5dac09b1f15f5 field=vb* cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy
-resource vs=c9440a9e02d9dc22 field=vb* cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy
-resource vs=d881089a67e8f7d4 field=vb* cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy
-resource vs=158d4ed17f37e1bb field=vb* cause: GDraw's quad: the original's ring is outside the hook's copy
-resource vs=4be44136c2c9623b field=vb* cause: GDraw's quad: the original's ring is outside the hook's copy
-resource vs=4a736580d84a48b3 field=vb* cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy
+# original's stream with a ring the hook's copy of the game's writes does not hold (drawdiff: "ring out of bounds"): the
+# original's bytes are not in the capture at all, so these slots cannot be compared, by this gate or any other run of the
+# original (two original runs both read out of bounds). ffx-rust.exe's capture holds bytes (the same 877cdeaf321dceda and
+# c5bf32aa85f3a2e3 in every run). That the layer, not the game, writes them is inferred from the ring's place, not traced.
+# So these vertex buffers are UNCHECKED: the gate's PASS on ui-dialogue and ui-menu does not cover them, and
+# tools/scene-gate.sh counts them in its verdict. Only the two scenes that draw them are named (nine captures, five scenes
+# checked 2026-12-02: title and choice of test20, the pause menu of cdsp0000; no other scene reads out of bounds).
+# The shots stand in: 0 to 6 levels apart in ui-menu, 928 and 666 px apart in ui-dialogue (docs/drawdiff.md).
+[test20]
+resource vs=b7829326eaf816e0 field=vb0 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked)
+resource vs=b7829326eaf816e0 field=vb1 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked)
+resource vs=3ff5dac09b1f15f5 field=vb0 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked)
+resource vs=3ff5dac09b1f15f5 field=vb1 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked)
+resource vs=c9440a9e02d9dc22 field=vb0 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked)
+resource vs=c9440a9e02d9dc22 field=vb1 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked)
+resource vs=d881089a67e8f7d4 field=vb0 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked)
+resource vs=d881089a67e8f7d4 field=vb1 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked)
+resource vs=158d4ed17f37e1bb field=vb* cause: GDraw's quad: the original's ring is outside the hook's copy (unchecked)
+resource vs=4be44136c2c9623b field=vb* cause: GDraw's quad: the original's ring is outside the hook's copy (unchecked)
+resource vs=4a736580d84a48b3 field=vb* cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked)
 
 # The pause menu (Esc over the field; Flash, drawn by Iggy in the original, composited from Ruffle's image in ffx-rust.exe,
 # crates/ffx-host/src/gfx/composite.rs): 152 of the original's 155 draws are GDraw's (the vertex shaders below and two
 # depth-stencil clears); the shots differ by at most 6 levels (the Flash dim layer). Same cause as [bsil0300].
 # The besaid-101 capture of draw-field (scene bsil0000) holds the same two clears.
 [cdsp0000]
-missing kind=clear-depth cause: GDraw's own depth-stencil clears; ffx-rust composites Ruffle's image instead (composite.rs)
+resource vs=b7829326eaf816e0 field=vb0 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked, as [test20])
+resource vs=b7829326eaf816e0 field=vb1 cause: GDraw's fullscreen triangle: the original's ring is outside the hook's copy (unchecked, as [test20])
+missing kind=clear-depth cause: GDraw's own depth-stencil clears (exactly two: targets 2 and 3 of menu-esc; tools/scene-gate.sh fails a rust gate with more than MAX_MISSING_CLEAR_DEPTH=2 in a capture); ffx-rust composites Ruffle's image instead (composite.rs)
 any vs=3ed98be438f1788c cause: GDraw's draws of the pause menu; ffx-rust composites Ruffle's image instead (composite.rs)
 any vs=db4c42c82f869fe7 cause: GDraw's draws of the pause menu; ffx-rust composites Ruffle's image instead (composite.rs)
 any vs=0259336042bd8dbd cause: GDraw's draws of the pause menu; ffx-rust composites Ruffle's image instead (composite.rs)
 
 [bsil0000]
-missing kind=clear-depth cause: GDraw's own depth-stencil clears (target16 R24G8 / target17 D24S8); ffx-rust composites Ruffle's image instead (composite.rs)
+missing kind=clear-depth cause: GDraw's own depth-stencil clears (exactly two, target16 R24G8 / target17 D24S8; the script's MAX_MISSING_CLEAR_DEPTH=2 fails a third); ffx-rust composites Ruffle's image instead (composite.rs)

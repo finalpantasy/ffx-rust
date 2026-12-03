@@ -1,3 +1,4 @@
+# NEEDS the stand-in save slot 5 (tools/save-patch.py, docs/harness.md "Save slot 5 stand-in"): its ids and spawn are the stand-in's, not the developers' save's.
 # Probe for event-agency on a stand-in save slot 5 (map 0x107, entrance 2): the way to the front door.
 load direct 5 kami0100 lockstep
 lockstep on
