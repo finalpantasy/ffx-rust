@@ -175,7 +175,10 @@ mod tests {
         let ini = "GraphicsBackend=vulkan\n";
         assert_eq!(resolve(false, Some(ini), false).wgpu, None);
         assert_eq!(resolve(true, Some(ini), true).wgpu, None);
-        assert!(resolve(true, Some(ini), true).warnings.is_empty());
+        assert_eq!(
+            resolve(true, Some(ini), true).warnings,
+            Vec::<String>::new()
+        );
     }
 
     #[test]

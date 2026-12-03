@@ -1670,7 +1670,7 @@ mod diff {
         });
         assert_eq!(direct(&off[0]), before);
         DIRECT_PAIR.set(false);
-        assert!(served.len() == 6);
+        assert_eq!(served.len(), 6);
     }
 
     /// Turns the fast executor's direct calls off (a pair made with them on).

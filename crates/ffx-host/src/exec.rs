@@ -4220,10 +4220,11 @@ impl ffx_bridge::route::Router for Exec {
         // (the C runtime's block functions: cdecl, nothing in a register;
         // opt-in, and the lookup is skipped while it is off; any other
         // cdecl call goes on to the direct port-to-port path below)
-        if conv == Conv::Cdecl && self.shared.fast_imports.load(Ordering::Relaxed) {
-            if let Some(raw) = self.call_block(addr, stack, float) {
-                return Some(raw);
-            }
+        if conv == Conv::Cdecl
+            && self.shared.fast_imports.load(Ordering::Relaxed)
+            && let Some(raw) = self.call_block(addr, stack, float)
+        {
+            return Some(raw);
         }
         // (a COM stub is stdcall; another convention may carry `ecx` or
         // `edx`, which that path does not pass)

@@ -496,6 +496,7 @@ mod tests {
             dir: PathBuf::new(),
             manifest: crate::mods::Manifest::default(),
             has_manifest: true,
+            loose: false,
         };
         assert!(!crate::mods::runs_other_mods(&[m]));
     }
