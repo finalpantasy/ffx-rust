@@ -53,6 +53,24 @@ internal static class UvSlide {
     /// <summary>The object slides between ticks: it moved, and both axes scrolled steadily.</summary>
     public static bool Slides(in Track t) => Moves(t) && Scrolling(t.X0, t.X1, t.X2) && Scrolling(t.Y0, t.Y1, t.Y2);
 
+    /// <summary>
+    ///     A morph weight glides between ticks: its last step moved and is not a jump. Key frame tracks hand the weight on
+    ///     from a lerp, a Hermite curve (a sway: steps that grow, shrink and turn) or a key's end point (a hold, then a
+    ///     jump); only the jump is drawn as the game draws it. A step is a jump when it is over four times the step
+    ///     before plus <see cref="GlideSlack"/> (a weight is 0..1: a hold that moves 0.05 or less glides), or not finite.
+    /// </summary>
+    public static bool Glides(float v0, float v1, float v2) {
+        float d0 = v1 - v0, d1 = v2 - v1;
+        if (d1 == 0 || !float.IsFinite(d0) || !float.IsFinite(d1)) return false;
+        return Math.Abs(d1) <= 4 * Math.Abs(d0) + GlideSlack;
+    }
+
+    /// <summary>The largest step out of a hold that still glides (weight units).</summary>
+    public const float GlideSlack = 0.05f;
+
+    /// <summary>The object's morph weights (the x of its pair) glide: see <see cref="Glides"/>.</summary>
+    public static bool WeightGlides(in Track t) => Glides(t.X0, t.X1, t.X2);
+
     /// <summary>The value between the last two at the frame's <paramref name="alpha"/>.</summary>
     public static (float X, float Y) At(in Track t, float alpha) => (t.X1 + (t.X2 - t.X1) * alpha, t.Y1 + (t.Y2 - t.Y1) * alpha);
 }

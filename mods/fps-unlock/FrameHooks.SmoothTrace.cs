@@ -19,6 +19,10 @@ internal sealed unsafe partial class FrameHooks {
     private StreamWriter? _smooth = OpenSmooth();
     private long _smoothFrames;
     private int _morphCalls, _uvCalls;
+
+    /// <summary>How many drawn frames the side file covers: 6000, or <c>YUTA_FPS_UNLOCK_SMOOTH_FRAMES</c>.</summary>
+    private static readonly long SmoothSideFrames =
+        long.TryParse(Environment.GetEnvironmentVariable("YUTA_FPS_UNLOCK_SMOOTH_FRAMES"), out long n) && n > 0 ? n : 6000;
     private StreamWriter? _smoothSide = OpenSide();
 
     private static StreamWriter? OpenSide() {
@@ -43,14 +47,14 @@ internal sealed unsafe partial class FrameHooks {
     private void SmoothMorph(uint inst, float written, float raw) {
         if (!OnGameThread) return;
         _morphCalls++;
-        if (_smoothSide is not null && _smoothFrames < 6000) _smoothSide.WriteLine(FormattableString.Invariant($"{_smoothFrames}	{_frame.Kind}	morph	{inst:x}	{written:0.00000}	{raw:0.00000}"));
+        if (_smoothSide is not null && _smoothFrames < SmoothSideFrames) _smoothSide.WriteLine(FormattableString.Invariant($"{_smoothFrames}	{_frame.Kind}	morph	{inst:x}	{written:0.00000}	{raw:0.00000}"));
     }
 
     /// <summary><c>graphicSetMaterialUV(object, &amp;x, &amp;y)</c>, counted (and its first calls written) for the smooth trace.</summary>
     private void h_smooth_uv_count(ref Call call) {
         if (OnGameThread) {
             _uvCalls++;
-            if (_smoothSide is not null && _smoothFrames < 6000) {
+            if (_smoothSide is not null && _smoothFrames < SmoothSideFrames) {
                 uint px = call.Arg(1), py = call.Arg(2);
                 float x = px == 0 ? 0 : Game.Read<float>(px), y = py == 0 ? 0 : Game.Read<float>(py);
                 _smoothSide.WriteLine(FormattableString.Invariant($"{_smoothFrames}	{_frame.Kind}	uv	{call.Arg(0):x}	{x:0.00000}	{y:0.00000}"));
@@ -64,7 +68,7 @@ internal sealed unsafe partial class FrameHooks {
     ///     count, written to the side file on tick frames. The game's own state is the same in two runs when these lines are.
     /// </summary>
     private void SmoothTables(string phase) {
-        if (_smoothSide is null || _smoothFrames >= 6000 || !OnGameThread || !_inFrame || _frame.Kind != FrameKind.Tick) return;
+        if (_smoothSide is null || _smoothFrames >= SmoothSideFrames || !OnGameThread || !_inFrame || _frame.Kind != FrameKind.Tick) return;
         uint mm = Game.Read<uint>(MorphManagerGlobal);
         if (mm == 0) return;
         ulong h = 0xcbf29ce484222325;
@@ -125,7 +129,7 @@ internal sealed unsafe partial class FrameHooks {
     ///     for shows nothing of the game's <c>graphicSetMaterialUV</c> calls.
     /// </summary>
     private void SmoothSlots() {
-        if (_smoothSide is null || _smoothFrames >= 6000) return;
+        if (_smoothSide is null || _smoothFrames >= SmoothSideFrames) return;
         uint mm = Game.Read<uint>(MorphManagerGlobal);
         double weights = 0, scrolls = 0;
         int entries = 0;

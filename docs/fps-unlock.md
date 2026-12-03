@@ -138,13 +138,12 @@ drawing faster ran the game faster. The mod changes that:
   quick move over one tick; at ×0.1 that is a slow slide. Lower the cut thresholds if you see one.
 - **Characters drawn by other paths** (a magic file's situation pass, the effects' character
   draws) stay at 30 Hz.
-- **Map surfaces animated other ways** stay at 30 Hz: the swaying morph meshes (trees, grass) in part
-  (their weights come from the field code per tick; the mod slides only the weights that follow a steady
-  scroll, so on the beach 58 to 67% of the position-morph weights the game hands on advance each frame, not
-  all; "Smoothness at 144 fps"), UV offsets that are not a steady scroll (a flip-book), and objects moved by
-  anything but `graphicObjectSetTranslation`/`Rotation`. Map objects themselves are drawn between ticks
-  ("Moving map objects between ticks"). **Known deviation of the default**: while the UV change
-  (`frames.interpolate.objects`) is on, the morph manager's slots hold the between-tick value from the end
+- **Map surfaces animated other ways** stay at 30 Hz: a morph weight whose last step is a jump (a key's end
+  point, a track that loops back to its start; "Morph weights between ticks"), UV offsets that are not a steady
+  scroll (a flip-book), and objects moved by anything but `graphicObjectSetTranslation`/`Rotation`. Map objects
+  themselves are drawn between ticks ("Moving map objects between ticks"); the swaying morph meshes (trees, grass,
+  banners) are, since 2026-12-03, too ("Morph weights between ticks"). **Known deviation of the default**: while the UV change
+  (`frames.interpolate.objects`) or the morph change (`frames.interpolate.morphs`) is on, the morph manager's slots hold the between-tick value from the end
   of each frame's update until the next update starts; the game's own state at every update is the same as
   with the change off (measured, below), but the drawn sway differs from the game's by design.
 - **Fast-forward costs CPU.** Every tick is simulated. ×100 is 3,000 ticks a second, which may
@@ -1020,6 +1019,40 @@ What the numbers mean:
   presents) and the frames between are repeats. That is the game's own rate, not a 30 Hz step.
 - **Not measured**: a movie (the scenes that were to reach one never started it; a movie is 29.97 fps content
   either way), scrolling text, and the magic situation pass and effect draws (documented under "Limits").
+
+### Morph weights between ticks
+
+The swaying meshes' morph weights are the x of the pair a key frame track hands `graphicSetMaterialUV`
+(`0x006436e0`) once per tick (`yiKeyFrame_main` kind 2, `0x00914a10`: the key's lerp, Hermite curve or end point;
+`crates/ffx-field/src/key_frame.rs`). `MorphManager_setWeights_006abfc0` writes it into the weight tables of
+`g_MorphManager` (`+0` position, `+8` vertex colour, `+0x10` UV morphs) and `MorphManager_update` (`0x006acd20`)
+feeds them to the meshes (`MorphManager_setMorphWeight_006ac900`: weights `1 - w`, `w`) and the shaders when the
+frame draws. The UV change above slid only a steady scroll, so a sway (a Hermite curve: steps that grow, shrink and
+turn) stayed on the tick's value.
+
+**What the mod does** (setting "Swaying surfaces", `frames.interpolate.morphs`, on): a frame drawn between ticks
+writes the weight between the last two tick values (at the frame's alpha, as the characters' bones) into the three
+weight tables when the last step is not a jump (`UvSlide.Glides`: the step is at most 4 times the one before plus
+0.05, and finite). The UV scroll table (`+0x18`) still takes a value only for a steady scroll, so a flip-book keeps
+the tick's frame. The slots are put back bit for bit before the next update, as for the UV change. Off, or with
+`YUTA_FPS_UNLOCK_NO_MORPH=1` (a test switch), the weights are what the UV change alone draws; with the whole mod
+off (`frames.enabled = false`) the game draws its own 30 Hz values.
+
+**Measured** (2026-12-03, map 63 from save slot 3 of a copy of the settings folder, 1280x720, wgpu/Vulkan on a
+hidden desktop, 144 fps fixed, vsync off, `FFX_HOST_CLOCK=virtual`: 4.8 frames a tick; the side file's `slots`
+lines, 1500 updates after the load; `YUTA_FPS_UNLOCK_SMOOTH_FRAMES` raises the side file's 6000 frames). The sum of
+the three weight tables as the morph update reads it, in tick windows where it moved:
+
+| Run | Frames that advanced |
+| --- | --- |
+| on (two runs) | 95.1%, 95.1% (1698 of 1786, 1700 of 1787) |
+| `YUTA_FPS_UNLOCK_NO_MORPH=1` (two runs) | 31.7%, 31.6% (568 of 1790, 566 of 1790) |
+
+The frames on that do not advance come in runs of 3 or 4 redrawn frames every 250 to 300 frames: a weight's step
+that is a jump, drawn as the game draws it. The game's own state: the `tab` hashes of the tables after each tick's
+update (`end`) are the same in all four runs, 481 or 482 ticks each, once the runs are aligned on the load (one run
+loaded a tick earlier or later); `start` against the `end` before it differs once a run, on and off alike (the
+load).
 
 ### Testing
 
