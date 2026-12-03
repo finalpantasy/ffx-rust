@@ -205,8 +205,27 @@ fn ask_stage(e: &mut Exec, tx: &Sender<ToStage>, req: Req) -> Option<Image> {
     }
 }
 
+/// Queues the player's stage and returns at once. The create used to wait
+/// for it: Ruffle parsing the movie and building its stage (and, at the
+/// first one, the stage thread's own wgpu device), all on the game thread
+/// that called `IggyPlayerCreateFromMemory`, which needs nothing of it
+/// (the player's block and properties come from the movie's header,
+/// `super::create_from_memory`). The stage thread runs requests in the
+/// order they come, so the game's next request for the player waits for
+/// the stage behind it, only if it is not made by then. A create makes no
+/// external call to wait on: the player's link to the game
+/// (`Answers::live`) is set once the stage is made.
 pub(super) fn create(e: &mut Exec, p: u32, swf: &[u8], size: (u32, u32)) {
-    ask(e, Req::Create(p, swf.to_vec(), size));
+    let Some(tx) = super::iggy(e).swf.sender() else {
+        return;
+    };
+    // a reply nobody waits for
+    let (rtx, _) = channel::<Reply>();
+    let _ = tx.send(ToStage::Req(
+        Req::Create(p, swf.to_vec(), size),
+        std::thread::current().id(),
+        rtx,
+    ));
 }
 
 pub(super) fn destroy(e: &mut Exec, p: u32) {
@@ -513,6 +532,7 @@ impl Stages {
         let Some(gpu) = &self.gpu else {
             return;
         };
+        let t = std::time::Instant::now();
         // the game's font is `box.swf`'s DefineFont3: a movie whose font
         // registers keeps it for the others
         let own = GameFont::from_swf(swf).ok();
@@ -547,9 +567,10 @@ impl Stages {
                 ));
                 self.players.insert(p, s);
                 crate::log::note(&format!(
-                    "iggy: stage {p:#x} made at {}x{}: {} players",
+                    "iggy: stage {p:#x} made at {}x{} in {} ms: {} players",
                     size.0,
                     size.1,
+                    t.elapsed().as_millis(),
                     self.players.len()
                 ));
             }
