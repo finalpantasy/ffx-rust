@@ -2747,3 +2747,38 @@ none.
 
 Screens are recognised by mean colours of fixed rectangles; a failing
 check saves its screenshot to `~/ffx-work/harness/`.
+
+### Save slot 5 stand-in (2026-12-02)
+
+The replays that start from "save slot 5" (story 1470, Thunder Plains travel
+agency) cannot find the developers' file. A user save on the same map works
+for the position-independent ones: a copy of a save whose game block starts at
+map 263 (`0x107`) with the last save sphere at map 263, entrance 2. The copy
+is byte-identical for the original and the port (never committed). To install it: make a folder with the
+sandbox's layout, `<dir>/FINAL FANTASY X/ffx_000`, `ffx_001`, ... (the
+user's saves folder, copied), put the stand-in at `<dir>/FINAL FANTASY X/ffx_005`
+(save slot 5, which the replays' `load direct 5` reads) and set
+`FFX_SAVES_FROM=<dir>` (a WSL path; Git Bash on Windows takes its own form,
+docs/harness.md "Replays on Windows"). The harness copies from there into
+each test game's sandbox, so the original and the port read the same bytes
+and the user's real saves are never touched.
+`tools/save-patch.py SRC DST --set BLOCKOFF=HEXBYTES` makes a PC-format variant
+(0x6900 bytes) and recomputes both CRCs (TkCRC, CRC-16 poly 0x1021, init
+0xffff, over 0x64b8 bytes from file `+0x40` with the word at `+0x64f4`
+zeroed; stored as a u16 at header `+0x1a` and at `+0x64f4`);
+`save-patch.py --self-check` and the unit test
+`the_crc_matches_save_patch_py` (`ffx-harness`, `saves.rs`) pin the script's
+CRC to the harness's on one synthetic buffer.
+With such a stand-in the story is 1315, not 1470, and the leader differs. The
+Ifrit summon's magic ID reads `0x130` (the port loads `magic_0304.dll`)
+where the developers' save reads `0x254` (`magic_0596`); the reason is not
+established, and `battle-ifrit-s5.txt` waits for the value the original
+gives (shots 2 to 4 show the Ifrit list entry and Ifrit's name plate, and
+two original runs and the port agree on it). Results on the stand-in
+(two runs of the original, one of the port): `battle-ifrit-s5` shots
+2 to 4 and `settings-shadow` shots 1 to 4 are 0 px apart between all runs; shot 1
+of `battle-ifrit-s5` differs by 220 px between the two original runs (rain)
+and 0 px between the first original and the port; the traces
+(`replay-compare.py --also`) have the same events.
+`event-agency` and `menu-shop` need the developers' spawn and
+leader and stay unrun on a stand-in.
