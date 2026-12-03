@@ -133,7 +133,7 @@ static FREE_TICKS: AtomicU32 = AtomicU32::new(0);
 static LATE: AtomicU32 = AtomicU32::new(0);
 /// The capture's mixer is held (`FFX_AUDIO_HOLD=1` under a harness):
 /// [`event_system_update`] does not call FMOD's update until
-/// [`release`] (`audiomark start`).
+/// [`release`] (the harness's `loadsave` / `devsave`, or `audiomark start`).
 static HELD: AtomicBool = AtomicBool::new(false);
 
 static WAKE: Mutex<()> = Mutex::new(());
@@ -539,17 +539,15 @@ pub fn mark(name: &str) -> String {
     if !ON.load(Ordering::Acquire) {
         return "ok off".into();
     }
-    // read before the release: the held mixer has mixed nothing, so the
-    // window starts at sample 0 and its first block is the first update
-    // after this boundary, in every run
+    // the window starts here: a mixer still held would count nothing in it
+    if name == "start" {
+        release();
+    }
     let (frame, sample, updates) = (
         crate::harness::frame(),
         SAMPLE.load(Ordering::Acquire),
         UPDATES.load(Ordering::Acquire),
     );
-    if name == "start" {
-        release();
-    }
     let free = FREE_TICKS.load(Ordering::Acquire);
     let late = LATE.load(Ordering::Acquire);
     mark_line(&format!(
