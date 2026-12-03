@@ -278,8 +278,9 @@ impl Render {
         }
     }
 
-    /// [`Render::gdraw`] for a movie of vector shapes only (no bitmap, no
-    /// text and no font: [`shapes_only`]): drawn with 8 samples. `GDraw`
+    /// [`Render::gdraw`] for a movie of vector shapes only (every top-level
+    /// tag one of [`SHAPE_ONLY_TAGS`]: so no bitmap, text, font, video or
+    /// binary data): drawn with 8 samples. `GDraw`
     /// has no MSAA, but it feathers every shape's edge over one pixel
     /// (docs/formats/pc-ui.md "How Iggy draws"), which is smooth where one
     /// sample is a staircase: the autosave chocobo (`chocobo.swf`, 11
@@ -303,14 +304,28 @@ impl Render {
     }
 }
 
-/// Whether a decompressed tag stream is shapes only: no top-level
-/// `DefineBits` (6), `DefineBitsLossless` (20), `DefineBitsJPEG2` (21),
-/// `DefineBitsJPEG3` (35), `DefineBitsLossless2` (36), `DefineBitsJPEG4`
-/// (90), no text (`DefineText` 11, `DefineText2` 33, `DefineEditText` 37)
-/// and no font (`DefineFont` 10, `DefineFont2` 48, `DefineFont3` 75,
-/// `DefineFont4` 91). Sprites hold no definitions. A tag stream that ends
-/// early counts as shapes only if what was read is.
-fn shapes_only(data: &[u8]) -> bool {
+/// The tags a movie of shapes only may hold: the shape and morph shape
+/// definitions (`DefineShape` 2, 22, 32, 83, `DefineMorphShape` 46, 84),
+/// sprites (39) with their scaling grids (78), the control tags (`End` 0,
+/// `ShowFrame` 1, `PlaceObject` 4, 26, 70, `RemoveObject` 5, 28,
+/// `SetBackgroundColor` 9, `FrameLabel` 43, `Protect` 24, the scene and
+/// frame labels 86) and the ones that draw nothing (`DoAction` 12,
+/// `DoInitAction` 59, `DoABC` 82, `ExportAssets` 56, `SymbolClass` 76,
+/// `FileAttributes` 69, `Metadata` 77). Any other tag, known or not, counts
+/// as raster content (bitmaps 6, 20, 21, 35, 36, 90 and `JPEGTables` 8, text
+/// 11, 33, 37, fonts 10, 48, 75, 91, video 60 and binary data 87 among
+/// them), so a movie with one draws as [`Render::gdraw`].
+const SHAPE_ONLY_TAGS: [u16; 26] = [
+    0, 1, 2, 4, 5, 9, 12, 22, 24, 26, 28, 32, 39, 43, 46, 56, 59, 69, 70, 76, 77, 78, 82, 83, 84,
+    86,
+];
+
+/// The codes of a decompressed tag stream's top-level tags up to the `End`
+/// tag (not included), and whether it was read to the `End` tag (false: a
+/// cut tag header or body, or no `End` tag). Sprites hold no definitions,
+/// so their bodies are skipped.
+fn top_level_tags(data: &[u8]) -> (Vec<u16>, bool) {
+    let mut codes = Vec::new();
     let mut at = 0usize;
     while let Some(head) = data.get(at..at + 2) {
         let head = u16::from_le_bytes([head[0], head[1]]);
@@ -319,18 +334,48 @@ fn shapes_only(data: &[u8]) -> bool {
         let mut len = usize::from(head & 0x3f);
         if len == 0x3f {
             let Some(l) = data.get(at..at + 4) else {
-                return true;
+                return (codes, false);
             };
             len = u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize;
             at += 4;
         }
-        match code {
-            0 => return true,
-            6 | 10 | 11 | 20 | 21 | 33 | 35 | 36 | 37 | 48 | 75 | 90 | 91 => return false,
-            _ => at = at.saturating_add(len),
+        if code == 0 {
+            return (codes, true);
         }
+        at = at.saturating_add(len);
+        if at > data.len() {
+            return (codes, false);
+        }
+        codes.push(code);
     }
-    true
+    (codes, false)
+}
+
+/// Whether a decompressed tag stream is shapes only: read to its `End` tag
+/// with every top-level tag in [`SHAPE_ONLY_TAGS`]. A tag stream that ends
+/// early is not shapes only. Correctness for the game's own movies is
+/// pinned by the test `of_the_games_movies_only_the_chocobo_is_shapes_only`
+/// (the 19 movies of `FFX_Data.vbf`), not by the tag list alone.
+fn shapes_only(data: &[u8]) -> bool {
+    let (codes, whole) = top_level_tags(data);
+    whole && codes.iter().all(|c| SHAPE_ONLY_TAGS.contains(c))
+}
+
+/// What a movie holds, for `swf-dump`: the counts of its top-level bitmap
+/// (6, 20, 21, 35, 36, 90), text (11, 33, 37) and font (10, 48, 75, 91)
+/// tags, and whether [`Render::gdraw_for`] draws it as shapes only. `None`
+/// if `data` is no movie.
+#[must_use]
+pub fn movie_census(data: &[u8]) -> Option<(usize, usize, usize, bool)> {
+    let s = swf::decompress_swf(data).ok()?;
+    let (codes, _) = top_level_tags(&s.data);
+    let n = |set: &[u16]| codes.iter().filter(|c| set.contains(c)).count();
+    Some((
+        n(&[6, 20, 21, 35, 36, 90]),
+        n(&[11, 33, 37]),
+        n(&[10, 48, 75, 91]),
+        shapes_only(&s.data),
+    ))
 }
 
 /// One movie in a Ruffle player.
@@ -591,9 +636,16 @@ mod tests {
         let shapes = [tag(69, &[1, 0, 0, 0]), tag(2, &[0; 40]), tag(39, &[0; 70])].concat();
         let end = tag(0, &[]);
         assert!(shapes_only(&[shapes.clone(), end.clone()].concat()));
-        // cut short: what was read decides
-        assert!(shapes_only(&shapes));
-        for code in [6, 10, 11, 20, 21, 33, 35, 36, 37, 48, 75, 90, 91] {
+        // cut short (no End tag, a cut body or header): not told to be shapes
+        assert!(!shapes_only(&shapes));
+        let cut = [shapes.clone(), tag(2, &[0; 40])].concat();
+        assert!(!shapes_only(&cut[..cut.len() - 5]));
+        assert!(!shapes_only(&[shapes.clone(), vec![0x3f, 0x00]].concat()));
+        // bitmaps, JPEG tables, text, fonts, video, binary data and a tag
+        // nobody listed are raster content
+        for code in [
+            6, 8, 10, 11, 20, 21, 33, 35, 36, 37, 48, 60, 75, 87, 90, 91, 200,
+        ] {
             let big = vec![1u8; 300];
             let data = [shapes.clone(), tag(code, &big), end.clone()].concat();
             assert!(!shapes_only(&data), "tag {code}");
@@ -602,16 +654,55 @@ mod tests {
         assert!(shapes_only(&[end, tag(20, &[0; 8])].concat()));
     }
 
+    /// An uncompressed movie (`FWS`, version 9) around `tags`.
+    fn movie(tags: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8, 0, 0, 1, 0]; // empty RECT, 0 fps, 1 frame
+        body.extend_from_slice(tags);
+        let mut m = b"FWS	".to_vec();
+        m.extend_from_slice(&u32::try_from(body.len() + 8).unwrap().to_le_bytes());
+        m.extend_from_slice(&body);
+        m
+    }
+
+    #[test]
+    fn gdraw_for_picks_8_samples_for_shapes_and_one_for_the_rest() {
+        let end = tag(0, &[]);
+        let shapes = movie(&[tag(2, &[0; 20]), tag(1, &[]), end.clone()].concat());
+        let bitmap = movie(&[tag(2, &[0; 20]), tag(20, &[0; 20]), tag(1, &[]), end].concat());
+        assert_eq!(
+            super::Render::gdraw_for(&shapes).quality.as_deref(),
+            Some("8x8")
+        );
+        assert_eq!(
+            super::Render::gdraw_for(&bitmap).quality.as_deref(),
+            Some("low")
+        );
+        // not a movie at all: as before
+        assert_eq!(
+            super::Render::gdraw_for(b"junk").quality.as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            super::Render::gdraw_for(&[]).quality.as_deref(),
+            Some("low")
+        );
+    }
+
     /// The game's 19 movies: only the autosave chocobo is shapes only
     /// (`FFX_GAME_DIR`; skipped without it).
     #[test]
     fn of_the_games_movies_only_the_chocobo_is_shapes_only() {
         let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("skipped: FFX_GAME_DIR is not set");
             return;
         };
         let vbf = std::path::Path::new(&dir).join("data/FFX_Data.vbf");
-        let Ok(movies) = crate::flash_movies(&vbf) else {
-            return;
+        let movies = match crate::flash_movies(&vbf) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("skipped: {}: {e:#}", vbf.display());
+                return;
+            }
         };
         assert_eq!(movies.len(), 19);
         for (name, data) in &movies {

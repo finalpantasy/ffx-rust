@@ -763,7 +763,9 @@ Mismatches found (round 2, 2026-10-27, measured: `tools/swf-pilot/measure.sh`):
   it (1,092 pixels, 306 off by more than 24 levels, x 1226..1262, y
   661..707; the animation frame, tick count (58) and position (+0,+0,
   found by matching) agree with the original, so it is rasterization).
-  Offline (`iggy-replay` on the original's Iggy log, `--dump chocobo`; the
+  Offline (`iggy-replay <the original's devsave-109-sin Iggy log> <out>
+  --gdraw --quality <q> [--ss <k>] --dump chocobo`, one run per setting, the
+  box compared with the original's shot 2 by a script; the
   scene under the icon recovered from the Rust frame), pixels off by more
   than 24 levels / mean absolute level per channel over the 63x77 box:
   stage quality `low` (what `GDraw`-like plays with) 307 / 3.06; `medium`
@@ -776,8 +778,8 @@ Mismatches found (round 2, 2026-10-27, measured: `tools/swf-pilot/measure.sh`):
   edges (mean signed -1.6 levels over the box, blue in the residual map
   against the original), and 8 samples happen to be nearer. What is left
   (1,092 pixels still differ, 461 by more than 8 levels) is the two
-  anti-aliasing methods, not a setting. Not proven, but what the fringe
-  predicts: `GDraw` draws each shape alone with the 1-pixel fringe above
+  anti-aliasing methods, not a setting. Hypothesis, not proven (no test
+  separates it from the alternatives), but what the fringe predicts: `GDraw` draws each shape alone with the 1-pixel fringe above
   (the 8-bit target rounds after each), so a pixel along an edge where two
   shapes meet is covered half by the first and half by the second, and a
   quarter of it shows what is under both (here the dark backdrop); Ruffle
@@ -791,11 +793,42 @@ Mismatches found (round 2, 2026-10-27, measured: `tools/swf-pilot/measure.sh`):
   (the fork), not a switch. `display_object` is private in `ruffle_core`,
   so the per-shape layers (to test the seam) could not be tried from
   `ffx-swf`.
-  `Render::gdraw_for` (host and `iggy-replay --vector-aa`) draws a movie
-  that is shapes only with 8 samples, 307 -> 184 and 3.06 -> 1.99; of the
-  19 movies only `chocobo.swf` is (the 9 icon movies have one or two
-  bitmaps each, the menus hundreds, `box*.swf` fonts and text). Set
-  `FFX_HOST_IGGY_VECTOR_AA=0` to play it with one sample.
+  `Render::gdraw_for` (host with `FFX_HOST_IGGY_VECTOR_AA=1`, and
+  `iggy-replay --vector-aa`) draws a movie that is shapes only (every
+  top-level tag one of `SHAPE_ONLY_TAGS`; anything else falls back to one
+  sample) with 8 samples, 307 -> 184 and 3.06 -> 1.99 in the offline
+  render. `swf-dump <dir>` lists each of the 19 movies' counts of
+  top-level bitmap, text and font tags and whether it is shapes only: only
+  `chocobo.swf` is (0 bitmaps, 14 shapes); the 9 icon movies have 1 or 2
+  bitmaps each (`autobattle*`, `enemy_*`, `freecamera`, `invincible`,
+  `time_stop` 1, `speed_2` and `speed_4` 2); `pausemenu` has 102,
+  `openingscreen` 137, `saveload_*` 719 to 866 and `escmenu` 1,162;
+  `box*.swf` have 1 text and 1 font tag. The test
+  `of_the_games_movies_only_the_chocobo_is_shapes_only` pins that set.
+  **Off by default** (the 8-sample draw is opt-in) because the live
+  replays do not agree with the offline gain (which is one icon, one box
+  and one GPU and driver; MSAA sample positions differ between GPUs). `run-all.sh --extra
+  devsave-109-sin` (the original's recorded run, pixels differing from the
+  original's screenshot; 2026-12-02, one machine and GPU):
+
+  | run | shot 2 (the chocobo) | shots 4, 5, 6 (battle) |
+  |---|---|---|
+  | one sample (`FFX_HOST_IGGY_VECTOR_AA` unset, twice) | 306 | 0, 0, 0 (both runs) |
+  | 8 samples (`=1`, two runs) | 183 | 46,640 / 62,721 / 37,939 and 1,257 / 4,440 / 3,525 |
+
+  The chocobo gets better (183 pixels off by more than 24 levels, 306
+  before, in the screenshot's box x 1228..1261, y 662..703) but the battle
+  screenshots, which show no chocobo and are drawn from the game's own 3D
+  pass, stop matching the original (the differing pixels are the enemies'
+  and characters' edges, x 80..1217, y 72..672). Not explained: that the
+  traces were the same events in the second run says the game state agreed.
+  `devsave-12-liki` matched with 8 samples in all 6 shots (0 pixels). Two
+  more runs (one of each setting) died with a harness connection reset
+  before the shots and are not counted. The mechanism was not found, so
+  the 8-sample draw stays off until a run explains it; the replays that
+  show the chocobo and were not run in either setting: `devsave-51-thunder`,
+  `-73-bevelle`, `-92-gagazet`, `menu-save`, `saves-read`, `event-besaid`
+  (its icon is masked there).
 - **The movies' interfaces** (`swf-abc`, an example of `ffx-swf`, lists
   them from the player's archive; "The 19 movies" below).
 
