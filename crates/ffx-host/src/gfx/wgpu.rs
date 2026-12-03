@@ -597,11 +597,15 @@ fn clear_resolve(
     found
 }
 
-/// Whether a pass ends with the resolves that follow it (the default;
-/// `FFX_HOST_WGPU_RESOLVE_PASSES=1` gives each resolve a pass of its own).
+/// Whether a pass ends with the resolves that follow it. Off by default:
+/// `FFX_HOST_WGPU_FUSE_RESOLVES=1` turns it on (each resolve is a pass of
+/// its own otherwise). The unit tests run with it on, since they test the
+/// fused passes. Docs: docs/host.md, "Passes and resolves".
 fn fuse_resolves() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FFX_HOST_WGPU_RESOLVE_PASSES").is_none_or(|v| v != "1"))
+    *ON.get_or_init(|| {
+        cfg!(test) || std::env::var_os("FFX_HOST_WGPU_FUSE_RESOLVES").is_some_and(|v| v == "1")
+    })
 }
 
 /// The draw call itself.

@@ -1385,8 +1385,17 @@ after, differ in 6 to 8 percent of the pixels, and so do two before
 screenshots of each other: the scene moves, so the pairs cannot show a
 difference that small.
 
-`FFX_HOST_WGPU_RESOLVE_PASSES=1` turns all three off (a pass for each
-resolve, no dedupe), for a comparison.
+Off by default (2026-12-02, after review): `FFX_HOST_WGPU_FUSE_RESOLVES=1` turns all three on (without it
+a resolve is a pass of its own and nothing is deduped). The pixel evidence
+that fusing leaves the picture unchanged is thin, so it ships off: the
+before/after screenshot comparison had a noisy base (the first run without
+it differed from its own later runs by up to 27 percent of the pixels, max
+255), the fused arm had one clean base run and no repeats of its own, only 4
+scenes and 12 shots were compared (two showed 1 to 3 pixels off by 1 level),
+the multi-mip, depth-resolve and sampled-resolve passes the code skips by
+rule were not covered, and no draw-stream gate (`tools/scene-gate.sh`,
+docs/drawdiff.md) was run on it. Turn it on by default only after a repeat
+run of both arms and a scene gate agree.
 
 Tried and dropped: `StoreOp::Discard` for the multisampled colors and the
 depth (they are not read after the resolve) gave no change in GPU time on
