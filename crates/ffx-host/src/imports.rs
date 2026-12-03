@@ -862,22 +862,13 @@ fn command_line_w(e: &mut Exec, _: &Args) -> Ret {
     Ret::eax(p)
 }
 
-/// `CommandLineToArgvW(line, &argc)`: one argument, the program; with the
-/// restored debug layer on (`docs/restored-content.md`) a second,
-/// `debug`, which the game's main (`0x00822490`) reads as its own debug
-/// mode (`g_FFXIsDebug`).
+/// `CommandLineToArgvW(line, &argc)`: one argument, the program.
 fn command_line_to_argv(e: &mut Exec, args: &Args) -> Ret {
     let p = e.alloc(48);
-    let debug = crate::restored::on(crate::restored::Item::DebugLayer);
     let mut mem = e.mem();
     write_str(&mut mem, p + 8, 16, "FFX.exe", true);
-    if debug {
-        write_str(&mut mem, p + 24, 12, "debug", true);
-        mem.write(p, [p + 8, p + 24]);
-    } else {
-        mem.write(p, [p + 8, 0]);
-    }
-    mem.write(a(args, 1), if debug { 2u32 } else { 1u32 });
+    mem.write(p, [p + 8, 0]);
+    mem.write(a(args, 1), 1u32);
     Ret::eax(p)
 }
 

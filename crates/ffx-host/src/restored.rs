@@ -26,20 +26,24 @@ pub const DEFAULTS: &str = include_str!("../../../mods/ffx-rust.restored/setting
 /// One restored piece.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Item {
-    /// The developers' debug layer: the game's debug mode (`argv[1]` =
-    /// "debug"), and the developer saves read from the archive.
-    DebugLayer,
+    /// The 110 developer saves in the archive, read by the game's own loader
+    /// (`debugLoadForViewer`, `0x00649040`).
+    DeveloperSaves,
+    /// The developers' test rooms (test30, test01, test02, testbattle),
+    /// reached by key chords.
+    TestRooms,
 }
 
 impl Item {
     /// Every item.
-    pub const ALL: [Item; 1] = [Item::DebugLayer];
+    pub const ALL: [Item; 2] = [Item::DeveloperSaves, Item::TestRooms];
 
     /// The settings key and `FFX_RESTORED` name.
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
-            Item::DebugLayer => "debug-layer",
+            Item::DeveloperSaves => "developer-saves",
+            Item::TestRooms => "test-rooms",
         }
     }
 
@@ -69,33 +73,62 @@ pub fn on(item: Item) -> bool {
     BITS.load(Ordering::Acquire) & item.bit() != 0
 }
 
-/// The test rooms the debug layer jumps to: (`DirectInput` key, `eventid.bin`
-/// number, name). Ctrl+Shift+key while the layer is on.
+/// The test rooms: (`DirectInput` key, `eventid.bin` number, name).
+/// Ctrl+Shift+key while the test rooms are on.
 pub const ROOMS: [(usize, u16, &str); 4] = [
     (0x3b, 33, "test30 (map warp)"),
     (0x3c, 3, "test01 (story point warp)"),
     (0x3d, 4, "test02 (flag and scenario editor)"),
     (0x3e, 328, "testbattle (battle debug menu)"),
 ];
+/// Developer saves: Ctrl+Shift+F5 loads the next, F6 the previous.
+const SAVE_NEXT: usize = 0x3f;
+const SAVE_PREV: usize = 0x40;
+/// The saves in the archive (`savesforviewer/1` to `110`).
+const SAVES: i32 = 110;
 const DIK_LCTRL: usize = 0x1d;
 const DIK_LSHIFT: usize = 0x2a;
 /// The waiting jump: map + 1 in the high half, entrance in the low (0: none).
 static JUMP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The waiting developer save (0: none).
+static SAVE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The last developer save loaded (0: none yet).
+static CURSOR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Reads a keyboard state (`DirectInput`, one byte per key, bit 7 down) for the
-/// room chords; call only with the debug layer on. A chord makes one jump
-/// per press.
+/// Reads a keyboard state (`DirectInput`, one byte per key, bit 7 down) for
+/// the chords of the items that are on. A chord acts once per press.
 pub fn poll_hotkeys(keys: &[u8]) {
+    poll_with(BITS.load(Ordering::Acquire), keys);
+}
+
+fn poll_with(bits: u64, keys: &[u8]) {
     let down = |k: usize| keys.get(k).is_some_and(|b| b & 0x80 != 0);
     let chord = down(DIK_LCTRL) && down(DIK_LSHIFT);
     let mut held = 0u64;
-    for (i, (key, map, _)) in ROOMS.iter().enumerate() {
-        if chord && down(*key) {
-            held |= 1 << i;
-            if HELD.load(Ordering::Acquire) & (1 << i) == 0 {
+    let was = HELD.load(Ordering::Acquire);
+    let mut press = |slot: usize, key: usize| -> bool {
+        if chord && down(key) {
+            held |= 1 << slot;
+            was & (1 << slot) == 0
+        } else {
+            false
+        }
+    };
+    if bits & Item::TestRooms.bit() != 0 {
+        for (i, (key, map, _)) in ROOMS.iter().enumerate() {
+            if press(i, *key) {
                 JUMP.store((u32::from(*map) + 1) << 8, Ordering::Release);
             }
+        }
+    }
+    if bits & Item::DeveloperSaves.bit() != 0 {
+        let at = CURSOR.load(Ordering::Acquire);
+        if press(8, SAVE_NEXT) {
+            SAVE.store(at % SAVES + 1, Ordering::Release);
+        }
+        if press(9, SAVE_PREV) {
+            SAVE.store(if at <= 1 { SAVES } else { at - 1 }, Ordering::Release);
         }
     }
     HELD.store(held, Ordering::Release);
@@ -106,6 +139,22 @@ pub(crate) fn take_jump() -> Option<(u16, u8)> {
     let v = JUMP.swap(0, Ordering::AcqRel);
     let map = u16::try_from((v >> 8).checked_sub(1)?).ok()?;
     Some((map, u8::try_from(v & 0xff).ok()?))
+}
+
+/// The developer save the player asked for, taken out; it becomes the
+/// cursor for the next press.
+pub(crate) fn take_save() -> Option<i32> {
+    let n = SAVE.swap(0, Ordering::AcqRel);
+    (n != 0).then(|| {
+        CURSOR.store(n, Ordering::Release);
+        n
+    })
+}
+
+/// Whether any item is on.
+#[must_use]
+pub fn any() -> bool {
+    BITS.load(Ordering::Acquire) != 0
 }
 
 /// The items `file` (a player's `settings.toml`, over the shipped
@@ -236,7 +285,7 @@ pub fn load(roots: &[PathBuf], settings: Option<&Path>, player_run: bool) -> u64
 mod tests {
     use super::*;
 
-    const ALL: u64 = 1;
+    const ALL: u64 = 3;
 
     #[test]
     fn nothing_is_on_by_default() {
@@ -257,16 +306,22 @@ mod tests {
     fn the_master_switch_turns_the_items_on() {
         let on = "[restored]\nenabled = true\n";
         assert_eq!(resolve(true, true, Some(on), None).bits, ALL);
-        let one_off = "[restored]\nenabled = true\ndebug-layer = false\n";
-        assert_eq!(resolve(true, true, Some(one_off), None).bits, 0);
+        let one_off = "[restored]\nenabled = true\ntest-rooms = false\n";
+        assert_eq!(
+            resolve(true, true, Some(one_off), None).bits,
+            Item::DeveloperSaves.bit()
+        );
         // an item on with the master off stays off
-        let master_off = "[restored]\nenabled = false\ndebug-layer = true\n";
+        let master_off = "[restored]\nenabled = false\ndeveloper-saves = true\n";
         assert_eq!(resolve(true, true, Some(master_off), None).bits, 0);
     }
 
     #[test]
     fn env_names_items_in_any_run() {
-        assert_eq!(resolve(false, false, None, Some("debug-layer")).bits, ALL);
+        assert_eq!(
+            resolve(false, false, None, Some("developer-saves,test-rooms")).bits,
+            ALL
+        );
         assert_eq!(resolve(false, false, None, Some("all")).bits, ALL);
         let on = "[restored]\nenabled = true\n";
         assert_eq!(resolve(true, true, Some(on), Some("none")).bits, 0);
@@ -275,23 +330,38 @@ mod tests {
     }
 
     #[test]
-    fn chords_jump_once_per_press() {
+    fn chords_act_once_per_press() {
         let mut k = [0u8; 256];
-        poll_hotkeys(&k);
+        poll_with(ALL, &k);
         assert_eq!(take_jump(), None);
         k[DIK_LCTRL] = 0x80;
         k[0x3b] = 0x80;
-        poll_hotkeys(&k);
+        poll_with(ALL, &k);
         assert_eq!(take_jump(), None, "needs shift too");
         k[DIK_LSHIFT] = 0x80;
-        poll_hotkeys(&k);
-        assert_eq!(take_jump(), Some((33, 0)));
-        poll_hotkeys(&k);
-        assert_eq!(take_jump(), None, "held: no repeat");
-        k[0x3e] = 0x80;
+        poll_with(0, &k);
+        assert_eq!(take_jump(), None, "items off");
         k[0x3b] = 0;
-        poll_hotkeys(&k);
-        assert_eq!(take_jump(), Some((328, 0)));
+        poll_with(ALL, &k);
+        k[0x3b] = 0x80;
+        poll_with(ALL, &k);
+        assert_eq!(take_jump(), Some((33, 0)));
+        poll_with(ALL, &k);
+        assert_eq!(take_jump(), None, "held: no repeat");
+        k[0x3b] = 0;
+        k[0x3f] = 0x80;
+        poll_with(ALL, &k);
+        assert_eq!(take_save(), Some(1));
+        k[0x3f] = 0;
+        poll_with(ALL, &k);
+        k[0x3f] = 0x80;
+        poll_with(ALL, &k);
+        assert_eq!(take_save(), Some(2));
+        k[0x3f] = 0;
+        k[0x40] = 0x80;
+        poll_with(ALL, &k);
+        assert_eq!(take_save(), Some(1));
+        CURSOR.store(0, Ordering::Release);
     }
 
     #[test]

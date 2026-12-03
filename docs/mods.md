@@ -59,7 +59,7 @@ The game fixes (`mods/ffx-rust.fixes`, a mod without code that gives the
 launcher and the F8 window a switch per fix; the package ships it like the
 other bundled mods) are in `docs/fixes.md`. The restored content
 (`mods/ffx-rust.restored`, also without code, off by default: the developers'
-debug layer) is in `docs/restored-content.md`.
+developer saves and test rooms) is in `docs/restored-content.md`.
 
 ## `mod.toml`
 

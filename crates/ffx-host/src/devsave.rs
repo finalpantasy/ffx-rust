@@ -87,10 +87,7 @@ impl Drop for Loading<'_> {
 fn load_for_viewer(e: &mut Exec, args: &Args) -> Ret {
     let a = |i| args.stack.get(i).copied().unwrap_or(0);
     let (n, buffer, size) = (a(0), a(1), a(2));
-    // with the restored debug layer on, the game's own debug menus load
-    // developer saves too (docs/restored-content.md)
-    let layer = crate::restored::on(crate::restored::Item::DebugLayer);
-    if !layer && !crate::harness::enabled() && !e.shared().devsave_loading.load(Ordering::Acquire) {
+    if !crate::harness::enabled() && !e.shared().devsave_loading.load(Ordering::Acquire) {
         return Ret::eax(original(e, n, buffer, size));
     }
     Ret::eax(read(e, n.cast_signed(), buffer, size).map_or(u32::MAX, |_| 0))

@@ -22,8 +22,7 @@ pub enum Request {
     /// player's archive: `crate::devsave`) and start its map.
     DevSave(i32),
     /// Jump to map (event) `map` at `entrance`, as a script's `MapChange`
-    /// does (`0x0086ff40(map, entrance, 1)`): the restored debug layer's
-    /// test rooms (docs/restored-content.md). `map` indexes
+    /// does (`0x0086ff40(map, entrance, 1)`): the restored test rooms (docs/restored-content.md). `map` indexes
     /// `eventid.bin`.
     MapJump {
         /// The event's number in `eventid.bin`.
@@ -163,7 +162,13 @@ impl Requests {
 
 /// The boundary before update `frame` (the main thread, `crate::clock`).
 pub(crate) fn boundary(e: &mut Exec, frame: u32) {
-    // a test room asked for with the debug layer's keys (restored::poll_hotkeys)
+    // a test room or developer save asked for with the restored keys (restored::poll_hotkeys)
+    if let Some(n) = crate::restored::take_save() {
+        let r = crate::devsave::load(e, n);
+        crate::log::note(&format!(
+            "restored: developer save {n} at frame {frame}: {r:?}"
+        ));
+    }
     if let Some((map, entrance)) = crate::restored::take_jump() {
         let r = e.call_cdecl(MAP_CHANGE, &[u32::from(map), u32::from(entrance), 1]);
         crate::log::note(&format!(

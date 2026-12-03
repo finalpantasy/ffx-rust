@@ -11,10 +11,15 @@
 # @label Restored content
 # @restart
 enabled = false
-# The developers' debug layer: the game's own debug mode (its debug windows and
-# tweak menus), the test rooms (map warp, story-point warp, flag editor, battle
-# tester) and the 110 developer saves. For players who want to look around and
-# for modders; it is not story content, and it can break your game's progress.
-# @label Developer debug layer
+# The 110 developer saves the game's archive holds. Ctrl+Shift+F5 loads the
+# next one, Ctrl+Shift+F6 the previous. For players who want to look around and
+# for modders; they can break your game's progress.
+# @label Developer saves
 # @restart
-debug-layer = true
+developer-saves = true
+# The developers' test rooms: a map warp (Ctrl+Shift+F1), a story point warp
+# (F2), a flag and scenario editor (F3) and a battle debug menu (F4). They are
+# bare tools, not story content.
+# @label Test rooms
+# @restart
+test-rooms = true
