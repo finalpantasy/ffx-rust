@@ -64,7 +64,7 @@ fn view(class: usize, resource: u32) -> Create<'static> {
     }
 }
 
-fn texture(g: &mut Wgpu, id: u32, desc: [u32; 11], init: &[(u32, u32, Vec<u8>)]) {
+fn texture(g: &mut dyn Backend, id: u32, desc: [u32; 11], init: &[(u32, u32, Vec<u8>)]) {
     let t = Create::Texture {
         dims: 2,
         desc: &desc,
@@ -74,7 +74,7 @@ fn texture(g: &mut Wgpu, id: u32, desc: [u32; 11], init: &[(u32, u32, Vec<u8>)])
 }
 
 /// A 16 x 8 RGBA8 shader resource of one texel value, and its view.
-fn uniform(g: &mut Wgpu, id: u32, srv: u32, rgba: [u8; 4]) {
+fn uniform(g: &mut dyn Backend, id: u32, srv: u32, rgba: [u8; 4]) {
     texture(
         g,
         id,
@@ -131,7 +131,7 @@ fn fixture() -> Option<Wgpu> {
 
 /// The quad over columns `x .. x + w` (full height `h`) of the bound
 /// target, reading the texture behind `srv`.
-fn quad(g: &mut Wgpu, srv: u32, x: u32, w: u32, h: u32) {
+fn quad(g: &mut dyn Backend, srv: u32, x: u32, w: u32, h: u32) {
     g.op(&Op::Viewports(&[[
         x as f32, 0.0, w as f32, h as f32, 0.0, 1.0,
     ]]));
@@ -187,58 +187,54 @@ fn wrong(
 ///
 /// A clear dropped, a clear or copy or resolve moved past its neighbours,
 /// or the draws of one pass reordered, changes a column.
-#[test]
-fn clears_copies_resolves_and_target_changes_keep_their_order() {
-    let Some(mut g) = fixture() else {
-        eprintln!("no wgpu adapter: skipped");
-        return;
-    };
-    texture(&mut g, TARGET, texture_desc(1, RTV_BIND | SRV_BIND), &[]);
+/// The recording of that test on any back end (`g` after [`fixture`]'s).
+fn clears_scenario(g: &mut dyn Backend) {
+    texture(g, TARGET, texture_desc(1, RTV_BIND | SRV_BIND), &[]);
     assert_eq!(g.create(TARGET_RTV, &view(class::RTV, TARGET)), S_OK);
     assert_eq!(g.create(TARGET_SRV, &view(class::SRV, TARGET)), S_OK);
-    texture(&mut g, COPY, texture_desc(1, SRV_BIND), &[]);
+    texture(g, COPY, texture_desc(1, SRV_BIND), &[]);
     assert_eq!(g.create(COPY_SRV, &view(class::SRV, COPY)), S_OK);
-    texture(&mut g, MSAA, texture_desc(4, RTV_BIND), &[]);
+    texture(g, MSAA, texture_desc(4, RTV_BIND), &[]);
     assert_eq!(g.create(MSAA_RTV, &view(class::RTV, MSAA)), S_OK);
-    texture(&mut g, RESOLVED, texture_desc(1, RTV_BIND | SRV_BIND), &[]);
+    texture(g, RESOLVED, texture_desc(1, RTV_BIND | SRV_BIND), &[]);
     assert_eq!(g.create(RESOLVED_SRV, &view(class::SRV, RESOLVED)), S_OK);
-    assert!(g.problems().is_empty(), "{:?}", g.problems());
 
     // columns 0-1: clear, draw, clear (between draws)
     g.op(&Op::Targets(&[BACK_RTV], 0));
     g.op(&Op::ClearTarget(BACK_RTV, clear(1, 1, 1)));
-    quad(&mut g, RED_SRV, 0, 2, 8);
+    quad(g, RED_SRV, 0, 2, 8);
     g.op(&Op::ClearTarget(BACK_RTV, clear(0, 0, 2)));
     // columns 2-3: a draw over the second clear
-    quad(&mut g, ADD_SRV, 2, 2, 8);
+    quad(g, ADD_SRV, 2, 2, 8);
     // columns 4-5: two draws sharing the attachments (order matters)
-    quad(&mut g, RED_SRV, 4, 2, 8);
-    quad(&mut g, ADD_SRV, 4, 2, 8);
+    quad(g, RED_SRV, 4, 2, 8);
+    quad(g, ADD_SRV, 4, 2, 8);
     // another target: cleared red, its left half drawn green
     g.op(&Op::Targets(&[TARGET_RTV], 0));
     g.op(&Op::ClearTarget(TARGET_RTV, clear(3, 0, 0)));
-    quad(&mut g, GREEN_SRV, 0, 8, 8);
+    quad(g, GREEN_SRV, 0, 8, 8);
     // and back: columns 6-7, then the target itself at 8-9
     g.op(&Op::Targets(&[BACK_RTV], 0));
-    quad(&mut g, ADD_SRV, 6, 2, 8);
-    quad(&mut g, TARGET_SRV, 8, 2, 8);
+    quad(g, ADD_SRV, 6, 2, 8);
+    quad(g, TARGET_SRV, 8, 2, 8);
     // a copy of the target, then the target cleared: 10-11 and 12-13
     g.op(&Op::Copy(COPY, TARGET));
     g.op(&Op::ClearTarget(TARGET_RTV, clear(0, 4, 0)));
-    quad(&mut g, COPY_SRV, 10, 2, 8);
-    quad(&mut g, TARGET_SRV, 12, 2, 8);
+    quad(g, COPY_SRV, 10, 2, 8);
+    quad(g, TARGET_SRV, 12, 2, 8);
     // 4x target: cleared blue, its left half drawn red, resolved; 14-15
     g.op(&Op::Targets(&[MSAA_RTV], 0));
     g.op(&Op::ClearTarget(MSAA_RTV, clear(0, 0, 3)));
-    quad(&mut g, RED_SRV, 0, 8, 8);
+    quad(g, RED_SRV, 0, 8, 8);
     g.op(&Op::Resolve([RESOLVED, 0, MSAA, 0, RGBA8]));
     g.op(&Op::Targets(&[BACK_RTV], 0));
-    quad(&mut g, RESOLVED_SRV, 14, 2, 8);
+    quad(g, RESOLVED_SRV, 14, 2, 8);
+}
 
-    assert!(g.problems().is_empty(), "{:?}", g.problems());
-    let image = g.back_buffer_image().expect("an image");
+/// The columns' pixels the recording of [`clears_scenario`] must give.
+fn check_clears(image: &(u32, u32, Vec<u8>)) {
     assert_eq!((image.0, image.1), (16, 8));
-    let bad = wrong(&image, |x| match x {
+    let bad = wrong(image, |x| match x {
         0 | 1 => [0, 0, 102, 255],
         2 | 3 | 6 | 7 => [0, 0, 142, 255],
         4 | 5 => [200, 0, 40, 255],
@@ -249,13 +245,39 @@ fn clears_copies_resolves_and_target_changes_keep_their_order() {
         _ => [0, 0, 153, 255],
     });
     assert!(bad.is_empty(), "(x, y, got, want): {bad:?}");
+}
+
+#[test]
+fn clears_copies_resolves_and_target_changes_keep_their_order() {
+    let Some(mut g) = fixture() else {
+        eprintln!("no wgpu adapter: skipped");
+        return;
+    };
+    clears_scenario(&mut g);
     assert!(g.problems().is_empty(), "{:?}", g.problems());
+    let image = g.back_buffer_image().expect("an image");
+    check_clears(&image);
+    assert!(g.problems().is_empty(), "{:?}", g.problems());
+}
+
+/// The same recording through the render worker
+/// ([`super::super::async_backend`]): the pixels do not change.
+#[test]
+fn the_render_worker_keeps_the_clears_copies_and_resolves() {
+    let Some(g) = fixture() else {
+        eprintln!("no wgpu adapter: skipped");
+        return;
+    };
+    let mut g = super::super::async_backend::AsyncBackend::new(Box::new(g), std::sync::Weak::new());
+    clears_scenario(&mut g);
+    let image = g.back_buffer_image().expect("an image");
+    check_clears(&image);
 }
 
 /// One frame at the back buffer's current size `(w, h)`: a new view of
 /// it, cleared, the left `w / 2` columns drawn red, blue added over the
 /// whole buffer, presented, read back and checked, the view released.
-fn frame_at(g: &mut Wgpu, (w, h): (u32, u32), level: u8) {
+fn frame_at(g: &mut dyn Backend, (w, h): (u32, u32), level: u8) {
     assert_eq!(g.back_buffer(BACK), S_OK);
     assert_eq!(g.back_buffer_size(), Some((w, h)));
     assert_eq!(g.create(BACK_RTV, &view(class::RTV, BACK)), S_OK);
@@ -281,7 +303,6 @@ fn frame_at(g: &mut Wgpu, (w, h): (u32, u32), level: u8) {
     // DXGI: every reference released before ResizeBuffers
     g.op(&Op::Targets(&[], 0));
     g.release(BACK_RTV);
-    assert!(g.problems().is_empty(), "{:?}", g.problems());
 }
 
 /// Successive `ResizeBuffers` with no window: grow (to a width whose rows
@@ -289,14 +310,9 @@ fn frame_at(g: &mut Wgpu, (w, h): (u32, u32), level: u8) {
 /// on one axis (that axis keeps the current size), and back to the first
 /// size. Every size gets a frame drawn, presented and read back, the last
 /// one at the first size.
-#[test]
-fn back_buffer_resizes_draw_and_read_back_at_each_size() {
-    let Some(mut g) = fixture() else {
-        eprintln!("no wgpu adapter: skipped");
-        return;
-    };
+fn resize_sequence(g: &mut dyn Backend) {
     g.release(BACK_RTV);
-    frame_at(&mut g, (16, 8), 1);
+    frame_at(g, (16, 8), 1);
     for (i, (ask, got)) in [
         ((100, 30), (100, 30)),
         ((7, 3), (7, 3)),
@@ -314,6 +330,104 @@ fn back_buffer_resizes_draw_and_read_back_at_each_size() {
         );
         // the old buffer is gone until the next GetBuffer
         assert_eq!(g.back_buffer_size(), None, "{ask:?}");
-        frame_at(&mut g, got, 2 + i as u8 % 3);
+        frame_at(g, got, 2 + i as u8 % 3);
     }
+}
+
+#[test]
+fn back_buffer_resizes_draw_and_read_back_at_each_size() {
+    let Some(mut g) = fixture() else {
+        eprintln!("no wgpu adapter: skipped");
+        return;
+    };
+    resize_sequence(&mut g);
+    assert!(g.problems().is_empty(), "{:?}", g.problems());
+}
+
+/// The same sizes through the render worker: its `back_buffer_size` is the
+/// worker's last, as the layer's overlay reads it.
+#[test]
+fn the_render_worker_resizes_and_reads_back_at_each_size() {
+    let Some(g) = fixture() else {
+        eprintln!("no wgpu adapter: skipped");
+        return;
+    };
+    let mut g = super::super::async_backend::AsyncBackend::new(Box::new(g), std::sync::Weak::new());
+    resize_sequence(&mut g);
+}
+
+/// A texture the growth test rewrites, and its view.
+const GROW: u32 = 70;
+const GROW_SRV: u32 = 71;
+
+/// One frame of `updates` rewrites of a 16 x 8 texture (the last one
+/// `rgba`), the texture drawn over the back buffer, presented and read
+/// back. The updates' bytes go through the upload arena, which a frame
+/// with enough of them has to grow before it writes.
+fn growth_frame(g: &mut dyn Backend, updates: u32, rgba: [u8; 4]) {
+    assert_eq!(g.back_buffer(BACK), S_OK);
+    assert_eq!(g.create(BACK_RTV, &view(class::RTV, BACK)), S_OK);
+    g.op(&Op::Targets(&[BACK_RTV], 0));
+    g.op(&Op::ClearTarget(BACK_RTV, clear(0, 0, 0)));
+    for i in 0..updates {
+        let c = if i + 1 == updates {
+            rgba
+        } else {
+            [i as u8, 7, 9, 255]
+        };
+        g.op(&Op::Update(GROW, 0, None, &c.repeat(16 * 8), 64, 0));
+    }
+    quad(g, GROW_SRV, 0, 16, 8);
+    assert_eq!(g.present(0, 0), S_OK);
+    let image = g.back_buffer_image().expect("an image");
+    let bad = wrong(&image, |_| rgba);
+    assert!(
+        bad.is_empty(),
+        "{updates} updates (x, y, got, want): {bad:?}"
+    );
+    g.op(&Op::Targets(&[], 0));
+    g.release(BACK_RTV);
+}
+
+/// Frames that grow the upload arena (a small one, then two that need
+/// more than the 64 KiB it starts with, then a small one again).
+fn growth_sequence(g: &mut dyn Backend) {
+    g.release(BACK_RTV);
+    texture(
+        g,
+        GROW,
+        texture_desc(1, SRV_BIND),
+        &[(64, 0, [1, 2, 3, 255].repeat(16 * 8))],
+    );
+    assert_eq!(g.create(GROW_SRV, &view(class::SRV, GROW)), S_OK);
+    for (updates, rgba) in [
+        (1, [0, 100, 0, 255]),
+        (200, [100, 0, 0, 255]),
+        (900, [0, 0, 200, 255]),
+        (2, [50, 60, 70, 255]),
+    ] {
+        growth_frame(g, updates, rgba);
+    }
+}
+
+#[test]
+fn a_frame_that_grows_the_upload_arena_draws_what_was_written() {
+    let Some(mut g) = fixture() else {
+        eprintln!("no wgpu adapter: skipped");
+        return;
+    };
+    growth_sequence(&mut g);
+    assert!(g.problems().is_empty(), "{:?}", g.problems());
+}
+
+/// The same through the render worker: the arena is the worker's alone,
+/// grown by the flush that uploads it.
+#[test]
+fn the_render_worker_draws_a_frame_that_grows_the_upload_arena() {
+    let Some(g) = fixture() else {
+        eprintln!("no wgpu adapter: skipped");
+        return;
+    };
+    let mut g = super::super::async_backend::AsyncBackend::new(Box::new(g), std::sync::Weak::new());
+    growth_sequence(&mut g);
 }

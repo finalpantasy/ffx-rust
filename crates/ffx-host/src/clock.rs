@@ -797,7 +797,11 @@ fn present_flip(e: &mut Exec, args: &Args) -> Ret {
     clock(e).flip_time.add(t.elapsed());
     drop(span);
     crate::perf::frame_edge(crate::perf::Role::Render, false);
-    clock(e).pacing.record(crate::pacing::Event::FlipReturn);
+    // with the back end on its worker, the stamp is the frame's shown
+    // ([`crate::gfx::async_backend`])
+    if !crate::gfx::async_backend::worker_stamps() {
+        clock(e).pacing.record(crate::pacing::Event::FlipReturn);
+    }
     crate::hitch::end(crate::hitch::Kind::Flip);
     crate::harness::after_present_flip();
     let c = clock(e);

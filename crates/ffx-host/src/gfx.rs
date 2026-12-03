@@ -41,6 +41,7 @@ use crate::com_methods::{CLASSES, Returns, class};
 use crate::exec::{Exec, Shared, Stop};
 use crate::table::{Args, Ret};
 
+pub mod async_backend;
 mod composite;
 pub mod gate;
 pub mod overlay;
@@ -49,6 +50,7 @@ pub mod split;
 pub mod trace;
 #[cfg(feature = "gfx-wgpu")]
 pub mod wgpu;
+mod wire;
 
 /// `D3D_FEATURE_LEVEL_11_0`.
 pub const FEATURE_LEVEL_11_0: u32 = 0xb000;
@@ -195,6 +197,39 @@ pub fn wgpu_backend(
         );
         Box::new(Null::default())
     }
+}
+
+/// Whether the wgpu back end runs on its own thread
+/// ([`async_backend::AsyncBackend`]): only with `FFX_HOST_ASYNC_BACKEND=1`
+/// (off by default). Never with another back end, a gate capture, a trace
+/// on file, a run that stops after some presents (the replays' and the
+/// gates' way), or VR.
+fn async_backend_wanted(config: &Config, name: &str) -> bool {
+    let on = matches!(
+        std::env::var("FFX_HOST_ASYNC_BACKEND").ok().as_deref(),
+        Some("1" | "on" | "true")
+    );
+    on && name == "wgpu"
+        && !config.gate
+        && config.stop_after_presents.is_none()
+        && std::env::var_os("FFX_HOST_GFX_TRACE").is_none_or(|v| v.is_empty())
+        && crate::xr::requested().is_none()
+}
+
+/// `backend` on a worker thread when [`async_backend_wanted`].
+fn on_worker_if_wanted(
+    backend: Box<dyn Backend>,
+    config: &Config,
+    shared: &Arc<Shared>,
+) -> Box<dyn Backend> {
+    if !async_backend_wanted(config, backend.name()) {
+        return backend;
+    }
+    crate::log::note("gfx: the back end runs on a render worker thread");
+    Box::new(async_backend::AsyncBackend::new(
+        backend,
+        Arc::downgrade(shared),
+    ))
 }
 
 /// How the layer runs ([`crate::Options::gfx`]).
@@ -1287,6 +1322,8 @@ impl Gfx {
             Choice::Wgpu => wgpu_backend(wgpu_window()),
         };
         backend.attach_run(e.shared());
+        // the back end on its own thread, where that is wanted
+        let backend = on_worker_if_wanted(backend, &config, e.shared());
         // `FFX_HOST_GFX_TRACE`: every back-end call on file too ([`trace`])
         let backend = match std::env::var_os("FFX_HOST_GFX_TRACE").filter(|v| !v.is_empty()) {
             Some(path) => match trace::Tee::create(std::path::Path::new(&path)) {
@@ -1553,6 +1590,7 @@ impl Gfx {
         if h == 0 {
             return (E_OUTOFMEMORY, 0);
         }
+        crate::perf::sync_call("create");
         let hr = self.backend.create(h, what);
         if hr >> 31 != 0 {
             e.mem().write(out, 0u32);
@@ -2078,6 +2116,7 @@ impl Gfx {
         // READ, READ_WRITE: what the GPU has
         if kind == 1 || kind == 3 {
             let mut buf = bytes(&e.mem(), copy + off, size);
+            crate::perf::sync_call("map_read");
             if self.backend.read(id, sub, row, &mut buf) {
                 e.mem().write_bytes(copy + off, &buf);
             }
@@ -2598,6 +2637,7 @@ impl Gfx {
             ("IDXGISwapChain", "GetBuffer") => {
                 if a[1] == 0 {
                     let b = self.back_buffer;
+                    crate::perf::sync_call("back_buffer");
                     let hr = self.backend.back_buffer(b);
                     if hr == S_OK {
                         self.hand_out(e, b, a[3])
@@ -3063,6 +3103,7 @@ impl Gfx {
             Ctx::GetData => {
                 // (query, data, size, flags)
                 let mut out = vec![0u8; a[3].min(64) as usize];
+                crate::perf::sync_call("get_data");
                 let hr = self.backend.query_data(a[1], &mut out);
                 if a[2] != 0 {
                     e.mem().write_bytes(a[2], &out);
@@ -3224,7 +3265,7 @@ pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
     crate::perf::count(crate::perf::Count::Methods, 1);
     let shared = Arc::clone(e.shared());
     let mut slot = lock_layer(&shared);
-    let _perf = crate::perf::span(crate::perf::Kind::D3d11);
+    let perf = crate::perf::span(crate::perf::Kind::D3d11);
     let Some(g) = slot.as_mut() else {
         return Ret::eax(E_NOTIMPL);
     };
@@ -3238,7 +3279,13 @@ pub fn method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
         _ => g.call(e, class, iface, name, a),
     };
     log_call(g, class, name, &args.stack, r);
-    method_ret(returns, r)
+    let ret = method_ret(returns, r);
+    // a `Present` that queued its frame for the render worker waits for
+    // the frame before it here, with the layer's lock released
+    drop(slot);
+    drop(perf);
+    async_backend::wait_for_pending_present();
+    ret
 }
 
 /// The layer's lock, the wait for it kept apart in the frame time window
@@ -3353,7 +3400,7 @@ pub(crate) fn direct(e: &Exec, index: usize, stack: &[u32]) -> Ret {
     DIRECT_CALLS.with(|n| n.set(n.get() + 1));
     crate::perf::count(crate::perf::Count::Methods, 1);
     let mut slot = lock_layer(e.shared());
-    let _perf = crate::perf::span(crate::perf::Kind::D3d11);
+    let perf = crate::perf::span(crate::perf::Kind::D3d11);
     let Some(g) = slot.as_mut() else {
         return Ret::eax(E_NOTIMPL);
     };
@@ -3371,7 +3418,13 @@ pub(crate) fn direct(e: &Exec, index: usize, stack: &[u32]) -> Ret {
         }
     };
     log_call(g, usize::from(d.class), d.name, stack, r);
-    method_ret(d.returns, r)
+    let ret = method_ret(d.returns, r);
+    // a `Present` that queued its frame for the render worker waits for
+    // the frame before it here, with the layer's lock released
+    drop(slot);
+    drop(perf);
+    async_backend::wait_for_pending_present();
+    ret
 }
 
 fn hex_list(w: &[u32]) -> String {

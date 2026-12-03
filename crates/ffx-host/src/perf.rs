@@ -70,10 +70,14 @@ pub enum Kind {
     GfxPoll,
     /// A read-back (a map of a GPU resource, a query, a screenshot).
     GfxRead,
+    /// The render worker's turn on one message of its queue
+    /// ([`crate::gfx::async_backend`]): decoding the records and the calls
+    /// outside the spans above.
+    GfxWorker,
 }
 
 /// Every kind, in the order of the report.
-pub const KINDS: [Kind; 18] = [
+pub const KINDS: [Kind; 19] = [
     Kind::Update,
     Kind::Boundary,
     Kind::Flip,
@@ -92,6 +96,7 @@ pub const KINDS: [Kind; 18] = [
     Kind::GfxPollWait,
     Kind::GfxPoll,
     Kind::GfxRead,
+    Kind::GfxWorker,
 ];
 
 impl Kind {
@@ -117,6 +122,7 @@ impl Kind {
             Kind::GfxPollWait => "gfx_poll_wait",
             Kind::GfxPoll => "gfx_poll",
             Kind::GfxRead => "gfx_read",
+            Kind::GfxWorker => "gfx_work",
         }
     }
 }
@@ -131,9 +137,12 @@ pub enum Role {
     Render,
     /// Any other game thread (jobs, the loader, FMOD).
     Other,
+    /// The render worker ([`crate::gfx::async_backend`]): the back end's
+    /// work, when it runs off the render thread.
+    Gfx,
 }
 
-const ROLES: [Role; 3] = [Role::Main, Role::Render, Role::Other];
+const ROLES: [Role; 4] = [Role::Main, Role::Render, Role::Other, Role::Gfx];
 
 impl Role {
     fn name(self) -> &'static str {
@@ -141,6 +150,7 @@ impl Role {
             Role::Main => "main",
             Role::Render => "render",
             Role::Other => "other",
+            Role::Gfx => "gfx_worker",
         }
     }
 }
@@ -299,10 +309,7 @@ pub fn segments(edges: &[(u64, Edge)], end: u64, in_frame: bool) -> Vec<(u64, u6
 /// The time two threads spent in each pair of states: every instant both
 /// lists cover lands in exactly one cell.
 #[must_use]
-pub fn cells(
-    a: &[(u64, u64, State)],
-    b: &[(u64, u64, State)],
-) -> BTreeMap<(State, State), u64> {
+pub fn cells(a: &[(u64, u64, State)], b: &[(u64, u64, State)]) -> BTreeMap<(State, State), u64> {
     let mut out = BTreeMap::new();
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -357,7 +364,7 @@ struct Total {
     max: AtomicU64,
 }
 
-static TOTALS: [[Total; KINDS.len()]; 3] = [const { [const { Total::new() }; KINDS.len()] }; 3];
+static TOTALS: [[Total; KINDS.len()]; 4] = [const { [const { Total::new() }; KINDS.len()] }; 4];
 
 impl Total {
     const fn new() -> Self {
@@ -416,6 +423,54 @@ const COUNTS: [(Count, &str); 7] = [
 
 static COUNTERS: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
 
+/// Named tallies of the window ([`tally`], [`sync_call`]), in the order
+/// first seen.
+static TALLIES: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// Adds `n` to the window's tally `name` (the report's `tally` entries:
+/// back-end calls that wait for the GPU, the render thread's waits).
+pub fn tally(name: &'static str, n: u64) {
+    if !on() {
+        return;
+    }
+    let Ok(mut v) = TALLIES.lock() else {
+        return;
+    };
+    match v.iter_mut().find(|(k, _)| *k == name) {
+        Some((_, c)) => *c += n,
+        None => v.push((name, n)),
+    }
+}
+
+/// A back-end call of the kind that waits for the GPU or the surface
+/// (`name`: a map for reading, a query's data, a read-back, a screenshot):
+/// tallied, and the first one of each name put into the notes with its
+/// call stack, so a queue in front of the back end knows what it cannot
+/// answer ahead.
+pub fn sync_call(name: &'static str) {
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    if !on() {
+        return;
+    }
+    tally(name, 1);
+    let first = SEEN.lock().is_ok_and(|mut s| {
+        if s.contains(&name) {
+            false
+        } else {
+            s.push(name);
+            true
+        }
+    });
+    if first {
+        let stack = std::backtrace::Backtrace::force_capture().to_string();
+        let short: String = stack.chars().take(1800).collect();
+        crate::log::note(&format!(
+            "perf: first sync call {name}:
+{short}"
+        ));
+    }
+}
+
 /// The window's shared state.
 #[derive(Debug)]
 struct Window {
@@ -442,6 +497,8 @@ thread_local! {
     static STACK: RefCell<Stack> = const { RefCell::new(Stack { open: Vec::new() }) };
     /// This thread's game id (0: not a game thread yet).
     static THREAD: Cell<u32> = const { Cell::new(0) };
+    /// Whether this is the render worker's thread ([`mark_gfx_worker`]).
+    static GFX_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
 fn epoch() -> Instant {
@@ -470,7 +527,16 @@ pub fn set_render(id: u32) {
     RENDER.store(id, Ordering::Relaxed);
 }
 
+/// This host thread is the render worker's: its spans count under
+/// [`Role::Gfx`].
+pub fn mark_gfx_worker() {
+    GFX_WORKER.with(|w| w.set(true));
+}
+
 fn role() -> Role {
+    if GFX_WORKER.with(Cell::get) {
+        return Role::Gfx;
+    }
     let id = THREAD.with(Cell::get);
     if id == crate::exec::MAIN_THREAD {
         Role::Main
@@ -559,7 +625,7 @@ pub fn blocked(import: &'static str, object: u32, port: u32, sleep: bool, t: Ins
     let d = Duration::from_nanos(dn);
     closed(if sleep { Kind::Sleep } else { Kind::Wait }, d);
     let role = role();
-    if role == Role::Other {
+    if matches!(role, Role::Other | Role::Gfx) {
         return;
     }
     let short = d < TIMELINE_MIN;
@@ -598,7 +664,7 @@ pub fn blocked(import: &'static str, object: u32, port: u32, sleep: bool, t: Ins
 /// The main thread's update (`Role::Main`) or the render thread's flip
 /// (`Role::Render`) begins or ends now.
 pub fn frame_edge(role: Role, begin: bool) {
-    if role == Role::Other {
+    if matches!(role, Role::Other | Role::Gfx) {
         return;
     }
     IN_FRAME[role as usize].store(begin, Ordering::Relaxed);
@@ -643,6 +709,9 @@ pub fn start(updates: u32, flips: u32) -> Result<(), &'static str> {
     }
     for c in &COUNTERS {
         c.store(0, Ordering::Relaxed);
+    }
+    if let Ok(mut v) = TALLIES.lock() {
+        v.clear();
     }
     let start = Instant::now();
     FLOOR.store(ns(start), Ordering::Relaxed);
@@ -719,6 +788,11 @@ pub fn stop(
             COUNTERS[c as usize].load(Ordering::Relaxed)
         );
     }
+    if let Ok(v) = TALLIES.lock() {
+        for (name, n) in v.iter() {
+            let _ = write!(out, "; tally {name} {n}");
+        }
+    }
     let main = segments(&w.edges[0], end, w.in_frame[0]);
     let render = segments(&w.edges[1], end, w.in_frame[1]);
     for ((a, b), t) in cells(&main, &render) {
@@ -733,7 +807,11 @@ pub fn stop(
     let mut owners: Vec<_> = w.owners.into_iter().collect();
     owners.sort_by(|a, b| b.1.1.cmp(&a.1.1));
     for ((role, import, object, port), (n, t)) in owners.into_iter().take(24) {
-        let port = if port == 0 { "-".to_string() } else { name(port) };
+        let port = if port == 0 {
+            "-".to_string()
+        } else {
+            name(port)
+        };
         let _ = write!(
             out,
             "; wait {} {import} {object:#x} {port} {n} {:.3}",
