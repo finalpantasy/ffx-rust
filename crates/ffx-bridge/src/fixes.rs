@@ -51,11 +51,17 @@ pub enum Fix {
     /// `english-text-typos`: typos in the English game text are corrected
     /// as the tables load.
     EnglishTextTypos,
+    /// `rng-seed-entropy`: a new game's random numbers start from more than
+    /// the 256 seeds the clock's bytes give.
+    RngSeedEntropy,
+    /// `auto-item-ko-wearer`: Auto-Potion and Auto-Med are not queued for a
+    /// wearer the hit knocked out.
+    AutoItemKoWearer,
 }
 
 impl Fix {
     /// Every fix, in bit order.
-    pub const ALL: [Fix; 10] = [
+    pub const ALL: [Fix; 12] = [
         Fix::FarplaneVideo,
         Fix::BattleOver16Hits,
         Fix::RumbleGraded,
@@ -66,6 +72,8 @@ impl Fix {
         Fix::XinputSlotOrder,
         Fix::BribeGilOverflow,
         Fix::EnglishTextTypos,
+        Fix::RngSeedEntropy,
+        Fix::AutoItemKoWearer,
     ];
 
     /// The id players and `FFX_FIXES` use (the settings key).
@@ -82,6 +90,8 @@ impl Fix {
             Fix::XinputSlotOrder => "xinput-slot-order",
             Fix::BribeGilOverflow => "bribe-gil-overflow",
             Fix::EnglishTextTypos => "english-text-typos",
+            Fix::RngSeedEntropy => "rng-seed-entropy",
+            Fix::AutoItemKoWearer => "auto-item-ko-wearer",
         }
     }
 

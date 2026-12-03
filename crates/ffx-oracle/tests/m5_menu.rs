@@ -6085,7 +6085,7 @@ fn r5b1_clock_seed_matches_the_original() {
                 Conv::Cdecl,
                 &[],
                 8,
-                |m, ebp| Out::U32(mn::clock_seed(m, ebp - 8)),
+                |m, ebp| Out::U32(mn::clock_seed_with(m, ebp - 8, None)),
             );
         }
     });
