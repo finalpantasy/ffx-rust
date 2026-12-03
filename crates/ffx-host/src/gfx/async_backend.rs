@@ -18,8 +18,8 @@
 //!   `Update` of [`BIG`] bytes or more (a 4K Flash image is 33 MB) goes in
 //!   a slab of its own, taken from the big slabs the worker gave back: a
 //!   new vector that size costs its pages' first touch (about 3 ms at
-//!   33 MB) on the render thread. The worker gives every slab of [`BIG`]
-//!   or more back to that pool, which is emptied once big updates stop
+//!   33 MB) on the render thread. The worker gives every slab sent that
+//!   way back to that pool, which is emptied once big updates stop
 //!   ([`BIG_IDLE`]); before, a slab over 8 MB was dropped after its run
 //!   and the next 4K image paid for a new one.
 //! - Calls that return something the game uses (`create`, `read`, the
@@ -64,6 +64,8 @@ const SLAB: usize = 64 * 1024;
 /// Messages the queue holds before the render thread waits in `send`
 /// (the frames' own limit is [`wait_for_pending_present`]'s).
 const QUEUE: usize = 256;
+/// A recycled normal slab bigger than this is dropped, not kept.
+const KEEP: usize = 8 << 20;
 /// An `Update` with this many bytes or more goes in a big slab of its own.
 const BIG: usize = 1 << 20;
 /// The big slabs given back are dropped after this many presents without
@@ -115,6 +117,9 @@ enum Reply {
 enum Msg {
     /// Records, in order.
     Records(Vec<u8>),
+    /// Records in a big slab ([`AsyncBackend::send_big`]): it goes back to
+    /// the big pool, whatever its size.
+    Big(Vec<u8>),
     Req(Req, Instant),
 }
 
@@ -341,7 +346,7 @@ impl AsyncBackend {
         let full = std::mem::replace(&mut slab.0, small);
         drop(slab);
         if let Some(tx) = &self.tx
-            && tx.send(Msg::Records(full)).is_err()
+            && tx.send(Msg::Big(full)).is_err()
         {
             self.st.failed.store(true, Ordering::Release);
         }
@@ -625,7 +630,8 @@ impl Worker {
             }
             let _span = crate::perf::span(crate::perf::Kind::GfxWorker);
             match msg {
-                Msg::Records(buf) => self.records(buf),
+                Msg::Records(buf) => self.records(buf, false),
+                Msg::Big(buf) => self.records(buf, true),
                 Msg::Req(req, sent) => {
                     crate::perf::tally(
                         "ask_queue_us",
@@ -642,7 +648,7 @@ impl Worker {
         }
     }
 
-    fn records(&mut self, buf: Vec<u8>) {
+    fn records(&mut self, buf: Vec<u8>, big: bool) {
         let mut d = Dec { b: &buf, at: 0 };
         while d.at < buf.len() {
             let ok = match d.u8() {
@@ -668,9 +674,11 @@ impl Worker {
         }
         let mut buf = buf;
         buf.clear();
-        if buf.capacity() >= BIG {
+        // a slab that went out as a big one comes back to the big pool;
+        // the others keep the small spares' rule ([`KEEP`])
+        if big {
             let _ = self.big.send(buf);
-        } else {
+        } else if buf.capacity() <= KEEP {
             let _ = self.spare.send(buf);
         }
     }
@@ -953,9 +961,10 @@ mod tests {
         }
         // the worker gave the big slab back after each run: it is reused
         let back = std::iter::from_fn(|| b.big.try_recv().ok()).count();
-        // (two at most: the render thread records a frame while the
-        // worker runs the one before)
-        assert!((1..=2).contains(&back), "{back} big slabs went round");
+        // (at least one is reused; at most one for each frame, when the
+        // worker had not given the one before back yet: that depends on
+        // the two threads' timing)
+        assert!((1..=3).contains(&back), "{back} big slabs went round");
         // nothing big for longer than BIG_IDLE presents: the pool is empty
         b.op(&Op::Update(7, 0, None, &image, 16, 0));
         for _ in 0..=BIG_IDLE {
@@ -963,6 +972,23 @@ mod tests {
             wait_for_pending_present();
         }
         b.drain();
+        assert!(b.big.try_recv().is_err());
+    }
+
+    /// A normal slab grown to between 1 and 8 MB by a large record that is
+    /// not a big `Update` still goes back to the small spares, not to the
+    /// big pool.
+    #[test]
+    fn a_normal_slab_grown_past_one_megabyte_stays_a_spare() {
+        let (rec, _calls) = Rec::new();
+        let mut b = started(rec);
+        let data = vec![5u8; 2 << 20];
+        b.op(&Op::Unmapped(3, 0, 16, 0, &data, None));
+        b.drain();
+        // the worker has run the slab and given it back
+        let spare =
+            std::iter::from_fn(|| b.spare.try_recv().ok()).find(|s| s.capacity() >= data.len());
+        assert!(spare.is_some(), "the grown slab is a spare again");
         assert!(b.big.try_recv().is_err());
     }
 

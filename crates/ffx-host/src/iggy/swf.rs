@@ -80,7 +80,10 @@ impl Drawn {
             Req::Draw(..) => {}
             Req::Size(p, size) => {
                 if self.size.insert(*p, *size) != Some(*size) {
-                    self.drop_image(*p);
+                    // its bytes are for the old size (a 4K movie resized
+                    // small would keep 33 MB inside a small image): no spare
+                    self.images.remove(p);
+                    self.stale.remove(p);
                 }
             }
             Req::Event(p, super::Event::Move { x, y }) => {
@@ -444,7 +447,8 @@ impl Stages {
     }
 
     /// The trace line (`FFX_HOST_SWF_TRACE`): why, the process's private
-    /// MB, each player's display size and kept image, the device's report.
+    /// MB, each player's display size, kept image and spare bytes (`kept+spare`,
+    /// in K), the device's report.
     fn trace(&self, why: &str) {
         let mut players: Vec<_> = self
             .players
@@ -452,7 +456,8 @@ impl Stages {
             .map(|(p, s)| {
                 let (w, h) = s.size();
                 let kept = self.drawn.images.get(p).map_or(0, |i| i.2.len() >> 10);
-                format!("{p:#x}={w}x{h}/{kept}K")
+                let spare = self.drawn.stale.get(p).map_or(0, |i| i.2.capacity() >> 10);
+                format!("{p:#x}={w}x{h}/{kept}K+{spare}K")
             })
             .collect();
         players.sort();
@@ -721,6 +726,14 @@ mod tests {
         d.after(&Req::Tick(7));
         d.after(&Req::Destroy(7));
         assert!(d.stale.is_empty() || !d.stale.contains_key(&7));
+        assert_eq!(d.take_spare(7).capacity(), 0);
+        // a new display size gives up the spare: its bytes are for the old one
+        d.after(&Req::Size(7, (32, 32)));
+        d.images.insert(7, Image::new((32, 32, vec![7; 4096])));
+        d.after(&Req::Tick(7));
+        assert!(d.stale.contains_key(&7));
+        d.after(&Req::Size(7, (8, 8)));
+        assert!(!d.stale.contains_key(&7));
         assert_eq!(d.take_spare(7).capacity(), 0);
     }
 

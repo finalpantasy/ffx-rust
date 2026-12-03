@@ -482,6 +482,97 @@ mod tests {
         assert!(!o.holds(1, &c));
     }
 
+    /// A back end that counts the `Update`s of the composite's textures.
+    struct Updates(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+
+    impl super::super::Backend for Updates {
+        fn name(&self) -> &'static str {
+            "updates"
+        }
+        fn create_device(&mut self, _: &super::super::SwapChainDesc, _: u32) -> u32 {
+            0
+        }
+        fn back_buffer(&mut self, _: u32) -> u32 {
+            0
+        }
+        fn create(&mut self, _: u32, _: &Create<'_>) -> u32 {
+            0
+        }
+        fn release(&mut self, _: u32) {}
+        fn op(&mut self, op: &Op<'_>) {
+            if let Op::Update(id, ..) = op {
+                self.0.lock().unwrap().push(*id);
+            }
+        }
+        fn read(&mut self, _: u32, _: u32, _: u32, _: &mut [u8]) -> bool {
+            false
+        }
+        fn query_data(&mut self, _: u32, _: &mut [u8]) -> u32 {
+            0
+        }
+        fn present(&mut self, _: u32, _: u32) -> u32 {
+            0
+        }
+    }
+
+    /// The decision to skip the upload, through `Gfx::composite` itself:
+    /// the same image drawn again updates nothing; the bytes the stage took
+    /// back for its next draw (a new `Arc`, the same allocation of bytes)
+    /// update the texture; two images of one size drawn in turn update at
+    /// every draw. Needs `FFX_GAME_DIR` (`Gfx::new` boots the image).
+    #[test]
+    fn composite_updates_a_slot_only_for_an_image_it_does_not_hold() {
+        use super::super::{Choice, Config, SwapChainDesc};
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("FFX_GAME_DIR is not set; skipping");
+            return;
+        };
+        let e = crate::boot(&std::path::Path::new(&dir).join("FFX.exe")).unwrap();
+        let config = Config {
+            backend: Choice::Null,
+            no_record: true,
+            ..Config::default()
+        };
+        let desc = SwapChainDesc([1280, 720, 60, 1, 0x1c, 0, 0, 1, 0, 0x20, 1, 0, 1, 0, 0]);
+        let mut g = Gfx::new(&e, config, desc, 0).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        g.backend = Box::new(Updates(std::sync::Arc::clone(&seen)));
+        let updates = || seen.lock().unwrap().len();
+        let (w, h) = (4, 2);
+        let a: Image = Arc::new((w, h, vec![1; 32]));
+        // the first draw makes the texture from the image: no `Update`
+        assert!(g.composite(2, (0, 0), &a));
+        assert_eq!(updates(), 0);
+        // the same image, every frame: nothing to upload
+        for _ in 0..5 {
+            assert!(g.composite(2, (0, 0), &Arc::clone(&a)));
+        }
+        assert_eq!(updates(), 0, "the held image is not uploaded again");
+        // the stage recycles the bytes into a new image: one update, then
+        // that image is the one held
+        let bytes = Arc::try_unwrap(a).unwrap().2;
+        let c: Image = Arc::new((w, h, bytes));
+        assert!(g.composite(2, (0, 0), &c));
+        assert_eq!(updates(), 1, "recycled bytes are a new image");
+        assert!(g.composite(2, (0, 0), &c));
+        assert_eq!(updates(), 1);
+        // two players of one size share a slot: drawn in turn, each draw
+        // brings the other's image
+        let p: Image = Arc::new((w, h, vec![2; 32]));
+        let q: Image = Arc::new((w, h, vec![3; 32]));
+        for _ in 0..3 {
+            assert!(g.composite(2, (0, 0), &p));
+            assert!(g.composite(2, (0, 0), &q));
+        }
+        assert_eq!(updates(), 1 + 6);
+        // and the image of another size has its own slot, which keeps its
+        let big: Image = Arc::new((8, 4, vec![4; 128]));
+        assert!(g.composite(2, (0, 0), &big));
+        assert!(g.composite(2, (0, 0), &big));
+        assert!(g.composite(2, (0, 0), &q));
+        assert_eq!(updates(), 1 + 6, "a slot of another size is not disturbed");
+    }
+
     #[test]
     fn a_new_size_past_the_slots_gives_up_the_oldest_in_turn() {
         let mut o = Objects::default();
