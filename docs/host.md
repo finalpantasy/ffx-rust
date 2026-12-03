@@ -1527,6 +1527,68 @@ buffer (`None`: the old behaviour, Windows unchanged). Offscreen wgpu
 takes the size it is given and keeps a dimension given as 0; on the
 Windows platform's window it resizes as on the native one.
 
+**Pipeline cache and warm-up** (`src/gfx/wgpu/warm.rs`, `pipecache.rs`;
+2026-12-02, lane shadercache). A pipeline is made the first time a draw
+needs it: the shaders are translated to WGSL, made into modules and the
+pipeline is made, on the render thread and inside the frame. That can
+be a hitch the first time an effect, a shader or a blend state shows;
+**how large one is has not been measured** (no quiet before and after
+runs exist yet), and neither has the gain from what follows. The back end
+counts these first uses (`PipeStats`): pipelines and shader pairs made on the
+render thread per frame, with the time they took. A frame whose first uses
+took 2 ms or more is a `gfx wgpu: first use: present N: ...` note (the
+first 300), and the totals are in the last note, at exit. `pacing stop`
+(harness) also reports `flip_max_ms` and `flip_over_2x_p50`, the flips more
+than twice the median interval after the previous one.
+
+Two things aim to take the first use out of the frame (the warm-up
+worker is off until a measurement supports it):
+
+- The driver's pipeline cache (wgpu's `PipelineCache`, the feature
+  `PIPELINE_CACHE`, which only Vulkan has in wgpu 30; Direct3D 12 keeps its
+  own cache in the driver). It is created from a file in the user's cache
+  folder (`%LOCALAPPDATA%\ffx-rust\pipeline-cache`; `FFX_HOST_PIPELINE_CACHE_DIR`
+  names another) and written back (on a thread) within 3 s of the
+  pipelines changing, and at a normal drop of the back end (the game's
+  exit does not drop it). The file is wgpu's data behind a header with a magic, a kind, a
+  key (the API, GPU, driver version, ffx-host's version and the running
+  executable's size and time; a build against another wgpu is another
+  executable), the length and a checksum; another key, a cut file or a
+  flipped byte is ignored, and wgpu checks its own header on top
+  (`fallback: true` starts an empty cache for data it does not take). When
+  the device opens, the driver files of other keys for the same API are
+  removed (a rebuilt executable or a new driver makes a new key and the old
+  file is never read again), and the oldest of the rest go while the
+  folder's driver files take more than 512 MB. Writes happen one at a time
+  and an older write never replaces a newer one.
+- The warm-up list (`warmup-<api>-<key>.bin`, the same folder): the
+  pipelines a session made, each as its inputs (both shaders' bytecode, held
+  once per list; the vertex layout; the blend, depth and raster
+  descriptions; the topology, index format, sample mask, strides, target
+  and depth formats, sample count). The latest session's pipelines come
+  first, then the older ones, up to 3000. A worker thread (`ffx-warmup`)
+  reads the list at device creation (only with `FFX_HOST_WARMUP=1`), in
+  order, and makes each shader pair
+  and pipeline on the same device; the render thread takes what the worker
+  made into its tables each frame (`Wgpu::frame_end`), unless the game
+  linked that pair first (then the worker's pipelines are over another
+  layout object and are dropped). A pipeline taken in counts as used: it
+  goes into this session's list, so the next list keeps it up front. A list
+  that does not decode, or one with bytes left over, is ignored whole. A
+  device opened again saves the session's list first.
+
+`FFX_HOST_PIPELINE_CACHE=0` turns the disk caches off (the device then
+does not ask for `PIPELINE_CACHE` either; the first-use counters still
+run), and `FFX_HOST_WARMUP=1` turns the worker on (it is off by default:
+it makes up to 3000 shaders and pipelines on the render device's own
+locks while the game starts, and whether that costs the game more than it
+saves is unmeasured; to decide it, compare `flip_max_ms`,
+`flip_over_2x_p50` and the first-use totals with the cache and the worker
+on and off, on Vulkan and Direct3D 12). Nothing here can fail the device: a file that cannot be read or
+written is left out and noted. Not covered: the three pipelines the back end
+makes for itself (the blit, the depth-to-float copy), which are made on first
+use and cost a few milliseconds once.
+
 **The Iggy composite** draws through the `Backend` trait
 (`src/gfx/composite.rs`), so it lands on the wgpu device unchanged: its
 shaders translate like the game's. Ruffle still renders on a device of its

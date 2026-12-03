@@ -142,6 +142,14 @@ impl Window {
         let samples = self.intervals.len();
         let dropped = self.flip_returns.saturating_sub(1 + samples);
         self.intervals.sort_unstable();
+        // the intervals past twice the median: the frames that missed their
+        // budget by a whole frame (a first-use hitch, a stall)
+        let median = self
+            .intervals
+            .get(samples.div_ceil(2).saturating_sub(1))
+            .copied();
+        let over2x = median.map_or(0, |m| self.intervals.iter().filter(|i| **i > m * 2).count());
+        let max_ms = self.intervals.last().map_or(0.0, |m| m.as_secs_f64() * 1e3);
         let [p50, p95, p99] = [50, 95, 99].map(|p| {
             if samples == 0 {
                 return "n/a".to_owned();
@@ -152,7 +160,7 @@ impl Window {
         format!(
             "clock {} wall_ms {:.3} updates {} updates_per_s {:.3} \
              flip_returns {} flip_returns_per_s {:.3} flip_intervals {} dropped_intervals {} \
-             flip_p50_ms {p50} flip_p95_ms {p95} flip_p99_ms {p99}",
+             flip_p50_ms {p50} flip_p95_ms {p95} flip_p99_ms {p99} flip_max_ms {max_ms:.3} flip_over_2x_p50 {over2x}",
             self.mode,
             seconds * 1e3,
             self.updates,
@@ -185,7 +193,25 @@ mod tests {
             report,
             "clock virtual wall_ms 10000.000 updates 100 updates_per_s 10.000 \
              flip_returns 101 flip_returns_per_s 10.100 flip_intervals 100 dropped_intervals 0 \
-             flip_p50_ms 50.000 flip_p95_ms 95.000 flip_p99_ms 99.000"
+             flip_p50_ms 50.000 flip_p95_ms 95.000 flip_p99_ms 99.000 flip_max_ms 100.000 flip_over_2x_p50 0"
+        );
+    }
+
+    #[test]
+    fn counts_the_intervals_past_twice_the_median() {
+        let start = Instant::now();
+        let mut window = Window::new("real", start);
+        let mut now = start;
+        window.record(Event::FlipReturn, now);
+        // 98 frames of 7 ms, one of 13 ms (under twice), two of 40 ms
+        for ms in std::iter::repeat_n(7, 98).chain([13, 40, 40]) {
+            now += Duration::from_millis(ms);
+            window.record(Event::FlipReturn, now);
+        }
+        let report = window.report(now);
+        assert!(
+            report.ends_with("flip_max_ms 40.000 flip_over_2x_p50 2"),
+            "{report}"
         );
     }
 
@@ -220,7 +246,7 @@ mod tests {
         assert!(report.contains(&format!(
             "flip_intervals {MAX_INTERVALS} dropped_intervals 2"
         )));
-        assert!(report.ends_with("flip_p50_ms 1.000 flip_p95_ms 1.000 flip_p99_ms 1.000"));
+        assert!(report.contains("flip_p50_ms 1.000 flip_p95_ms 1.000 flip_p99_ms 1.000"));
     }
 
     #[test]
@@ -239,7 +265,8 @@ mod tests {
         assert!(report.starts_with("clock virtual "));
         assert!(report.contains("flip_returns 1 "));
         assert!(report.contains("flip_intervals 0 dropped_intervals 0"));
-        assert!(report.ends_with("flip_p50_ms n/a flip_p95_ms n/a flip_p99_ms n/a"));
+        assert!(report.contains("flip_p50_ms n/a flip_p95_ms n/a flip_p99_ms n/a"));
+        assert!(report.ends_with("flip_max_ms 0.000 flip_over_2x_p50 0"));
     }
 
     #[test]
