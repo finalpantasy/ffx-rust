@@ -168,6 +168,7 @@ fn read_named(e: &mut Exec, name: u32, path: u32, buffer: u32, size: u32) -> Opt
 /// When `n` is out of range, the archive has no such save, no event runs
 /// yet, or a call fails.
 pub fn load(e: &mut Exec, n: i32) -> Result<String, String> {
+    crate::harness::refuse_in_battle(e)?;
     if !(1..=LAST).contains(&n) {
         return Err(format!("developer save {n}: the archive holds 1..{LAST}"));
     }

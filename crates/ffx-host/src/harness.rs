@@ -1116,10 +1116,38 @@ pub(crate) fn leave_title(e: &mut Exec) -> Result<(), String> {
     Ok(())
 }
 
+/// `g_BtlStatus` (`i8`, `0x0112a8e0`): not 0 while a battle runs or ends.
+const BTL_STATUS: u32 = 0x0112_a8e0;
+
+/// The refusal of a load while a battle stands (`status` is `g_BtlStatus`).
+/// The Load menu is only reachable from the title, where no battle runs;
+/// a `loadsave` or `devsave` sent in a battle jumps the map under it and
+/// leaves its Atel script running on torn-down actors: the main thread
+/// then spins in the script (`MsGetDirDivide` under `AtelDecodeCommand`,
+/// the same code the original runs: its port is parity-tested) and the
+/// frame never ends. So a load waits for the battle to end
+/// (`autobattle`, `waitstate battle-ended`).
+fn battle_refusal(status: u8) -> Result<(), String> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "a battle stands (g_BtlStatus {status}): finish it first (autobattle, waitstate battle-ended), a load now would leave its script spinning"
+        ))
+    }
+}
+
+/// [`battle_refusal`] on the game's `g_BtlStatus`.
+pub(crate) fn refuse_in_battle(e: &mut Exec) -> Result<(), String> {
+    battle_refusal(e.mem().read::<u8>(BTL_STATUS))
+}
+
 /// `loadsave <slot | path>` (the hook's `crate::loadsave`, docs/harness.md
 /// "Snapshots and replays"): what the title's Load menu runs once a save
-/// is picked, at the boundary.
+/// is picked, at the boundary. Refused while a battle stands
+/// ([`battle_refusal`]).
 pub(crate) fn load_save(e: &mut Exec, spec: &str) -> Result<String, String> {
+    refuse_in_battle(e)?;
     let path = if let Ok(slot) = spec.parse::<u32>() {
         if slot >= 200 {
             return Err(format!("slot {slot}: the game lists 0..199"));
@@ -1876,6 +1904,15 @@ fn quit(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_load_waits_for_the_battle_to_end() {
+        assert!(battle_refusal(0).is_ok());
+        for status in [1, 2, 0x17, 0x21] {
+            let err = battle_refusal(status).unwrap_err();
+            assert!(err.contains("a battle stands"), "{err}");
+        }
+    }
 
     #[test]
     fn button_names_and_masks() {

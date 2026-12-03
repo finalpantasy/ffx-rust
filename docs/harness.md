@@ -158,6 +158,14 @@ with `key` (arrows `c8`/`d0`/`cb`/`cd`, Enter `1c`, Esc `01`).
   4.3-5.2 s), with no key presses to lose, and the state matches the menu
   path's (the replays give the recorded originals' events and
   screenshots). The replays use it; `load N` (list entry N) stays.
+- A load is refused while a battle stands (`g_BtlStatus` `0x0112a8e0` not
+  0): `loadsave` and `devsave` answer `err a battle stands ...`. The Load
+  menu is only reachable from the title; sent mid-battle, the load jumps
+  the map under the running battle script, which then spins on the torn-down
+  actors (the main thread loops in `MsGetDirDivide` under `AtelDecodeCommand`
+  inside one update, the frame never ends, the host's 60 s hang watchdog
+  stops the run). End the battle first (`autobattle`, `waitstate
+  battle-ended`).
 - Developer saves: `devsave <n>` (replay line `load devsave N [script]
   [lockstep]`) loads one of the 110 saves the developers left in the
   archive, by their own loader ("Developer saves" below).
