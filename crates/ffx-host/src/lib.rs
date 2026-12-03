@@ -57,6 +57,7 @@ pub mod hardstop;
 pub mod graphics_api;
 pub mod harness;
 pub mod hitch;
+pub mod hook_hits;
 pub mod iggy;
 pub mod image;
 pub mod import_prof;

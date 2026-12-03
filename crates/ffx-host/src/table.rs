@@ -222,9 +222,18 @@ impl Table {
     /// The addresses by their dense numbers, for [`PortHits`].
     #[must_use]
     pub fn port_ids(&self) -> std::sync::Arc<PortIds> {
+        let live = crate::hook_hits::enabled().then(|| {
+            let names: Vec<&'static str> = self
+                .addrs
+                .iter()
+                .map(|&a| self.get(a).map_or("?", |e| e.name))
+                .collect();
+            crate::hook_hits::register(&self.addrs, &names)
+        });
         std::sync::Arc::new(PortIds {
             addrs: self.addrs.clone(),
             ids: (0u32..).zip(&self.addrs).map(|(i, &a)| (a, i)).collect(),
+            live: live.flatten(),
         })
     }
 
@@ -256,6 +265,9 @@ impl Table {
 pub struct PortIds {
     addrs: Vec<u32>,
     ids: AddrMap<u32>,
+    /// The process-wide counts of `FFX_HOST_HOOK_HITS`
+    /// ([`crate::hook_hits`]), by dense number; none when the mode is off.
+    pub(crate) live: Option<crate::hook_hits::Live>,
 }
 
 /// How often each port was entered, by address: [`Stats::ports`]
@@ -272,6 +284,8 @@ pub struct PortHits {
     /// The counts of addresses that have no number (not in the table the
     /// numbers came from).
     sparse: AddrMap<u64>,
+    /// `ids`' process-wide counts (`FFX_HOST_HOOK_HITS`; none when off).
+    live: Option<crate::hook_hits::Live>,
 }
 
 impl PortHits {
@@ -280,8 +294,22 @@ impl PortHits {
     pub fn new(ids: std::sync::Arc<PortIds>) -> Self {
         Self {
             dense: vec![0; ids.addrs.len()],
+            live: ids.live.clone(),
             ids,
             sparse: AddrMap::default(),
+        }
+    }
+
+    /// One entry of the port at `addr` that came without its number (a
+    /// port Unicorn code or a wrapper called): counted as [`PortHits::add`]
+    /// does, and in the process-wide counts when `FFX_HOST_HOOK_HITS` is on.
+    pub fn enter(&mut self, addr: u32) {
+        self.add(addr, 1);
+        if let Some(live) = &self.live
+            && let Some(&id) = self.ids.ids.get(&addr)
+            && let Some(n) = live.get(id as usize)
+        {
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -289,6 +317,11 @@ impl PortHits {
     #[inline]
     pub fn hit(&mut self, id: u32, addr: u32) {
         debug_assert!(self.ids.addrs.get(id as usize).is_none_or(|&a| a == addr));
+        if let Some(live) = &self.live
+            && let Some(n) = live.get(id as usize)
+        {
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         match self.dense.get_mut(id as usize) {
             Some(n) => *n += 1,
             None => *self.sparse.entry(addr).or_default() += 1,

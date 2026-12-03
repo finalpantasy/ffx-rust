@@ -1841,6 +1841,7 @@ fn quit(shared: &Shared) {
         eprintln!("{line}");
     }
     write_profile(shared);
+    crate::hook_hits::flush();
     crate::sample::finish_global(shared);
     // run-all.sh fails a run with any (docs/harness.md)
     eprintln!("{}", crate::log::bad_accesses_line());

@@ -456,6 +456,7 @@ fn run() -> ExitCode {
     {
         eprintln!("ports: {e}");
     }
+    ffx_host::hook_hits::flush();
     println!("wall: {:.3} s", t.elapsed().as_secs_f64());
     if count {
         println!(

@@ -257,6 +257,7 @@ impl Platform for HeadlessPlatform {
     }
 
     fn end_process(&self, code: u32) -> ! {
+        crate::hook_hits::flush();
         // a headless run on Windows is still a Windows process: no DLL
         // detach there either
         #[cfg(windows)]

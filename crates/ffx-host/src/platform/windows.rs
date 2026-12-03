@@ -750,6 +750,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn end_process(&self, code: u32) -> ! {
+        crate::hook_hits::flush();
         terminate(code);
         #[allow(clippy::cast_possible_wrap)] // an exit code's bits
         std::process::exit(code as i32)

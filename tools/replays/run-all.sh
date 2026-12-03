@@ -274,6 +274,11 @@ run() { # replay, tag, [original]
         # updates and flips over FFX_HOST_HITCH_MS (100 ms), the longest
         # with where the time went (docs/host.md, "Hitches")
         grep -h '^hitches:' "$dir/$1.ffx-rust.log" 2>/dev/null | tail -1 | sed "s/^/$1: /"
+        if [[ "${FFX_HOST_HOOK_HITS:-}" == 1 && -n "$slot" ]]; then
+            # the ported functions this replay entered (docs/porting.md, "Coverage")
+            cp "${FFX_INSTANCES_DIR:-$HOME/ffx-work/instances}/$slot/ffx-rust.hits.tsv" "$dir/$1.hits.tsv" 2>/dev/null ||
+                echo "$1: no hook-hit counts (ended before the harness's quit?)"
+        fi
         if [[ -n "$profile" && -n "$slot" ]]; then
             cp "${FFX_INSTANCES_DIR:-$HOME/ffx-work/instances}/$slot/ffx-rust.profile.tsv" "$dir/$1.profile.tsv" 2>/dev/null ||
                 echo "$1: no Unicorn profile (ended before the harness's quit?)"
