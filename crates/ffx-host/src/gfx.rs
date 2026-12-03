@@ -1105,6 +1105,8 @@ pub struct Gfx {
     /// `FFX_HOST_GFX_SHOTS`: the folder and every how many `Present`s
     /// ([`trace`]).
     shots: Option<(std::path::PathBuf, u32)>,
+    /// `FFX_HOST_GFX_FRAMEHASH`: a line per `Present` ([`trace`]).
+    frame_hash: Option<trace::FrameHash>,
 }
 
 impl std::fmt::Debug for Gfx {
@@ -1408,6 +1410,7 @@ impl Gfx {
             gate,
             region_copies: Vec::new(),
             shots: trace::shots_from_env(),
+            frame_hash: trace::FrameHash::from_env(),
         };
         let bb = desc.back_buffer();
         g.resources.insert(
@@ -2315,6 +2318,13 @@ impl Gfx {
             if let Err(err) = trace::write_png(&path, w, h, &bgra) {
                 crate::log::note(&format!("gfx shot {}: {err}", path.display()));
             }
+        }
+        if self.frame_hash.is_some()
+            && a[2] & DXGI_PRESENT_TEST == 0
+            && let Some((_, _, bgra)) = self.backend.back_buffer_image()
+            && let Some(h) = &mut self.frame_hash
+        {
+            h.record(&bgra);
         }
         let hr = self.backend.present(a[1], a[2]);
         if self.fresh.active && hr == S_OK && a[2] & DXGI_PRESENT_TEST == 0 {

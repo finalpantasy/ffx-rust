@@ -138,10 +138,15 @@ drawing faster ran the game faster. The mod changes that:
   quick move over one tick; at ×0.1 that is a slow slide. Lower the cut thresholds if you see one.
 - **Characters drawn by other paths** (a magic file's situation pass, the effects' character
   draws) stay at 30 Hz.
-- **Map surfaces animated other ways** stay at 30 Hz: the swaying morph meshes (trees, grass; their
-  weights come from the field code per tick), UV offsets the field's key frame tracks set
-  (`graphicSetMaterialUV`), and objects moved by anything but `graphicObjectSetTranslation`/`Rotation`.
-  Map objects themselves are drawn between ticks ("Moving map objects between ticks").
+- **Map surfaces animated other ways** stay at 30 Hz: the swaying morph meshes (trees, grass) in part
+  (their weights come from the field code per tick; the mod slides only the weights that follow a steady
+  scroll, so on the beach 58 to 67% of the position-morph weights the game hands on advance each frame, not
+  all; "Smoothness at 144 fps"), UV offsets that are not a steady scroll (a flip-book), and objects moved by
+  anything but `graphicObjectSetTranslation`/`Rotation`. Map objects themselves are drawn between ticks
+  ("Moving map objects between ticks"). **Known deviation of the default**: while the UV change
+  (`frames.interpolate.objects`) is on, the morph manager's slots hold the between-tick value from the end
+  of each frame's update until the next update starts; the game's own state at every update is the same as
+  with the change off (measured, below), but the drawn sway differs from the game's by design.
 - **Fast-forward costs CPU.** Every tick is simulated. ×100 is 3,000 ticks a second, which may
   be more than one core can do (in a heavy scene a tick can take 2 to 3 ms, so about ×12 to ×15).
   The game then runs slower than asked, at about 25 fps, and the overlay shows the speed reached. A
@@ -937,6 +942,84 @@ Off, the value holds for four or five frames and steps at each tick; on, it move
 between the same tick values. The world stayed at 29.4 to 30.0 ticks a second either way. Objects
 that stood still over a tick (two equal samples) are left as the game set them. Nothing in the
 logs; no crash in 5 runs (and a scan of 37 developer saves).
+
+### Smoothness at 144 fps
+
+Measured at a 144 fps target on copies of saves, 1280x720, the wgpu back end on a hidden desktop,
+`FFX_HOST_CLOCK=virtual` (the frame limiter steps game time exactly, so 144 frames are 30 ticks on any
+machine load; the runs came out at 142.5 to 144.8 frames per 30 ticks). The mod's smooth trace
+(`YUTA_FPS_UNLOCK_SMOOTH_TRACE=<file>`) writes, per drawn frame, what the renderer was handed: the camera
+matrix, a root matrix and a sum over one instance's bone matrices for up to eight characters, the sum of the
+UV pairs the mod wrote into the morph manager (the tick's own pair where it wrote none), and (in
+`<file>.side.tsv`) the first 6000 frames' calls of `graphicSetMaterialUV` and `MorphManager_setMorphWeight`, a
+`slots` line per frame (the sums of the manager's weights and UV scrolls as the update will read them) and, on tick
+frames, the `tab` hashes of `tools/smooth-tables.py`. `FFX_HOST_GFX_FRAMEHASH=<file>` makes the host hash every presented picture.
+`tools/smooth-count.py OUT_DIR` cuts the frames into windows at the tick frames. In a window where a value
+changed at all, a value that steps at 30 Hz changes once (1 frame in 4.8), a smooth one on every frame; the
+table is the share of frames that advanced (100 is smooth; the tolerance is 1e-3 units or degrees, and 1e-6
+for a UV sum or a weight sum).
+
+| Motion | Value | Advanced |
+| --- | --- | --- |
+| Field, standing | bones of the party | 98.6 to 100% |
+| Field, walking | camera, party root, bones | 99.4%, 99.3%, 98.0 to 99.7% |
+| Event camera and walk (Besaid arrival) | camera, root, bones | 99.0%, 82.9%, 98.2% |
+| Battle, intro | camera, roots, bones | 97.3%, 100%, 99.9% |
+| Battle, a character's action | camera, roots, bones | 97.9%, 99.8%, 99.7% |
+| Besaid beach, the morph manager's weights as the update reads them, UV change off / on | sum of the slots | 20.8% / 100% |
+| Besaid beach, the weights handed to `MorphManager_setMorphWeight`, off / on | summed weights | 20.8% / 58.3 and 66.7% |
+| Zanarkand, UV change off / on | what the setter writes | the manager holds no entry: nothing is drawn from it either way (20.8% / 20.8%) |
+| Beach and Zanarkand, off and on | whole picture | the picture changes on every present either way (it cannot show this change) |
+| In-game menu | whole picture | the picture changes on 41.7% of presents |
+
+What the numbers mean:
+
+- Cameras, characters and bones are interpolated already. The last few percent under 100 are windows
+  in which the value drifts by less than the tolerance, or a script's warp (a set position, drawn as the
+  game set it; the 82.9% of the arrival event's root is its single-tick jumps).
+- **What the UV change reaches.** A key frame track hands `graphicSetMaterialUV` (`0x006436e0`) a pair once per tick
+  (2.3 calls a frame in Zanarkand, 4 on the beach), and the frames between ticks reuse it. All the setter does is
+  `MorphManager_setWeights_006abfc0`: the pair goes into the slots of `g_MorphManager`'s four tables (`0x00ccca90`;
+  position, vertex colour and UV morph weights, and the 16-byte UV scrolls) for every entry whose object's `+0x58`
+  is the object id, and `MorphManager::update` (`0x006acd20`) feeds the weights to the meshes and the shaders when the
+  frame draws. The beach's manager holds 18 entries, all weights (16 reach `setMorphWeight` each frame) and no UV scroll;
+  Zanarkand's holds none, so the setter calls there write nowhere and **no surface is drawn from them**. The first version of
+  this change counted the values it handed to the setter ("summed UV offsets 100%"); that sum was the mod's own
+  and said nothing about Zanarkand. The scrolling water, lava and sky run on the scene's clock instead
+  ("The scene's clock", "Other surfaces"), which is smooth already.
+- **How it is done.** `FrameHooks.Uv.cs` notes the last three values per object (`UvSlide.cs`: a scroll is two equal
+  steps under 8; a rest, a flip-book, a wrap or a track that stopped is not slid and not written). A frame drawn
+  between ticks writes the value between the last two into the slots itself, keeping the bits each slot held, and
+  the next update starts by writing exactly those bits back (a slot that no longer holds the mod's value is left
+  alone). It does not call the game's setter: that also writes slots another setter owns
+  (`graphicSetMeshVertexColorMorphValue`, `0x00643700`, reaches the same tables by the same object id), and putting a
+  tick's UV value back through it overwrote them. A frame that ran several ticks
+  (`Plan.Ticks` over 1) counts each call as a step and draws the last tick's value; a Redraw frame (no tick) slides between the last two values as any other.
+  `YUTA_FPS_UNLOCK_NO_UV=1` turns the change off for a comparison; the setting is "interpolate objects".
+- **The game's own state, measured.** With the trace on, the mod hashes every slot of the four tables on each tick
+  frame, after the game's update and before its own placing (`end`), and again at the start of the next update after
+  its restore (`start`) (`tools/smooth-tables.py`). Besaid beach, 1280x720, 144 fps, two runs of the same
+  scenario, change off and on: the `end` hash of 169 ticks compared, **0 differ** (174 distinct states, so the
+  hash moves every tick); each `start` against the `end` before it, **0 of 173 differ** (on), 0 of 168 (off). A run of the same scenario at a 20 fps
+  target (515 of its 1031 tick frames ran two ticks, so catch-up frames are exercised): `start` against `end`, 0 of 925
+  differ. The earlier version, which restored through the game's setter, was measured another way: the weights the game handed to `MorphManager_setMorphWeight` on tick frames differed
+  on 21 of 187 ticks (bursts of 3 or 4, largest 0.012); that figure included the drawn weights, so it is not
+  comparable with the 0 above. The setter is no longer called, and the slots it shares with another setter are put back bit for bit.
+- **What is not shown.** The meshes' own morph weights (what `setMorphWeight` writes) and the shaders' parameters
+  are the drawn state and differ by design. Whether any game code reads them back before the next update was not
+  found; the field code's inputs (the tables at the end of the update) are identical in the measurement above, which
+  they would not be if it did and it mattered on the beach. FMV, scrolling text, effects and the magic pass were not run.
+  The framehash cannot isolate this change: the picture changes on every present with it off too (water, light and
+  the game's other animation), and two runs never produced the same picture, so a picture-level rate is
+  100% on both sides and was not used as evidence.
+- **The swaying meshes.** With the change off the position-morph weights advance on 20.8% of the frames (the tick's
+  weight held for the 4 frames between ticks); with it on, 58.3% and 66.7% (two 360-frame runs), and the weights as a
+  whole (all four tables) on 100%. A sway that curves (a sine, steps that differ) is not a scroll and stays on the
+  tick's value.
+- **Menus** run their logic at 60 Hz (`g_FrameVsyncs` 1), so the picture changes 60 times a second (41.7% of 144
+  presents) and the frames between are repeats. That is the game's own rate, not a 30 Hz step.
+- **Not measured**: a movie (the scenes that were to reach one never started it; a movie is 29.97 fps content
+  either way), scrolling text, and the magic situation pass and effect draws (documented under "Limits").
 
 ### Testing
 
