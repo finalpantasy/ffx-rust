@@ -475,7 +475,7 @@ fn draw(e: &mut Exec, args: &Args) -> Ret {
     #[cfg(feature = "swf")]
     {
         let image = swf::draw(e, p);
-        composite(e, image.as_deref());
+        composite(e, image.as_ref());
     }
     Ret::VOID
 }
@@ -483,8 +483,8 @@ fn draw(e: &mut Exec, args: &Args) -> Ret {
 /// Hands a player's image to the D3D11 layer: premultiplied RGBA rows
 /// over `GDraw`'s target view at its origin.
 #[cfg_attr(not(feature = "swf"), allow(dead_code))]
-fn composite(e: &Exec, image: Option<&(u32, u32, Vec<u8>)>) {
-    let Some((width, height, rows)) = image else {
+fn composite(e: &Exec, image: Option<&std::sync::Arc<(u32, u32, Vec<u8>)>>) {
+    let Some(image) = image else {
         iggy(e).not_composited.fetch_add(1, Ordering::Relaxed);
         return;
     };
@@ -504,7 +504,8 @@ fn composite(e: &Exec, image: Option<&(u32, u32, Vec<u8>)>) {
             .gfx
             .lock()
             .as_mut()
-            .is_some_and(|g| g.composite(view, (x, y), (*width, *height), rows));
+            .is_some_and(|g| g.composite(view, (x, y), image));
+    let (width, height, ref rows) = **image;
     let counter = if done {
         &iggy(e).composited
     } else {

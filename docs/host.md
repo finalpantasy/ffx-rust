@@ -1729,6 +1729,32 @@ of it). A `create` in a steady frame costs the render thread the worker's
 whole backlog, so Iggy's composite keeps a texture for each image size
 instead of making one again at each draw.
 
+An `Update` of 1 MB or more (`BIG`; a 4K Flash image is 33 MB) goes in a
+slab of its own, taken from a pool of big slabs the worker gives back
+(`async_big_updates` counts them); the pool is emptied after 120 presents
+without one. Before, it grew the current slab to 33 MB, which the worker
+then dropped (slabs over 8 MB were not kept), so every new 4K image cost
+the render thread a new 33 MB vector and its page faults, besides the copy.
+That and the kept image's upload at every frame (Iggy, "A kept image") made
+the worker slower than the synchronous layer in a 4K menu: 76 fps against
+144 in the Esc menu (one run each, not quiet; Iggy, "A fixed way into a 4K
+menu"). After both fixes (2026-12-03, 4 `--quiet` pairs, Vulkan, the FPS
+unlock at 144, GPU under 25 % before each run):
+
+| Pair | sync fps (p99 ms) | worker fps (p99 ms) | worker's read-backs in 4 s |
+|---|---|---|---|
+| 1 | 144.0 (17.9) | 144.0 (18.9) | 513 ms |
+| 2 | 144.1 (15.9) | 144.0 (20.3) | 578 ms |
+| 3 | 144.1 (16.4) | 105.9 (81.6) | 906 ms |
+| 4 | 144.1 (16.3) | 85.1 (77.4) | 1635 ms |
+
+The sync runs' read-backs took 469 to 516 ms. In pairs 3 and 4 the GPU
+waits grew on both devices at once: a read-back 11 to 20 ms (Ruffle's
+device) and the worker's present up to 64 ms (the game's), with 2 to 4 ms
+on average. Whether that is the worker's present overlapping the stage's
+read-back (the synchronous layer never overlaps them) or another load on
+the GPU during the run is not known, so the worker stays opt-in.
+
 Off unless `FFX_HOST_ASYNC_BACKEND=1` (opt-in, whatever the run). Never with another back end than wgpu, a gate capture
 (`FFX_HOST_GFX_CAPTURE`), a trace on file, a run that stops after some
 presents (the replays' and gates' way) or VR. The harness's lockstep keeps
@@ -2095,7 +2121,13 @@ thread):
   and those change nothing). In the soaks about half of the draws were
   kept (the h1 soak: 6631 kept, 5503 drawn; `swf_draw_kept` of the
   `frametime` tallies). `FFX_HOST_IGGY_OUT` draws
-  anew every time.
+  anew every time. The composite does not upload a kept image again: each
+  texture slot keeps a `Weak` of the image it holds (`gfx/composite.rs`,
+  `Objects::holds`; the `Weak` keeps the allocation, so no other image can
+  have its address), and a draw of the same image only draws the quad
+  (`composite_kept`). Before, every frame uploaded the image: at 4K a
+  33 MB `Update`, and with the render worker a 33 MB record copied into a
+  new slab on the render thread.
 - **Where the time goes** (`frametime stop`): the asking thread's wait for
   the stage thread is a `wait` line per request kind (`swf_draw`,
   `swf_tick`, `swf_call`, `swf_event`, `swf_size`), and the stage's draws
@@ -2122,8 +2154,19 @@ thread):
   when the game no longer holds it (`Stage::capture_premultiplied_into`;
   `Drawn::take_spare` hands over the bytes of the image the last request
   dropped, `swf_draw_recycled` counts the draws that got them): 5.5 to
-  3.4 ms a 4K frame in `stage-bench --reuse`, which bypasses the host. The
-  host's own gain is not measured yet.
+  3.4 ms a 4K frame in `stage-bench --reuse`, which bypasses the host. In
+  the host (the Esc menu, below; sync, `--quiet`, one run each) the stage's
+  read-backs took 876 ms of a 4 s window before (2fe8a24ba) and 479 ms
+  after (120 of 120 draws recycled), and the menu ran at 108.8 fps against
+  144.0 (the FPS unlock's cap).
+- **A fixed way into a 4K menu** (`tools/async-soak/run.sh TAG vulkan 0|1
+  PHASES 29`, the phases below): save 29 loaded from the title, settled,
+  then `key 01 4 10` (Esc: the PC menu, player
+  `0x13e15c50`, a 3840x2160 stage at 4K) and the windows `pace:10`,
+  `ft:4`, then Esc again and `pace:6` in the field: `--phases
+  cmd:key_01_4_10,cmd:wait_60,pace:10,ft:4,cmd:key_01_4_10,cmd:wait_60,pace:6`.
+  The menu's movie ticks 30 times a second and draws at every frame, so
+  about one draw in five is a new 4K image (120 of 576 in 4 s).
 - `FFX_HOST_SWF_TRACE=1` (with `FFX_HOST_NOTES=1`; feature `swf`): at each
   stage create and destroy, and every 5 s of draws, a line
   `iggy-trace: ... private N MB, K players [id=WxH/kept image KB ...],

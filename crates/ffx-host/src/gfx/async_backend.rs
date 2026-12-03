@@ -14,7 +14,14 @@
 //!
 //! - Calls that return nothing (`op`, `release`, `present`) are records.
 //!   A record's bytes are copied at the call: the game rewrites a mapped
-//!   buffer right after `Unmap`, so a borrowed slice would be gone.
+//!   buffer right after `Unmap`, so a borrowed slice would be gone. An
+//!   `Update` of [`BIG`] bytes or more (a 4K Flash image is 33 MB) goes in
+//!   a slab of its own, taken from the big slabs the worker gave back: a
+//!   new vector that size costs its pages' first touch (about 3 ms at
+//!   33 MB) on the render thread. The worker gives every slab of [`BIG`]
+//!   or more back to that pool, which is emptied once big updates stop
+//!   ([`BIG_IDLE`]); before, a slab over 8 MB was dropped after its run
+//!   and the next 4K image paid for a new one.
 //! - Calls that return something the game uses (`create`, `read`, the
 //!   swap chain's `GetBuffer` and `ResizeBuffers`, screenshots, the gate's
 //!   read-backs) send the slab, then a request, and wait for the reply: the
@@ -57,8 +64,11 @@ const SLAB: usize = 64 * 1024;
 /// Messages the queue holds before the render thread waits in `send`
 /// (the frames' own limit is [`wait_for_pending_present`]'s).
 const QUEUE: usize = 256;
-/// A recycled slab bigger than this is dropped, not kept.
-const KEEP: usize = 8 << 20;
+/// An `Update` with this many bytes or more goes in a big slab of its own.
+const BIG: usize = 1 << 20;
+/// The big slabs given back are dropped after this many presents without
+/// a big `Update` (the 4K menu closed).
+const BIG_IDLE: u32 = 120;
 
 /// Whether an [`AsyncBackend`] is in front of the back end: the render
 /// thread's flip no longer ends when the frame is shown, so the pacing
@@ -206,6 +216,10 @@ pub struct AsyncBackend {
     tx: Option<SyncSender<Msg>>,
     rx: Receiver<Reply>,
     spare: Receiver<Vec<u8>>,
+    /// Big slabs the worker gave back ([`BIG`]).
+    big: Receiver<Vec<u8>>,
+    /// Presents since the last big `Update`.
+    big_idle: u32,
     slab: RefCell<Enc>,
     st: Arc<State>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -249,11 +263,13 @@ impl AsyncBackend {
         let (tx, rx) = sync_channel(QUEUE);
         let (reply_tx, reply_rx) = channel();
         let (spare_tx, spare_rx) = channel();
+        let (big_tx, big_rx) = channel();
         let worker = Worker {
             b: inner,
             rx,
             reply: reply_tx,
             spare: spare_tx,
+            big: big_tx,
             st: Arc::clone(&st),
             run,
             jitter: tuning.jitter,
@@ -274,6 +290,8 @@ impl AsyncBackend {
             tx: Some(tx),
             rx: reply_rx,
             spare: spare_rx,
+            big: big_rx,
+            big_idle: 0,
             slab: RefCell::new(Enc::default()),
             st,
             handle,
@@ -298,6 +316,29 @@ impl AsyncBackend {
         }
         let next = self.spare.try_recv().unwrap_or_default();
         let full = std::mem::replace(&mut slab.0, next);
+        drop(slab);
+        if let Some(tx) = &self.tx
+            && tx.send(Msg::Records(full)).is_err()
+        {
+            self.st.failed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Sends `op`, an `Update` of `len` bytes, in a big slab of its own,
+    /// after the slab before it.
+    fn send_big(&mut self, op: &Op<'_>, len: usize) {
+        self.send_slab();
+        self.big_idle = 0;
+        // a slab the worker gave back that holds it (a smaller one is
+        // dropped), else a new one
+        let buf = std::iter::from_fn(|| self.big.try_recv().ok())
+            .find(|b| b.capacity() >= len + 64)
+            .unwrap_or_else(|| Vec::with_capacity(len + 64));
+        crate::perf::tally("async_big_updates", 1);
+        let mut slab = self.slab.borrow_mut();
+        let small = std::mem::replace(&mut slab.0, buf);
+        wire::encode_op(&mut slab, op, Unmapped::Direct);
+        let full = std::mem::replace(&mut slab.0, small);
         drop(slab);
         if let Some(tx) = &self.tx
             && tx.send(Msg::Records(full)).is_err()
@@ -429,6 +470,12 @@ impl Backend for AsyncBackend {
     }
 
     fn op(&mut self, op: &Op<'_>) {
+        if let Op::Update(_, _, _, data, _, _) = op
+            && data.len() >= BIG
+        {
+            self.send_big(op, data.len());
+            return;
+        }
         wire::encode_op(&mut self.slab.borrow_mut(), op, Unmapped::Direct);
         if matches!(op, Op::Flush) {
             self.send_slab();
@@ -487,6 +534,11 @@ impl Backend for AsyncBackend {
             .u32(flags);
         self.send_slab();
         self.submitted += 1;
+        // the big slabs go once big updates have stopped
+        self.big_idle = self.big_idle.saturating_add(1);
+        if self.big_idle > BIG_IDLE {
+            while self.big.try_recv().is_ok() {}
+        }
         // one frame behind: the render thread records the next one while
         // the worker runs this
         let target = self.submitted - 1;
@@ -543,6 +595,7 @@ struct Worker {
     rx: Receiver<Msg>,
     reply: Sender<Reply>,
     spare: Sender<Vec<u8>>,
+    big: Sender<Vec<u8>>,
     st: Arc<State>,
     run: Weak<Shared>,
     jitter: Option<Jitter>,
@@ -615,7 +668,9 @@ impl Worker {
         }
         let mut buf = buf;
         buf.clear();
-        if buf.capacity() <= KEEP {
+        if buf.capacity() >= BIG {
+            let _ = self.big.send(buf);
+        } else {
             let _ = self.spare.send(buf);
         }
     }
@@ -858,6 +913,57 @@ mod tests {
         assert!(!log[0].contains("238"));
         assert!(log[1].contains("[1, 1, 1"), "{}", log[1]);
         assert!(!log[2].contains("238") && log[2].contains("5, 5, 5"));
+    }
+
+    /// A big image's `Update` goes in a big slab between the calls around
+    /// it, in order, with its bytes as they were at the call; the big slab
+    /// comes back for the next one and is let go once they stop.
+    #[test]
+    fn a_big_update_keeps_its_place_and_its_slab_comes_back() {
+        let (rec, calls) = Rec::new();
+        let mut b = started(rec);
+        // past BIG (a 4K image is 33 MB; the test back end prints the bytes)
+        let mut image = vec![9u8; BIG + 4096];
+        for frame in 0..3u8 {
+            b.op(&Op::Update(6, 0, None, &[frame; 64], 16, 0));
+            image[0] = frame;
+            b.op(&Op::Update(7, 0, None, &image, 16, 0));
+            image.fill(0xee);
+            b.op(&Op::Update(8, 0, None, &[frame; 64], 16, 0));
+            assert_eq!(b.present(1, 0), S_OK);
+            wait_for_pending_present();
+            image.fill(9);
+        }
+        b.drain();
+        {
+            let log = calls.lock().unwrap();
+            let ups: Vec<&String> = log.iter().filter(|l| l.starts_with("Update")).collect();
+            assert_eq!(ups.len(), 9, "{ups:?}");
+            for (frame, three) in ups.chunks(3).enumerate() {
+                assert!(three[0].starts_with("Update(6"), "{}", three[0]);
+                assert!(
+                    three[1].starts_with("Update(7")
+                        && three[1].contains(&format!("[{frame}, 9, 9")),
+                    "{}",
+                    three[1]
+                );
+                assert!(!three[1].contains("238"));
+                assert!(three[2].starts_with("Update(8"), "{}", three[2]);
+            }
+        }
+        // the worker gave the big slab back after each run: it is reused
+        let back = std::iter::from_fn(|| b.big.try_recv().ok()).count();
+        // (two at most: the render thread records a frame while the
+        // worker runs the one before)
+        assert!((1..=2).contains(&back), "{back} big slabs went round");
+        // nothing big for longer than BIG_IDLE presents: the pool is empty
+        b.op(&Op::Update(7, 0, None, &image, 16, 0));
+        for _ in 0..=BIG_IDLE {
+            assert_eq!(b.present(1, 0), S_OK);
+            wait_for_pending_present();
+        }
+        b.drain();
+        assert!(b.big.try_recv().is_err());
     }
 
     /// Random delays in the worker, a long random sequence of every shape
