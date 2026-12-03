@@ -1768,15 +1768,38 @@ to 64 ms (the game's), 2 to 4 ms on average. The 2 later pairs did not show
 it. Whether that was the worker's present overlapping the stage's
 read-back (the synchronous layer never overlaps them) or another load on
 the GPU (another game, `smrpg.exe`, was on the machine for these runs) is
-not known, so the worker stays opt-in.
+not known, so the worker stayed opt-in in rc6.4.
 
-Off unless `FFX_HOST_ASYNC_BACKEND=1` (opt-in, whatever the run). Never with another back end than wgpu, a gate capture
+On by default since rc6.5. `FFX_HOST_ASYNC_BACKEND=0` turns it off (also
+`off`, `false` or `no`, any case); unset, empty or any other value leaves
+it on. The log says `gfx: the back end runs on a render worker thread` when
+it is on. Never with another back end than wgpu, a gate capture
 (`FFX_HOST_GFX_CAPTURE`), a trace on file, a run that stops after some
-presents (the replays' and gates' way) or VR. The harness's lockstep keeps
-its meaning: a `shot` is a request, so it waits for the frames queued.
+presents (the replays' and gates' way) or VR, whatever the variable says
+(`async_backend_allowed` in `gfx.rs` and its test). The harness's lockstep
+keeps its meaning: a `shot` is a request, so it waits for the frames queued.
 
-Measured on 2026-12-02 (4K, `FFX_HOST_ASYNC_BACKEND` off then on, `--quiet`
-pairs in alternating order, two 10 s windows per run, medians of the pairs):
+Why the default changed: on rc6.4 (exe `df3cbb0006d2193e`), 4K Vulkan Esc
+menu (save 29, map 18, Esc held open), FPS unlock at 144, `--quiet`, GPU
+idle at 9 to 11 % before each run, 4 interleaved pairs with the order
+alternated (`tools/async-soak/run.sh` with ASYNC 0 and 1):
+
+| Pair | order | sync menu fps (p99 ms) | worker menu fps (p99 ms) | field fps after the menu, sync / worker |
+|---|---|---|---|---|
+| q1 | sync, then worker | 144.1 (16.6) | 144.0 (19.7) | 81.8 / 102.8 |
+| q2 | worker, then sync | 140.9 (25.3) | 144.1 (18.3) | 51.0 / 106.0 |
+| q3 | sync, then worker | 64.6 (70.3) | 144.0 (17.3) | 9.8 / 106.5 |
+| q4 | worker, then sync | 144.0 (16.3) | 144.1 (17.8) | 77.8 / 110.5 |
+
+The worker held the cap in all 4 runs and the field right after the menu
+at 102.8 to 110.5 fps; the synchronous layer fell to 140.9 and 64.6 fps in
+two menu runs and gave 9.8 to 81.8 fps in the field. D3D12, worker, one run:
+menu 144.1 fps (p99 17.9 ms), field 107.5 fps. The worker's menu p99 is 1
+to 3 ms over the synchronous layer's runs that held the cap.
+
+Earlier measurement (2026-12-02, before the default changed; 4K,
+`FFX_HOST_ASYNC_BACKEND` off then on, `--quiet` pairs in alternating order,
+two 10 s windows per run, medians of the pairs):
 
 | Slot | API | Pairs | render_busy ms/flip, off to on | flips/s, off to on | P99 ms, off to on |
 |---|---|---|---|---|---|

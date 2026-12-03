@@ -1,6 +1,7 @@
 #!/bin/sh
 # One soak run through the slot queue (tools/async-soak/README.md).
-#   run.sh TAG BACKEND(vulkan|dx12) ASYNC(0|1) PHASES SLOT [extra soak_run.py args]
+#   run.sh TAG BACKEND(vulkan|dx12) ASYNC(0|1|-) PHASES SLOT [extra soak_run.py args]
+#   ASYNC: 1 or 0 sets FFX_HOST_ASYNC_BACKEND; - leaves it unset (the game's default, on).
 # Env: ASYNCSOAK_STAGE (a built stage: ffx-rust.exe, play-*.cmd, tools/; default asyncsoak-stage),
 #      EXE (default $ASYNCSOAK_STAGE/ffx-rust.exe), RUNS (output dir), SOAK_SLOTS, QUIET=1.
 HERE=$(cd "$(dirname "$0")" && pwd)

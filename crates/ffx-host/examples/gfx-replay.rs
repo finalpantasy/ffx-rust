@@ -67,7 +67,8 @@ fn main() -> ExitCode {
             "--every" => every = v.parse().unwrap_or(0),
             "--at" => at = v.split(',').filter_map(|x| x.parse().ok()).collect(),
             "--stop" => stop = v.parse().ok(),
-            // the back end on a render worker thread (FFX_HOST_ASYNC_BACKEND's)
+            // the back end on a render worker thread (the game's default,
+            // FFX_HOST_ASYNC_BACKEND); off here unless asked
             "--async" => {
                 use_async = v != "0";
             }

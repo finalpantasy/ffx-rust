@@ -208,20 +208,41 @@ pub fn wgpu_backend(
 }
 
 /// Whether the wgpu back end runs on its own thread
-/// ([`async_backend::AsyncBackend`]): only with `FFX_HOST_ASYNC_BACKEND=1`
-/// (off by default). Never with another back end, a gate capture, a trace
-/// on file, a run that stops after some presents (the replays' and the
-/// gates' way), or VR.
+/// ([`async_backend::AsyncBackend`]): on by default, off with
+/// `FFX_HOST_ASYNC_BACKEND=0` ([`async_backend_env_on`]). Never with another
+/// back end, a gate capture, a trace on file, a run that stops after some
+/// presents (the replays' and the gates' way), or VR.
 fn async_backend_wanted(config: &Config, name: &str) -> bool {
-    let on = matches!(
-        std::env::var("FFX_HOST_ASYNC_BACKEND").ok().as_deref(),
-        Some("1" | "on" | "true")
-    );
-    on && name == "wgpu"
+    async_backend_allowed(
+        config,
+        name,
+        async_backend_env_on(std::env::var("FFX_HOST_ASYNC_BACKEND").ok().as_deref()),
+        std::env::var_os("FFX_HOST_GFX_TRACE").is_some_and(|v| !v.is_empty()),
+        crate::xr::requested().is_some(),
+    )
+}
+
+/// `FFX_HOST_ASYNC_BACKEND`'s value: off for `0`, `off`, `false` or `no`
+/// (any case, surrounding blanks ignored); on when unset, empty or anything
+/// else.
+fn async_backend_env_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        let v = v.trim();
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+/// [`async_backend_wanted`] with the environment read: the variable's
+/// verdict (`env_on`), a trace on file (`trace`) and a VR request (`vr`).
+fn async_backend_allowed(config: &Config, name: &str, env_on: bool, trace: bool, vr: bool) -> bool {
+    env_on
+        && name == "wgpu"
         && !config.gate
         && config.stop_after_presents.is_none()
-        && std::env::var_os("FFX_HOST_GFX_TRACE").is_none_or(|v| v.is_empty())
-        && crate::xr::requested().is_none()
+        && !trace
+        && !vr
 }
 
 /// `backend` on a worker thread when [`async_backend_wanted`].
@@ -3861,6 +3882,48 @@ pub fn write_shared(shared: &crate::exec::Shared, dir: &std::path::Path) -> std:
 mod tests {
     use super::*;
     use crate::table::Conv;
+
+    #[test]
+    fn the_async_backend_variable_is_off_only_for_its_off_words() {
+        for off in [
+            "0", "off", "OFF", "Off", "false", "FALSE", "no", "No", " 0 ", "off\r",
+        ] {
+            assert!(
+                !async_backend_env_on(Some(off)),
+                "{off:?} should turn it off"
+            );
+        }
+        assert!(async_backend_env_on(None));
+        for on in ["", " ", "1", "on", "true", "yes", "2", "nope", "00", "offf"] {
+            assert!(async_backend_env_on(Some(on)), "{on:?} should leave it on");
+        }
+    }
+
+    #[test]
+    fn the_render_worker_is_the_default_but_not_for_gates_replays_traces_or_vr() {
+        let plain = Config::default();
+        assert!(async_backend_allowed(&plain, "wgpu", true, false, false));
+        assert!(!async_backend_allowed(&plain, "wgpu", false, false, false));
+        assert!(!async_backend_allowed(
+            &plain,
+            "null (recording)",
+            true,
+            false,
+            false
+        ));
+        let gate = Config {
+            gate: true,
+            ..Config::default()
+        };
+        assert!(!async_backend_allowed(&gate, "wgpu", true, false, false));
+        let replay = Config {
+            stop_after_presents: Some(300),
+            ..Config::default()
+        };
+        assert!(!async_backend_allowed(&replay, "wgpu", true, false, false));
+        assert!(!async_backend_allowed(&plain, "wgpu", true, true, false));
+        assert!(!async_backend_allowed(&plain, "wgpu", true, false, true));
+    }
 
     #[test]
     fn fresh_tracker_ignores_writes_before_its_first_complete_boundary() {

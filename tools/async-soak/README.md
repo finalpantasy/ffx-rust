@@ -1,7 +1,8 @@
 # Async back end soak
 
 Repeated map loads with the game on a hidden desktop, to see whether the frame
-rate or the memory drifts (`FFX_HOST_ASYNC_BACKEND` on or off). Nothing shows
+rate or the memory drifts (`FFX_HOST_ASYNC_BACKEND` on or off; on is the
+default since rc6.5). Nothing shows
 on the monitor, no real mouse or keyboard is used, no sound is played, and the
 game works on a copy of the settings and saves folder.
 
@@ -12,7 +13,8 @@ and a stage folder (the packaged game: `ffx-rust.exe`, `play-vulkan.cmd`,
 
 ```sh
 export ASYNCSOAK_STAGE=<stage folder> FFX_RUST_AUDIO_OUT=0 WS=<workspace folder>
-# run.sh TAG BACKEND(vulkan|dx12) ASYNC(0|1) soak:SECONDS SAVESLOT [--env NAME=VALUE ...]
+# run.sh TAG BACKEND(vulkan|dx12) ASYNC(0|1|-) soak:SECONDS SAVESLOT [--env NAME=VALUE ...]
+# ASYNC 1 sets FFX_HOST_ASYNC_BACKEND=1, 0 sets it to 0, - leaves it unset (the default: on)
 sh tools/async-soak/run.sh vk-async vulkan 1 soak:690 29     # about 9 minutes
 sh tools/async-soak/run.sh vk-sync  vulkan 0 soak:690 29
 python -I tools/async-soak/fpscheck.py vk-async vk-sync      # one line for each run
