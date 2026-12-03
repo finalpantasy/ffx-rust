@@ -118,11 +118,15 @@ pub enum Count {
     Frame,
     /// x87 intrinsic calls (`Router::call_x87`).
     X87,
+    /// Calls of a `ported!` port served directly (`FFX_HOST_DIRECT_CALLS`,
+    /// `Exec::call_port_direct`), also counted in `Route`, `Call` and
+    /// `PortRouted`.
+    Direct,
 }
 
 impl Count {
     /// Every counter with its name in the harness's `calls` reply.
-    pub const ALL: [(Self, &'static str); 16] = [
+    pub const ALL: [(Self, &'static str); 17] = [
         (Self::Route, "route"),
         (Self::Call, "call"),
         (Self::PortRouted, "port_routed"),
@@ -139,6 +143,7 @@ impl Count {
         (Self::WriteBytes, "write_bytes"),
         (Self::Frame, "frame"),
         (Self::X87, "x87"),
+        (Self::Direct, "direct"),
     ];
 }
 

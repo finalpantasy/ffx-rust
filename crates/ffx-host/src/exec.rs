@@ -359,6 +359,10 @@ pub struct Shared {
     any_stop_at: AtomicBool,
     deadline: Mutex<Option<Instant>>,
     lenient: AtomicBool,
+    /// Whether a `ported!` port's call of another `ported!` port skips the
+    /// generic router path (`FFX_HOST_DIRECT_CALLS=1`;
+    /// [`Exec::call_port_direct`]). Off by default.
+    direct_calls: AtomicBool,
     cover: AtomicBool,
     count: AtomicBool,
     handles: AtomicU32,
@@ -518,6 +522,7 @@ impl Shared {
             any_stop_at: AtomicBool::new(false),
             deadline: Mutex::new(None),
             lenient: AtomicBool::new(false),
+            direct_calls: AtomicBool::new(direct_calls_env()),
             cover: AtomicBool::new(false),
             count: AtomicBool::new(false),
             handles: AtomicU32::new(0x100),
@@ -1087,6 +1092,18 @@ impl Shared {
     #[must_use]
     pub fn import_name(&self, i: usize) -> Option<&str> {
         self.imports.bound(i).map(|b| b.name.as_str())
+    }
+
+    /// Turns the direct port-to-port calls on or off
+    /// (`FFX_HOST_DIRECT_CALLS=1` at start; [`Exec::call_port_direct`]).
+    pub fn set_direct_calls(&self, on: bool) {
+        self.direct_calls.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the direct port-to-port calls are on.
+    #[must_use]
+    pub fn direct_calls(&self) -> bool {
+        self.direct_calls.load(Ordering::Relaxed)
     }
 
     /// The function-table entry's name at `at`.
@@ -3981,6 +3998,11 @@ fn watched(name: &str) -> bool {
     !w.is_empty() && w.iter().any(|n| n == name)
 }
 
+/// Whether `FFX_HOST_DIRECT_CALLS=1` asks for the direct port-to-port calls.
+fn direct_calls_env() -> bool {
+    std::env::var("FFX_HOST_DIRECT_CALLS").is_ok_and(|v| v == "1")
+}
+
 /// The ports `FFX_HOST_WATCH` names (none: nearly always).
 fn watch_list() -> &'static [String] {
     static WATCH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -4065,6 +4087,9 @@ impl ffx_bridge::route::Router for Exec {
         #[cfg(feature = "dev-unicorn")]
         use ffx_bridge::route::Float;
         self.spot.count(spot::Count::Route, 1);
+        if crate::edge_prof::on() {
+            self.count_edge(addr);
+        }
         // (Exec::call resolves thunks itself; the emulator's check below
         // needs the target)
         #[cfg(feature = "dev-unicorn")]
@@ -4107,21 +4132,25 @@ impl ffx_bridge::route::Router for Exec {
         &mut self,
         addr: u32,
         conv: Conv,
+        ecx: u32,
+        edx: u32,
         stack: &[u32],
         float: ffx_bridge::route::Float,
     ) -> Option<ffx_bridge::route::Raw> {
-        // (a COM stub is stdcall; another convention may carry `ecx` or
-        // `edx`, which this path does not pass)
-        if conv != Conv::Stdcall {
-            return None;
-        }
         #[cfg(test)]
         if self.reference {
             return None;
         }
+        // (a COM stub is stdcall; another convention may carry `ecx` or
+        // `edx`, which that path does not pass)
+        if conv != Conv::Stdcall {
+            return self.call_port_direct(addr, ecx, edx, stack, float);
+        }
         // (a caller that did not come through the thread's router, a test
         // calling this directly, takes the generic path)
-        let index = crate::gfx::direct_slot(&self.shared.gfx, addr)?;
+        let Some(index) = crate::gfx::direct_slot(&self.shared.gfx, addr) else {
+            return self.call_port_direct(addr, ecx, edx, stack, float);
+        };
         if stack.is_empty() {
             return None;
         }
@@ -4262,6 +4291,110 @@ impl ffx_bridge::route::Router for Exec {
 }
 
 impl Exec {
+    /// A `ported!` port's call of another `ported!` port, served on the
+    /// words as they are (`FFX_HOST_DIRECT_CALLS=1`): 35,000 calls a flip
+    /// at slot 29. What [`Exec::call_routed`] does for the same call, minus
+    /// what the generic route costs around it: the word buffer comes from
+    /// the executor's own spare buffers (not the thread-local one of
+    /// `ffx_bridge::route::call`), the router entry is not looked up again
+    /// (this call came through it), and `Router::call`'s counter and
+    /// router check are not made. The stop checks, the counters (the call,
+    /// the port, its hits), the spot's entry, the frames and `esp` after a
+    /// port, the unwind of a halted thread and of a panic are those of the
+    /// generic call. `None` (nothing done) for any address that is not a
+    /// plain `ported!` entry: a hand-written port, a hooked address (a mod's
+    /// or the host's hook chain, [`Port::Chain`]) or a wrapper, an import, a
+    /// trap, game code; while `FFX_HOST_WATCH` names ports; and with the
+    /// switch off. The table is fixed once the run starts, so whether an
+    /// address is a plain port is settled by the entry there: a hook added
+    /// by a mod at start-up made it a chain, and its calls take the router.
+    #[inline]
+    fn call_port_direct(
+        &mut self,
+        addr: u32,
+        ecx: u32,
+        edx: u32,
+        stack: &[u32],
+        float: ffx_bridge::route::Float,
+    ) -> Option<ffx_bridge::route::Raw> {
+        if !self.shared.direct_calls.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (entry, id) = self.shared.table.get_numbered(addr)?;
+        let (port, name) = (entry.port, entry.name);
+        let Port::Routed(f) = port else {
+            return None;
+        };
+        if !watch_list().is_empty() {
+            return None;
+        }
+        if self.halted() {
+            halted()
+        }
+        self.spot.count(spot::Count::Route, 1);
+        self.spot.count(spot::Count::Call, 1);
+        self.spot.count(spot::Count::PortRouted, 1);
+        self.spot.count(spot::Count::Direct, 1);
+        self.stats.ports.hit(id, addr);
+        let esp = self.reg(RegisterX86::ESP).ok();
+        self.spot.enter(spot::Kind::Port, addr, esp.unwrap_or(0));
+        let mut words = self.spare_words.pop().unwrap_or_default();
+        words.clear();
+        words.extend_from_slice(stack);
+        let args = Args {
+            ecx,
+            edx,
+            stack: words,
+            slots: 0,
+        };
+        let frames = self.frames.len();
+        let ret = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&args))) {
+            Ok(ret) => ret,
+            Err(p) => self.routed_unwound(name, &*p, esp),
+        };
+        if self.spare_words.len() < SPARE_WORDS {
+            self.spare_words.push(args.stack);
+        }
+        if self.frames.len() > frames {
+            self.frames.truncate(frames);
+            if let Some(esp) = esp {
+                let _ = self.uc.reg_write(RegisterX86::ESP, u64::from(esp));
+            }
+        }
+        let failed = self.slots_error.take();
+        self.spot.leave();
+        if failed.is_some() || self.halted() {
+            halted()
+        }
+        Some(route_raw(float, ret))
+    }
+
+    /// Counts the call to `addr` as an edge from the innermost host entry
+    /// ([`crate::edge_prof`]).
+    #[cold]
+    #[inline(never)]
+    fn count_edge(&self, addr: u32) {
+        use crate::edge_prof::{Callee, Edge};
+        let (kind, caller) = match spot::innermost(1).first() {
+            Some(&(spot::Kind::Port, w)) => (1, w),
+            Some(&(spot::Kind::Import, w)) => (2, w),
+            Some(&(spot::Kind::Trap, w)) => (3, w),
+            None => (0, 0),
+        };
+        let class = match self.shared.table.get(addr).map(|e| e.port) {
+            Some(Port::Routed(_)) => Callee::Routed,
+            Some(_) => Callee::OtherPort,
+            None => Callee::Other,
+        };
+        crate::edge_prof::hit(Edge {
+            thread: self.id,
+            kind,
+            caller,
+            callee: addr,
+            class,
+        });
+    }
+
     /// [`ffx_bridge::route::Router::call_x87`] without the emulator: an
     /// intrinsic case its Rust side hands on, or any other function, is
     /// unported (`target`, through a thunk resolved); the thread stops.

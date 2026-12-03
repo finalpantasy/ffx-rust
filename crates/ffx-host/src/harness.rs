@@ -1622,6 +1622,64 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
         // each thread's call and memory path counters since its start
         // (`exec::spot::Count`)
         "calls" => Ok(format!("ok {}", shared.calls())),
+        // per-edge call counts through the router since the last reset
+        // (`crate::edge_prof`, lane directcalls): `edgeprof on`,
+        // `edgeprof` (the top 40, then start over), `edgeprof dump PATH`
+        // (every edge as a TSV file, then start over), `edgeprof off`
+        "edgeprof" => match words.get(1).copied() {
+            Some("on") => {
+                crate::edge_prof::set(true);
+                crate::edge_prof::take(true);
+                Ok("ok".into())
+            }
+            Some("off") => {
+                crate::edge_prof::set(false);
+                Ok("ok".into())
+            }
+            Some("dump") => {
+                use std::fmt::Write as _;
+                let Some(path) = words.get(2) else {
+                    return Err("edgeprof dump PATH".into());
+                };
+                let edges = crate::edge_prof::take(true);
+                let mut out = String::from(
+                    "thread\tkind\tcaller\tcaller_name\tcallee\tcallee_name\tclass\tcalls\n",
+                );
+                for (e, n) in &edges {
+                    let cn = if e.kind == 1 {
+                        shared.port_name(e.caller).unwrap_or("?")
+                    } else {
+                        "-"
+                    };
+                    let en = shared.port_name(e.callee).unwrap_or("?");
+                    let _ = writeln!(
+                        out,
+                        "{:#x}\t{}\t{:#010x}\t{cn}\t{:#010x}\t{en}\t{:?}\t{n}",
+                        e.thread, e.kind, e.caller, e.callee, e.class
+                    );
+                }
+                std::fs::write(path, out).map_err(|e| e.to_string())?;
+                Ok(format!("ok {} edges", edges.len()))
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let mut out = String::from("ok");
+                for (e, n) in crate::edge_prof::take(true).into_iter().take(40) {
+                    let cn = if e.kind == 1 {
+                        shared.port_name(e.caller).unwrap_or("?")
+                    } else {
+                        "-"
+                    };
+                    let en = shared.port_name(e.callee).unwrap_or("?");
+                    let _ = write!(
+                        out,
+                        " t{:#x}:{cn}({:#x})>{en}({:#x}){:?}={n}",
+                        e.thread, e.caller, e.callee, e.class
+                    );
+                }
+                Ok(out)
+            }
+        },
         "pacing" => match words.as_slice() {
             ["pacing", "start"] => {
                 let mode = shared.clock.pacing.start(shared.clock.is_real())?;

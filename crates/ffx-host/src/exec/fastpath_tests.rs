@@ -435,6 +435,13 @@ mod bench {
             println!("bench reference_{name} {ns:.1} ns");
         }
         e.reference = false;
+        // the direct port-to-port path (FFX_HOST_DIRECT_CALLS=1)
+        e.shared().set_direct_calls(true);
+        for (name, case, x) in calls {
+            let ns = time(&mut e, case, 400_000, x);
+            println!("bench direct_{name} {ns:.1} ns");
+        }
+        e.shared().set_direct_calls(false);
         let accesses: [(&str, u32); 9] = [
             ("read_u32", 10),
             ("routed_read_u32", 17),
@@ -539,6 +546,10 @@ mod diff {
         static STUBS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
         /// The memory cases' buffer.
         static BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        /// Whether [`pair`]'s fast executor has the direct port-to-port
+        /// calls on (`FFX_HOST_DIRECT_CALLS`): the `direct_` tests set it
+        /// and run a test of the pair again.
+        static DIRECT_PAIR: Cell<bool> = const { Cell::new(false) };
     }
 
     fn log(s: Seen) {
@@ -979,6 +990,7 @@ mod diff {
                 ],
             );
             e.reference = reference;
+            e.shared().set_direct_calls(!reference && DIRECT_PAIR.get());
             e.shared().add_trap(
                 TRAP_AT,
                 Trap {
@@ -1047,6 +1059,8 @@ mod diff {
                 c[spot::Count::OnStack as usize] = 0;
                 c[spot::Count::StackWords as usize] = 0;
                 c[spot::Count::Frame as usize] = 0;
+                // (and the calls the direct path served, which only it counts)
+                c[spot::Count::Direct as usize] = 0;
                 c
             },
             leaf_calls: e.stats.leaf_calls,
@@ -1515,6 +1529,153 @@ mod diff {
         });
         assert!(r.is_ok());
         assert!(seen.len() >= 3, "{seen:?}");
+    }
+
+    /// Runs `test` again with the direct port-to-port calls on in the
+    /// pair's fast executor (the reference executor never takes them): the
+    /// same results, calls seen, counters and state after as the reference.
+    fn with_direct(test: fn()) {
+        DIRECT_PAIR.set(true);
+        test();
+        DIRECT_PAIR.set(false);
+    }
+
+    #[test]
+    fn direct_every_convention_and_count_matches_the_reference() {
+        with_direct(every_convention_and_count_matches_the_reference);
+    }
+
+    #[test]
+    fn direct_imports_match_the_reference() {
+        with_direct(imports_match_the_reference);
+    }
+
+    #[test]
+    fn direct_thunked_calls_match_the_reference() {
+        with_direct(thunked_calls_match_the_reference);
+    }
+
+    #[test]
+    fn direct_nested_calls_match_the_reference() {
+        with_direct(nested_calls_match_the_reference);
+    }
+
+    #[test]
+    fn direct_a_slots_shim_that_calls_on_keeps_its_words() {
+        with_direct(a_slots_shim_that_calls_on_keeps_its_words);
+    }
+
+    #[test]
+    fn direct_frames_are_cleared_in_place_as_before() {
+        with_direct(frames_are_cleared_in_place_as_before);
+    }
+
+    #[test]
+    fn direct_word_calls_match_the_reference() {
+        with_direct(word_calls_match_the_reference);
+    }
+
+    #[test]
+    fn direct_a_call_from_the_game_matches_the_reference() {
+        with_direct(a_call_from_the_game_matches_the_reference);
+    }
+
+    #[test]
+    fn direct_a_stop_under_a_port_matches_the_reference() {
+        with_direct(a_stop_under_a_port_matches_the_reference);
+    }
+
+    #[test]
+    fn direct_a_panic_in_a_port_matches_the_reference() {
+        with_direct(a_panic_in_a_port_matches_the_reference);
+    }
+
+    #[test]
+    fn direct_calls_through_the_router_end_as_the_reference_does() {
+        with_direct(calls_through_the_router_end_as_the_reference_does);
+    }
+
+    #[test]
+    fn direct_a_direct_router_call_enters_the_router() {
+        with_direct(a_direct_router_call_enters_the_router);
+    }
+
+    #[test]
+    fn direct_an_import_of_the_same_name_counts_once() {
+        with_direct(an_import_of_the_same_name_counts_once);
+    }
+
+    #[test]
+    fn direct_a_full_game_stack_fails_the_calls_that_need_it() {
+        with_direct(a_full_game_stack_fails_the_calls_that_need_it);
+    }
+
+    /// The direct path serves a plain port and leaves a hooked address, a
+    /// wrapper, a hand-written port, a trap and an import to the router: a
+    /// hook on a target (a mod's, [`Link`]) still sees every call, and so
+    /// does the wrapper; the counter of the calls served directly counts
+    /// the plain ports alone. Compared with the reference executor, so the
+    /// hook's effects (what it saw, the result it changed) are the same.
+    #[test]
+    fn a_hooked_target_is_still_routed() {
+        DIRECT_PAIR.set(true);
+        let mut pair = pair();
+        let direct = |e: &Exec| e.spot.counts()[spot::Count::Direct as usize];
+        let mut served = Vec::new();
+        for (target, plain) in [
+            (PLAIN, true),
+            (SLOTS, true),
+            (CHAINED, false),
+            (WRAPPED, false),
+            (EXEC_PORT, false),
+            (TRAP_AT, false),
+        ] {
+            let before = direct(&pair[0]);
+            let (r, seen, _) = same(&mut pair, "relay", |e| {
+                e.call(RELAY, Conv::Cdecl, &args(0, 0, vec![target, 4, 5, 6]))
+            });
+            assert!(r.is_ok());
+            // (RELAY is called by the test itself, the router has no
+            // direct call for it; the call it makes is the one counted)
+            let n = direct(&pair[0]) - before;
+            served.push((target, n));
+            if plain {
+                assert!(n >= 1, "{target:#x} was not served directly");
+            } else {
+                assert_eq!(n, 0, "{target:#x} must stay on the router");
+            }
+            if target == CHAINED {
+                assert!(
+                    seen.iter()
+                        .any(|s| matches!(s, Seen::Hook(a, _) if *a == CHAINED)),
+                    "the hook on {target:#x} saw the call: {seen:?}"
+                );
+            }
+            if target == WRAPPED {
+                assert!(
+                    seen.iter()
+                        .any(|s| matches!(s, Seen::Hook(a, _) if *a == WRAPPED)),
+                    "the wrapper at {target:#x} saw the call: {seen:?}"
+                );
+            }
+        }
+        // the direct path is off for the reference executor and for a
+        // fast one with the switch off
+        assert_eq!(direct(&pair[1]), 0);
+        let mut off = self::pair();
+        pair_off(&mut off);
+        let before = direct(&off[0]);
+        let _ = same(&mut off, "relay off", |e| {
+            e.call(RELAY, Conv::Cdecl, &args(0, 0, vec![PLAIN, 4, 5, 6]))
+        });
+        assert_eq!(direct(&off[0]), before);
+        DIRECT_PAIR.set(false);
+        assert!(served.len() == 6);
+    }
+
+    /// Turns the fast executor's direct calls off (a pair made with them on).
+    fn pair_off(p: &mut [Exec; 2]) {
+        p[0].shared().set_direct_calls(false);
     }
 
     /// An import of one name at two indexes (`FFX.exe`'s and a DLL's)
