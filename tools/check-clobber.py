@@ -650,7 +650,7 @@ def main():
     shims = []
     thunks = {}
     for f in sorted((progress.REPO / "crates/ffx-hook/src/ported").glob("*.rs")):
-        for name, addr, _abi, ret in shim.findall(f.read_text(encoding="utf-8")):
+        for name, addr, _abi, ret in shim.findall(progress.ported_text(f)):
             if args.names and name not in args.names:
                 continue
             a = int(addr.replace("_", ""), 16)

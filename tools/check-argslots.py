@@ -418,7 +418,7 @@ def main():
     shims, hooked = [], set()
     for f in sorted((progress.REPO / "crates/ffx-hook/src/ported").glob("*.rs")):
         module = MODULE.get(f.stem, f.stem)
-        for name, addr, abi, params in SHIM.findall(f.read_text(encoding="utf-8")):
+        for name, addr, abi, params in SHIM.findall(progress.ported_text(f)):
             a = int(addr.replace("_", ""), 16)
             hooked.add(a)
             if a not in ROWS:

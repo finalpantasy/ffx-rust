@@ -356,9 +356,10 @@ def host_crates():
                        env={**__import__("os").environ, "CARGO_NET_OFFLINE": "true"})
     dirs = set()
     for line in r.stdout.splitlines():
-        m = re.search(r"\((/[^)]+)\)", line)
+        # POSIX (/a/b) or Windows (C:\dir, C:/dir) crate directory
+        m = re.search(r"\(((?:[A-Za-z]:)?[\\/][^)]+)\)", line)
         if m:
-            d = pathlib.Path(m.group(1))
+            d = pathlib.Path(m.group(1)).resolve()
             if ROOT in d.parents:
                 dirs.add(d)
     return sorted(dirs)
@@ -392,7 +393,7 @@ def line_of(text, at):
 
 
 def scan_file(path, ffx_host, ported):
-    raw = path.read_text()
+    raw = path.read_text(encoding="utf-8")
     code = blank_inactive(hp.strip(raw), ffx_host)
     spans = held_spans(path, code) if ported and path.name != "mod.rs" else []
     out = []
@@ -406,7 +407,7 @@ def scan_file(path, ffx_host, ported):
 def load_allow():
     rules = []
     if ALLOW.exists():
-        for n, line in enumerate(ALLOW.read_text().splitlines(), 1):
+        for n, line in enumerate(ALLOW.read_text(encoding="utf-8").splitlines(), 1):
             if not line.strip() or line.startswith("#"):
                 continue
             parts = line.split("\t")

@@ -127,6 +127,16 @@ check-tailargs report "0 problems" when clean; check-clobber and
 check-argslots exit 0, and check-clobber reports no "reads the eax the
 original returns".
 
+The checks read production code only. They skip inline `#[cfg(test)]`
+modules (and `#[cfg(all(test, ..))]`) in `ported/*.rs` and in the hand-written
+hooks, and test-only files (`tests.rs`, `*_tests.rs`, `tools/rustpath.py`
+`is_test_file`; for example ffx-host's `exec/fastpath_tests.rs`). Their
+fixtures build synthetic images at FFX.exe's own base with made-up
+addresses, which are not the real functions there. A fixture that needs an
+address in a shim table belongs in such a module or file.
+check-hostptr reads `cargo tree`'s Windows paths as well as POSIX ones, and
+`tools/verify-batch.py` starts the checks with the python that runs it.
+
 check-callwidth, check-callconv and check-thisarg follow forwarding
 helpers (`fn forward(h, target, conv, args)`) to their callers. A call
 reaches the helper its path names, resolved through the module tree,

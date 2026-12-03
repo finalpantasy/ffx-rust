@@ -286,7 +286,7 @@ class Binary:
         self.starts = {}
         tsv = pathlib.Path(decomp) / "functions.tsv"
         if tsv.exists():
-            for line in tsv.read_text().splitlines()[1:]:
+            for line in tsv.read_text(encoding="utf-8").splitlines()[1:]:
                 f = line.split("\t")
                 if len(f) >= 3:
                     self.starts[int(f[0], 16)] = int(f[2])
@@ -1114,7 +1114,7 @@ def analyze(root, exe, decomp, verbose=False):
     files, tests = [], []
     for p in sorted(root.glob("crates/*/src/**/*.rs")):
         rel = p.relative_to(root).as_posix()
-        if rel.split("/")[1] in SKIP_CRATES:
+        if rel.split("/")[1] in SKIP_CRATES or rustpath.is_test_file(rel):
             continue
         files.append(cw.File(rel, p.read_text(encoding="utf-8")))
     for p in sorted(root.glob("crates/ffx-oracle/tests/**/*.rs")):
@@ -1372,7 +1372,7 @@ def self_test(exe, decomp):
         for rel, text in SELF_TEST.items():
             p = pathlib.Path(d) / rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
+            p.write_text(text, encoding="utf-8")
         problems, stats = analyze(d, exe, decomp)
     bad = []
     for where, text in SELF_EXPECT:

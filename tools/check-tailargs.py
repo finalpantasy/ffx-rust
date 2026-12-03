@@ -255,7 +255,7 @@ def name(a):
 def shims():
     out = []
     for f in sorted((progress.REPO / "crates/ffx-hook/src/ported").glob("*.rs")):
-        text = f.read_text(encoding="utf-8")
+        text = progress.ported_text(f)
         for m in SHIM.finditer(text):
             nm, addr, abi, params = m.groups()
             a = int(addr.replace("_", ""), 16)

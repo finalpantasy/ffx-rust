@@ -39,6 +39,7 @@ MAX_STACK_WORDS = 64
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import disasm_cache  # noqa: E402
+import rustpath  # noqa: E402
 
 # helper name -> (most words it passes, file, regex its source must still match)
 HELPERS = {
@@ -512,7 +513,7 @@ def check(repo, exe_path, sizes):
 
     code_file = [""]
     for f in sorted(repo.glob("crates/*/src/**/*.rs")):
-        if "ffx-oracle" in f.parts:
+        if "ffx-oracle" in f.parts or rustpath.is_test_file(f.relative_to(repo).as_posix()):
             continue
         code = f.read_text(encoding="utf-8", errors="replace")
         code_file[0] = code

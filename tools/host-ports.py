@@ -109,7 +109,7 @@ def params_end(code, at):
 
 def scan(path):
     """[(addr, name, reasons)] for the file's held shims."""
-    code = strip(path.read_text())
+    code = strip(path.read_text(encoding="utf-8"))
     entries = []
     spans = []
     for m in ENTRY.finditer(code):
@@ -197,12 +197,12 @@ def main():
                 print(f'{path.name}: {name} @ {addr:#010x}: {", ".join(why)}')
     text = render(held)
     if a.check:
-        if not OUT.exists() or OUT.read_text() != text:
+        if not OUT.exists() or OUT.read_text(encoding="utf-8") != text:
             print(f'{OUT.relative_to(ROOT)} is out of date: run tools/host-ports.py')
             return 1
         print(f'held.rs current: {len(held)} of {total} shims held')
         return 0
-    OUT.write_text(text)
+    OUT.write_text(text, encoding="utf-8", newline="\n")
     print(f'{len(held)} of {total} shims held, {total - len(held)} in the table')
     return 0
 

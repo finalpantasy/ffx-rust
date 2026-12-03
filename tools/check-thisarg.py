@@ -497,7 +497,7 @@ def analyze(root, exe, reviewed, verbose=False):
     files, sources = {}, {}
     for p in sorted(root.glob("crates/*/src/**/*.rs")):
         rel = p.relative_to(root).as_posix()
-        if rel.split("/")[1] in SKIP_CRATES:
+        if rel.split("/")[1] in SKIP_CRATES or rustpath.is_test_file(rel):
             continue
         sources[rel] = p.read_text(encoding="utf-8")
         files[rel] = blank(sources[rel])
@@ -606,7 +606,7 @@ def self_test(exe):
         for rel, text in SELF_TEST.items():
             p = pathlib.Path(d) / rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
+            p.write_text(text, encoding="utf-8")
         problems, found, unresolved = analyze(d, exe, {})
     bad = [f"missed: {e}" for e in SELF_EXPECT if not any(e in p for p in problems)]
     bad += [f"unexpected: {p}" for p in problems if not any(e in p for e in SELF_EXPECT)]
