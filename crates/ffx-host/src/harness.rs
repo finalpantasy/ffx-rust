@@ -30,7 +30,7 @@
 //! | Command | Here |
 //! |---|---|
 //! | `ping`, `stats`, `frame` | the clock's frame; `stats` also counts presents, flips queued and run |
-//! | `pacing start\|stop` | wall-clock counts and intervals between flip returns |
+//! | `pacing start\|stop [file]` | wall-clock counts and intervals between flip returns; the file gets the timeline |
 //! | `wait`, `press`, `key`, `waitfor`, `shotwhen`, `holdfor`, `lockstep`, `call`, `callnext`, `pin`, `loadsave`, `trace`, `events` | as the hook's, at the clock's boundary |
 //! | `devsave <n> [lockstep]` | as the hook's: developer save `n` through the original loader and the archive reader under `debugLoadForViewer` ([`crate::devsave`]) |
 //! | `read`, `readp`, `readabs`, `write`, `writep` | arena memory (a game address is an offset into the arena) |

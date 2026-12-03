@@ -46,9 +46,10 @@ impl Pacing {
         self.stop_dump(None)
     }
 
-    /// [`Pacing::stop`], also writing the flip returns' times to `dump`
-    /// (one `<ms since the window's start> <ms since the previous flip>`
-    /// line each), to see where in a window a long flip fell.
+    /// [`Pacing::stop`], also writing the flip returns' timeline to `dump`
+    /// (see [`Window::timeline`]), to see where in a window a long flip fell.
+    /// The window is finished either way: when the file cannot be written
+    /// the report still comes back, with `dump_failed <path>: <error>` added.
     pub(crate) fn stop_dump(&self, dump: Option<&str>) -> Result<String, String> {
         let (window, end) = {
             let mut window = self.window.lock().map_err(|_| "pacing lock poisoned")?;
@@ -56,10 +57,14 @@ impl Pacing {
             self.active.store(false, Ordering::Release);
             (window, Instant::now())
         };
-        if let Some(path) = dump {
-            std::fs::write(path, window.timeline()).map_err(|e| format!("{path}: {e}"))?;
+        let timeline = dump.map(|path| (path, window.timeline()));
+        let mut report = window.report(end);
+        if let Some((path, timeline)) = timeline
+            && let Err(e) = std::fs::write(path, timeline)
+        {
+            report.push_str(&format!(" dump_failed {path}: {e}"));
         }
-        Ok(window.report(end))
+        Ok(report)
     }
 }
 
@@ -104,7 +109,11 @@ impl Window {
         }
     }
 
-    /// The flip returns in order: `<ms since start> <ms since the previous>`.
+    /// One line for each interval between flip returns, in order:
+    /// `<interval number> <ms since the window's start> <ms since the
+    /// previous flip>`. The first flip has no interval, so no line. When the
+    /// interval limit dropped some, a last line `# dropped_intervals <n>`
+    /// says so.
     fn timeline(&self) -> String {
         use std::fmt::Write as _;
         let mut at = self.first_flip;
@@ -118,6 +127,10 @@ impl Window {
                 at.as_secs_f64() * 1e3,
                 d.as_secs_f64() * 1e3
             );
+        }
+        let dropped = self.flip_returns.saturating_sub(1 + self.intervals.len());
+        if dropped > 0 {
+            let _ = writeln!(out, "# dropped_intervals {dropped}");
         }
         out
     }
@@ -227,5 +240,57 @@ mod tests {
         assert!(report.contains("flip_returns 1 "));
         assert!(report.contains("flip_intervals 0 dropped_intervals 0"));
         assert!(report.ends_with("flip_p50_ms n/a flip_p95_ms n/a flip_p99_ms n/a"));
+    }
+
+    #[test]
+    fn the_timeline_is_empty_for_a_window_without_intervals() {
+        let start = Instant::now();
+        let mut window = Window::new("real", start);
+        assert_eq!(window.timeline(), "");
+        window.record(Event::FlipReturn, start);
+        assert_eq!(window.timeline(), "");
+    }
+
+    #[test]
+    fn the_timeline_marks_dropped_intervals() {
+        let start = Instant::now();
+        let mut window = Window::new("real", start);
+        for i in 0..MAX_INTERVALS + 3 {
+            let now = start + Duration::from_millis(u64::try_from(i).unwrap());
+            window.record(Event::FlipReturn, now);
+        }
+        let timeline = window.timeline();
+        assert_eq!(timeline.lines().count(), MAX_INTERVALS + 1);
+        assert_eq!(timeline.lines().last(), Some("# dropped_intervals 2"));
+    }
+
+    #[test]
+    fn stop_dump_writes_the_timeline_and_survives_a_bad_path() {
+        let dir = std::env::temp_dir().join(format!("ffx-pacing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("window.txt");
+        let pacing = Pacing::default();
+        pacing.start(true).unwrap();
+        pacing.record(Event::FlipReturn);
+        pacing.record(Event::FlipReturn);
+        let report = pacing.stop_dump(file.to_str()).unwrap();
+        assert!(report.contains("flip_returns 2 ") && !report.contains("dump_failed"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.starts_with("1 ") && text.lines().count() == 1,
+            "{text}"
+        );
+
+        // A path that cannot be written still finishes the window and returns its report.
+        let bad = dir.join("no-such-dir").join("window.txt");
+        pacing.start(true).unwrap();
+        pacing.record(Event::FlipReturn);
+        let report = pacing.stop_dump(bad.to_str()).unwrap();
+        assert!(
+            report.contains("flip_returns 1 ") && report.contains(" dump_failed "),
+            "{report}"
+        );
+        assert!(pacing.stop().is_err(), "the window must be closed");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

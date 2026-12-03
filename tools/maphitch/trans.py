@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Frame pacing through map changes, on a HIDDEN desktop; standard library only.
 
+Needs local helper modules that are not in the repo (set MAPHITCH_HELPERS, see below) and a
+play stage: a folder with ffx-rust.exe and the launcher .cmd (--cmd).
+
     python -I trans.py --stage DIR --out DIR --slot 10 --slot 22 [--loads 6] [--window 12]
-                       [--res 3840x2160] [--cmd play-vulkan.cmd] [--frametime] [--sample] [--env K=V ...]
+                       [--res 3840x2160] [--frame-ms 6.9] [--cmd play-vulkan.cmd] [--frametime] [--sample] [--env K=V ...]
 
 After the title, it loads the first --slot, lets it settle, then loads the slots in turn (the
 second, the first, the second, ...) --loads times. Each load is one window: `pacing start` just
 before the harness's `loadsave`, `pacing stop FILE` --window seconds later. Per window it writes
-OUT/load-N.pacing (one line per flip return: index, ms since the window's start, ms since the
+OUT/load-N.pacing (one line per interval: its number, ms since the window's start, ms since the
 previous flip), and OUT/result.json has for each load the flips, P50/P99/max and the time in
-intervals over 25 ms and over 40 ms ("lost_ms": the time beyond a 10 ms frame spent in the long ones).
+intervals over 2.5 frames and over 4 frames ("lost_ms": the time beyond one frame spent in the long
+ones). The frame is the window's median interval, or --frame-ms. The keys keep the old names over25
+and over40 (they were 25 and 40 ms at 100 flips a second).
 --frametime adds a `frametime` window per load (OUT/load-N.frametime) and --sample the host
 sampler's window (OUT/sample.load-N.*; sets FFX_HOST_SAMPLE). The game runs on a COPY of the
 settings folder with the audio device silent; the real saves are never written. Run it through slot.py.
@@ -25,32 +30,45 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, r"A:\dev\ffx-rust-claude\soak\tools\soak")
-sys.path.insert(0, r"A:\dev\ffx-rust-claude\bench\winpresent")
-sys.path.insert(0, r"A:\dev\ffx-rust-claude\bench")
-import soak as sk  # noqa: E402
+# The helper modules are not in this repo: soak.py (which imports the Windows-desktop helper rw.py
+# and the harness helper rc.py) lives in the author's local soak and bench folders.
+# MAPHITCH_HELPERS lists the directories holding them, separated by os.pathsep.
+_helpers = [d for d in os.environ.get("MAPHITCH_HELPERS", "").split(os.pathsep) if d]
+if not _helpers:
+    sys.exit("trans.py needs MAPHITCH_HELPERS: directories holding the local soak.py, rw.py and rc.py "
+             "helpers (see docs/host.md, 'Map-change hitches')")
+for _d in reversed(_helpers):
+    sys.path.insert(0, _d)
+try:
+    import soak as sk  # noqa: E402
+except ImportError as e:
+    sys.exit(f"trans.py: cannot import soak from MAPHITCH_HELPERS={os.pathsep.join(_helpers)}: {e}")
 
 rw, rc = sk.rw, sk.rc
 user32 = rw.user32
 SLOT_MAP = sk.SLOT_MAP
 
 
-def stats_of(path):
+def stats_of(path, frame_ms=None):
+    """Stats of a `pacing stop FILE` timeline. A long interval is one over 2.5 frames, and the time
+    it "loses" is what it takes beyond one frame. frame_ms defaults to the window's median interval."""
     iv = []
     for line in Path(path).read_text().splitlines():
         w = line.split()
-        if len(w) == 3:
+        if len(w) == 3 and w[0] != "#":
             iv.append((float(w[1]), float(w[2])))
     d = sorted(x[1] for x in iv)
     n = len(d)
     if not n:
         return {}
     q = lambda p: d[min(n - 1, -(-p * n // 100) - 1)]  # noqa: E731
+    frame = frame_ms or q(50)
+    long_ms = 2.5 * frame
     return {"flips": n + 1, "p50": q(50), "p95": q(95), "p99": q(99), "max": d[-1],
-            "over25": sum(1 for x in d if x > 25), "over40": sum(1 for x in d if x > 40),
-            "lost_ms": round(sum(x - 10 for x in d if x > 25), 1),
+            "frame_ms": round(frame, 3), "over25": sum(1 for x in d if x > long_ms), "over40": sum(1 for x in d if x > 4 * frame),
+            "lost_ms": round(sum(x - frame for x in d if x > long_ms), 1),
             "span_ms": round(iv[-1][0], 1),
-            "last_long_ms": max((a for a, b in iv if b > 25), default=0)}
+            "last_long_ms": max((a for a, b in iv if b > long_ms), default=0)}
 
 
 def main():
@@ -62,6 +80,7 @@ def main():
     ap.add_argument("--loads", type=int, default=6)
     ap.add_argument("--window", type=float, default=12.0)
     ap.add_argument("--res", default="3840x2160")
+    ap.add_argument("--frame-ms", type=float, default=None, help="frame time for the long-interval cut-offs (default: each window's median)")
     ap.add_argument("--budget", type=int, default=540)
     ap.add_argument("--frametime", action="store_true")
     ap.add_argument("--sample", action="store_true")
@@ -203,7 +222,7 @@ def main():
                 (out / f"load-{i}.frametime").write_text(hn.ok("frametime stop"), encoding="utf-8")
             if args.sample:
                 hn.ok(f"sample stop load-{i}")
-            st = stats_of(tl)
+            st = stats_of(tl, args.frame_ms)
             st["ticks"] = int(hn.ok("frame")) - fr0
             st.update(slot=slot, loadsave_cmd_s=round(t_cmd, 2),
                       map_reached_s=None if reached is None else round(reached, 2), timing=timing)
