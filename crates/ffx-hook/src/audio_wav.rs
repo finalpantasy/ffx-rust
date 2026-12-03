@@ -131,6 +131,10 @@ static TURNS_ON: AtomicBool = AtomicBool::new(false);
 static FREE_TICKS: AtomicU32 = AtomicU32::new(0);
 /// Turns the main thread gave up waiting for.
 static LATE: AtomicU32 = AtomicU32::new(0);
+/// The capture's mixer is held (`FFX_AUDIO_HOLD=1` under a harness):
+/// [`event_system_update`] does not call FMOD's update until
+/// [`release`] (the harness's `loadsave` / `devsave`, or `audiomark start`).
+static HELD: AtomicBool = AtomicBool::new(false);
 
 static WAKE: Mutex<()> = Mutex::new(());
 static DONE: Condvar = Condvar::new();
@@ -331,6 +335,11 @@ unsafe extern "system" fn event_system_init(
 /// Replaces `FMOD::EventSystem::update(this)` in `FFX.exe`'s import slot:
 /// the original, then the mixer's sample clock is noted.
 unsafe extern "system" fn event_system_update(this: usize) -> u32 {
+    // a held capture runs no update at all (no mix, no callbacks, no count),
+    // as the boot and the title did in the original's first start mode
+    if held() {
+        return 0;
+    }
     // SAFETY: the original import with the game's argument.
     let r = unsafe {
         let f: unsafe extern "system" fn(usize) -> u32 =
@@ -517,12 +526,36 @@ pub fn boundary_turn() {
     }
 }
 
+/// Ends the hold ([`HELD`]): the next `EventSystem::update` runs FMOD's.
+/// The harness calls it after a load that took, and `audiomark start` does.
+pub fn release() {
+    HELD.store(false, Ordering::Release);
+}
+
+/// Whether the mixer is held ([`HELD`]).
+fn held() -> bool {
+    HELD.load(Ordering::Acquire)
+}
+
+/// Whether a capture holds its mixer: `FFX_AUDIO_HOLD` is `1`, the game runs
+/// under a harness (`FFX_HARNESS` set) and there is a WAV file. A replay that
+/// then never loads a save and never marks `audiomark start` mixes nothing
+/// and its WAV stays empty (docs/harness.md, "Where the original's mixer
+/// starts").
+fn hold_wanted(hold: Option<&str>, harness: Option<&str>, wav_path: &str) -> bool {
+    hold == Some("1") && harness.is_some_and(|h| !h.is_empty()) && !wav_path.is_empty()
+}
+
 /// `audiomark <name>`: notes where the WAV stands (in lockstep, while the
 /// main thread is held at a boundary, the `FmodManager` thread waits for
 /// its turn, so this is the same point in every run).
 pub fn mark(name: &str) -> String {
     if !ON.load(Ordering::Acquire) {
         return "ok off".into();
+    }
+    // the window starts here: a mixer still held would count nothing in it
+    if name == "start" {
+        release();
     }
     let (frame, sample, updates) = (
         crate::harness::frame(),
@@ -606,6 +639,16 @@ pub unsafe fn install(base: usize) {
     // SAFETY: forwarded from the caller (the FMOD thread is made later).
     let r = unsafe { crate::install(base, &hooks, &[]) };
     ON.store(true, Ordering::Release);
+    // opt-in, and only in a harness game (a capture that never loads a
+    // save would stay silent): `tools/replays/run-all.sh --audio` sets it
+    if hold_wanted(
+        std::env::var("FFX_AUDIO_HOLD").ok().as_deref(),
+        std::env::var("FFX_HARNESS").ok().as_deref(),
+        &path,
+    ) {
+        HELD.store(true, Ordering::Release);
+        log("  audio wav: mixer held until the harness loads a save (FFX_AUDIO_HOLD=1)");
+    }
     if path.is_empty() {
         log(&format!(
             "  audio wav: no file, FMOD output NOSOUND_NRT on the virtual clock; FmodManager_tick turns {r:?}"
@@ -614,5 +657,33 @@ pub unsafe fn install(base: usize) {
         log(&format!(
             "  audio wav: FMOD output to {path} (WAVWRITER_NRT, PCMFLOAT); FmodManager_tick turns {r:?}"
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hold_needs_the_variable_a_harness_and_a_file() {
+        assert!(hold_wanted(Some("1"), Some("1"), "a.wav"));
+        assert!(!hold_wanted(None, Some("1"), "a.wav"));
+        assert!(!hold_wanted(Some("0"), Some("1"), "a.wav"));
+        assert!(!hold_wanted(Some("1"), None, "a.wav"));
+        assert!(!hold_wanted(Some("1"), Some(""), "a.wav"));
+        assert!(!hold_wanted(Some("1"), Some("1"), ""));
+    }
+
+    /// `release` ends the hold and can repeat (the load, a later `devsave`
+    /// and `audiomark start` may all call it). The one test that touches
+    /// the static `HELD`.
+    #[test]
+    fn release_ends_the_hold_and_can_repeat() {
+        HELD.store(true, Ordering::Release);
+        assert!(held());
+        release();
+        assert!(!held());
+        release();
+        assert!(!held());
     }
 }

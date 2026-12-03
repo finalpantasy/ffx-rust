@@ -257,7 +257,7 @@ replay_timeout="${replay_timeout:-900}"
 run() { # replay, tag, [original]
     local dir="$runs/$2"
     mkdir -p "$dir"
-    ${audio:+env FFX_AUDIO_WAV="$dir/$1-$2.wav"} \
+    ${audio:+env FFX_AUDIO_WAV="$dir/$1-$2.wav" FFX_AUDIO_HOLD=1} \
     ${hits:+env FFX_HOOK_HITS="$hits/$1-$2.hits"} \
     ${iggy:+env FFX_IGGY_LOG="$iggy/$1-$2.iggy"} \
         env FFX_REPLAY_TIMEOUT="$replay_timeout" timeout 14400 "$replay" "tools/replays/$1.txt" "$win\\runs\\$id\\$2\\$1-$2.trace" ${3:-} \
@@ -331,6 +331,14 @@ if [ "${1:-}" = --audio ]; then
             fi
             # only two runs that agree become the references
             if wavcmp "$r original against original" "$runs/orig/$r-orig.wav" "$runs/orig2/$r-orig2.wav"; then
+                # the start timing (docs/harness.md, "Where the original's
+                # mixer starts") is not pinned for every replay: say when the
+                # new pair's start sample is not the stored reference's
+                new_start="$(sed -n 's/^mark start .* sample \([0-9]*\) updates \([0-9]*\) .*/\1 \2/p' "$runs/orig/$r-orig.wav.marks")"
+                old_start="$(sed -n 's/^mark start .* sample \([0-9]*\) updates \([0-9]*\) .*/\1 \2/p' "$audio_dir/$r-orig.wav.marks" 2>/dev/null)"
+                echo "   start mark (sample updates): $new_start"
+                [ -n "$old_start" ] && [ "$old_start" != "$new_start" ] &&
+                    echo "   WARNING: the stored reference started at '$old_start'; a Rust run that starts differently will not match this pair"
                 for tag in orig orig2; do
                     cp "$runs/$tag/$r-$tag.wav" "$runs/$tag/$r-$tag.wav.marks" "$audio_dir/"
                 done

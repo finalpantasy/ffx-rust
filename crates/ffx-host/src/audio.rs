@@ -23,7 +23,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ffx_bridge::Mem as _;
@@ -339,6 +339,10 @@ pub struct Audio {
     /// this times [`BLOCK`], FMOD's `System::getDSPClock` after as many
     /// `EventSystem::update`s.
     blocks: AtomicU64,
+    /// The capture's mixer waits for the map's load: `EventSystem::update`
+    /// mixes nothing and counts nothing until [`Audio::release`] (the
+    /// harness's `loadsave` and `devsave`). See [`Audio::capture`].
+    held: AtomicBool,
 }
 
 impl std::fmt::Debug for Audio {
@@ -354,12 +358,39 @@ impl Audio {
     /// gets the format line and, later, one line per [`Audio::mark`].
     /// Call before the run.
     ///
+    /// With `FFX_AUDIO_HOLD=1` under a harness, the mixer is held until the
+    /// harness loads a save or the `audiomark start` ([`Audio::release`]),
+    /// and without it the mixer runs from the start. The original's FMOD
+    /// `EventSystem::update` ran in two modes at the start of a `load
+    /// direct` capture (docs/harness.md, "Where the original's mixer
+    /// starts"): in one the first update came at the boundary of the load,
+    /// after the boot and the title ran without one (`updates 1` at the
+    /// start mark, sample 1,600); in the other, an update every frame from
+    /// the boot on, which leaves the title's sounds and the load's fade-in
+    /// mid-phase at the mark by as many blocks as the boot took frames (158
+    /// to 163 in six menu-browse runs), so two runs of it never agree
+    /// sample for sample. The hold makes the original start in the first
+    /// mode and the port does the same. Five of the six references
+    /// (menu-browse, battle-attack, event-besaid, movie-fmv, battle-shout)
+    /// were recorded with the hold on, 2026-12-02, each pair of original
+    /// runs agreeing sample for sample; the older every-frame references
+    /// of event-besaid, movie-fmv and battle-shout are replaced.
+    /// battle-ifrit has none (its save slot is missing).
+    ///
     /// # Errors
     /// When the marks file can't be made.
     pub fn capture(&self, wav: &std::path::Path) -> std::io::Result<()> {
+        // opt-in (`FFX_AUDIO_HOLD=1`, which `run-all.sh --audio` sets): a
+        // capture that never loads a save would stay silent
+        let hold = std::env::var("FFX_AUDIO_HOLD").is_ok_and(|v| v == "1");
+        self.capture_held(wav, hold && crate::harness::active())
+    }
+
+    fn capture_held(&self, wav: &std::path::Path, hold: bool) -> std::io::Result<()> {
         if let Ok(mut w) = self.wav.lock() {
             *w = Some(wav.to_owned());
         }
+        self.held.store(hold, Ordering::Release);
         let mut name = wav.as_os_str().to_owned();
         name.push(".marks");
         let mut f = std::fs::File::create(std::path::PathBuf::from(name))?;
@@ -377,9 +408,25 @@ impl Audio {
     /// `turns`: FMOD ticks in turns ([`crate::clock::Clock::fmod_turn_state`]),
     /// `late`: turns the boundary gave up waiting for.
     pub fn mark(&self, name: &str, frame: u32, turns: bool, late: u32) -> String {
+        // the window starts here: a mixer still held would count nothing in it
+        if name == "start" {
+            self.release();
+        }
         let blocks = self.blocks.load(Ordering::Acquire);
         self.mark_line(&mark_line(name, frame, blocks, late, turns));
         mark_reply(frame, blocks, late)
+    }
+
+    /// The harness loaded a save or marked `start`: the held mixer ([`Audio::capture`]) runs
+    /// from the next `EventSystem::update` on.
+    pub fn release(&self) {
+        self.held.store(false, Ordering::Release);
+    }
+
+    /// Whether the mixer is held ([`Audio::capture`]).
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
     }
 
     /// A turn the boundary gave up waiting for (the hook's `late` line).
@@ -743,30 +790,43 @@ fn flush_trace(s: &mut State) {
     }
 }
 
+/// One `EventSystem::update`'s mix: a block to the WAV (or the device)
+/// unless the feeder mixes or the capture is `held`, and the end callbacks
+/// raised so far. Returns whether it mixed (the block count's step).
+fn update_block(s: &mut State, held: bool) -> (bool, Vec<(u32, u32, u32, u32)>) {
+    let mixed = !s.fed && !held;
+    if mixed {
+        let block = mix_block(s);
+        if let Some(f) = s.wav.as_mut() {
+            let bytes: Vec<u8> = block.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let _ = f.write_all(&bytes);
+        } else {
+            crate::platform::get().audio_push(&block);
+        }
+    }
+    flush_trace(s);
+    let due = std::mem::take(&mut s.due)
+        .into_iter()
+        .filter_map(|(ev, kind)| s.callbacks.get(&ev).map(|&(f, u)| (ev, kind, f, u)))
+        .collect();
+    (mixed, due)
+}
+
 /// `EventSystem::update`: one block, then the end callbacks (outside the
 /// state's lock: the game's callback may call FMOD again).
 /// With the feeder ([`feeder`]) it mixes nothing: the callbacks and movie
 /// reads of the blocks the feeder mixed since the last one.
 fn event_system_update(e: &mut Exec, _: &Args) -> Ret {
-    let mut fed = false;
+    // a held capture ([`Audio::capture`]) mixes and counts nothing, but its
+    // callbacks and movie reads still come
+    let held = e.shared().audio.is_held();
+    let mut mixed = false;
     let due = with(e, |s| {
-        fed = s.fed;
-        if !s.fed {
-            let block = mix_block(s);
-            if let Some(f) = s.wav.as_mut() {
-                let bytes: Vec<u8> = block.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = f.write_all(&bytes);
-            } else {
-                crate::platform::get().audio_push(&block);
-            }
-        }
-        flush_trace(s);
-        std::mem::take(&mut s.due)
-            .into_iter()
-            .filter_map(|(ev, kind)| s.callbacks.get(&ev).map(|&(f, u)| (ev, kind, f, u)))
-            .collect::<Vec<_>>()
+        let (m, due) = update_block(s, held);
+        mixed = m;
+        due
     });
-    if due.is_some() && !fed {
+    if due.is_some() && mixed {
         e.shared().audio.blocks.fetch_add(1, Ordering::AcqRel);
     }
     let due = due.unwrap_or_default();
@@ -1476,6 +1536,65 @@ mod tests {
             mark_reply(1315, 1179, 0),
             "ok frame 1315 sample 1886400 updates 1179 free 0 late 0"
         );
+    }
+
+    #[test]
+    fn a_held_capture_mixes_nothing_until_released() {
+        let dir = std::env::temp_dir().join(format!("ffx-host-hold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = Audio::default();
+        // no capture: the mixer runs from the start
+        assert!(!a.is_held());
+        // a capture outside the harness, or without the opt-in, runs too
+        a.capture(&dir.join("x.wav")).unwrap();
+        assert!(!a.is_held());
+        a.capture_held(&dir.join("x.wav"), true).unwrap();
+        assert!(a.is_held());
+        // the update path: no block, no count, no WAV bytes while held
+        let wav = dir.join("held.wav");
+        let mut s = State {
+            engine: Engine::new(SharedFiles(Arc::new(Mutex::new(GameFiles::default())))),
+            files: Arc::new(Mutex::new(GameFiles::default())),
+            next: 0x100,
+            callbacks: HashMap::new(),
+            sounds: HashMap::new(),
+            subsounds: HashMap::new(),
+            movie: None,
+            reads: 0,
+            due: Vec::new(),
+            fed: false,
+            wav: wav_file(&wav),
+            updates: 0,
+            project_vt: 0,
+            group_vt: 0,
+        };
+        let len = |p: &std::path::Path| std::fs::metadata(p).unwrap().len();
+        let header = len(&wav);
+        for _ in 0..3 {
+            let (mixed, _) = update_block(&mut s, a.is_held());
+            assert!(!mixed);
+        }
+        assert_eq!((s.updates, len(&wav)), (0, header));
+        // released: the first update after it is block 1
+        a.release();
+        let (mixed, _) = update_block(&mut s, a.is_held());
+        assert!(mixed);
+        assert_eq!(s.updates, 1);
+        s.wav = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_start_mark_releases_a_held_capture() {
+        let dir = std::env::temp_dir().join(format!("ffx-host-holdmark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = Audio::default();
+        a.capture_held(&dir.join("x.wav"), true).unwrap();
+        let _ = a.mark("other", 1, true, 0);
+        assert!(a.is_held());
+        let _ = a.mark("start", 2, true, 0);
+        assert!(!a.is_held());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
