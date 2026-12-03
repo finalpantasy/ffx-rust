@@ -1,0 +1,59 @@
+# Sphere Grid smoke replay on the player's save 88 (ffx_088: Thunder Plains
+# agency kami0100, map 263 = 0x107, scenario 1315; party Rikku, Lulu, Wakka;
+# Rikku S.Lv 2; Luck 1, Power 64, Mana 79, Speed 80 Spheres). A Rust-only
+# run: there is no original recording to pair it with (so no parity claim;
+# docs/harness.md, "Minigame coverage"), and Sphere Grid is a menu, not a
+# minigame. It needs FFX_SAVES_FROM to hold a copy of the player's saves
+# (never committed; docs/harness.md, "Sandbox settings").
+#
+# Keys, as checked against the shots of a Rust run: main menu (triangle),
+# Sphere Grid, Rikku (the grid, cursor on her MP node); Circle opens the
+# Move/Use menu (cursor on Move), Down, Circle: Use, the sphere list (Luck
+# Sphere on top). Down, Circle on the Power Sphere: nothing happens and
+# the list stays, because no node of Rikku's grid can take it (every node
+# beside her activated ones is a Lv. 2 Lock or already active); the traced
+# item counts stay as they are (Power 64). Cross back to the menu, Up
+# (Move), Circle: Move; Left, Left to the Strength node; Circle "Move to
+# this location?", Circle on Yes: Rikku's S.Lv 2 -> 1 (the party record
+# changes at update 1038; the item counts and the sphere grid block do not).
+#
+# Lockstep, fast mode; the menu opens at ctrl work 0's count 101
+# (0x01325d94, as in field-walk.txt). Traced: the party records
+# (0x0113205c), the item inventory (0x0113095c, 0x01130b5c), the sphere
+# grid's save block (0x0112ec7c), the party order (0x011307e8), the active
+# menu mask (0x018408ec). Shots sphere-grid-save88-<n>.bmp: 1 the grid on
+# Rikku, 2 the sphere list, 3 after the Power Sphere press (list still
+# open), 4 the Move/Use menu, 5 Move, 6 and 7 the cursor on two nodes
+# (S.Lv 1 shown), 8 "Move to this location?", 9 after Yes, 10 settled.
+load direct 88 kami0100 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 1500
+wait 37
+trace 0x0113205c:0xa68 0x0113095c:0xe0 0x01130b5c:0x70 0x0112ec7c:0x1320 0x011307e8:0x14 0x018408ec:4
+press triangle 8 60
+press circle 4 90
+press circle 4 60
+shot $OUT\sphere-grid-save88-1.bmp
+press circle 4 60
+press down 4 30
+press circle 4 60
+shot $OUT\sphere-grid-save88-2.bmp
+press down 4 30
+press circle 4 60
+shot $OUT\sphere-grid-save88-3.bmp
+press cross 4 60
+shot $OUT\sphere-grid-save88-4.bmp
+press up 4 30
+press circle 4 60
+shot $OUT\sphere-grid-save88-5.bmp
+press left 4 30
+shot $OUT\sphere-grid-save88-6.bmp
+press left 4 30
+shot $OUT\sphere-grid-save88-7.bmp
+press circle 4 60
+shot $OUT\sphere-grid-save88-8.bmp
+press circle 4 90
+shot $OUT\sphere-grid-save88-9.bmp
+wait 60
+shot $OUT\sphere-grid-save88-10.bmp

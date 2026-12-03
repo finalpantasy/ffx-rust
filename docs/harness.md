@@ -3003,6 +3003,38 @@ any entry Circle did nothing on this turn, and takes the first entry left
 tools/replays/battlekit-encounter.txt` walks into the battle at update 2146
 and wins it in 4 turns, back on the field.
 
+## Minigame coverage
+
+Status of the minigame replays (lane `minigames`, 2026-12-02). None of them
+is paired with an original recording yet, so none carries a parity claim.
+
+- `tools/replays/sphere-grid-save88.txt`: a Rust-only smoke replay of the
+  Sphere Grid menu on the player's save 88 (`ffx_088`, Thunder Plains,
+  Rikku, Lulu, Wakka). Sphere Grid is a menu, not a minigame. It needs
+  `FFX_SAVES_FROM` to point at a copy of the player's saves (the sandbox
+  copies them; the saves are never committed). What a Rust run showed (shots
+  and trace read back): the Power Sphere press is refused because no node of
+  Rikku's grid can take it (Lulu's Power, Mana and Speed Spheres are refused
+  the same way), the item counts never change, and Move to the Strength node
+  changes the party record (S.Lv 2 to 1). The original was not recorded on
+  this save: its boots failed three times in a row (`memochek.ebp` not seen
+  after 3001 frames; the hook log showed `test20`, `memochek`, `loopdemo`
+  repeating). The cause is not known, and no hook-level diagnosis was made.
+- GAP blitzball: devsave 24 (map 72, story 427, pre-match cutscene) and
+  devsave 28 (map 72, story 518, locker room) reach the building, not the
+  match; one original survey stayed in the locker room through 48 Circle
+  presses. No replay.
+- GAP lightning dodging: player saves 87 to 89 and devsave 51 should reach
+  it (counters `0x0112ce84`, `0x0112ce8c`). Not run.
+- GAP Monster Arena (devsave 83, map 307), chocobo training and the Remiem
+  race (devsave 84; Calm Lands 82, 85), butterfly hunt (devsaves 80, 81,
+  unverified), cactuar (63, 64): not run.
+
+The Windows-native paths in `ffx-harness` (`launcher_command`,
+`windows_path`, the Documents folder) are covered by unit tests only
+(`cargo test -p ffx-harness --lib`); no original-game run went through them
+in this lane's last round, only the Rust side of the replay above.
+
 ## Tests
 
 `crates/ffx-harness` launches the game (`Game::launch`, background mode)
