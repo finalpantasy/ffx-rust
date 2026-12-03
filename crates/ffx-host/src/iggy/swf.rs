@@ -311,7 +311,7 @@ impl Stages {
         // registers keeps it for the others
         let own = GameFont::from_swf(swf).ok();
         let url = format!("file:///{p:08x}.swf");
-        let render = Render::gdraw();
+        let render = render_for(swf, vector_aa_on());
         // a movie without a font is no candidate of its own (its stage is
         // built once, with the kept font: building it to find out cost a
         // second stage a create)
@@ -391,5 +391,76 @@ fn stage_thread(inbox: Receiver<ToStage>) {
         };
         let (req, from, reply) = next;
         st.serve(req, from, &reply);
+    }
+}
+
+/// How a movie is drawn: [`Render::gdraw_for`] (8 samples for a movie of
+/// shapes only) when `vector_aa`, else [`Render::gdraw`] (one sample) for
+/// every movie.
+fn render_for(swf: &[u8], vector_aa: bool) -> Render {
+    if vector_aa {
+        Render::gdraw_for(swf)
+    } else {
+        Render::gdraw()
+    }
+}
+
+/// Whether `FFX_HOST_IGGY_VECTOR_AA` turns the 8 samples on: `1`, `true`
+/// or `on` (any case). Anything else, and unset, leaves them off.
+fn vector_aa_on_in(v: Option<&std::ffi::OsStr>) -> bool {
+    v.and_then(std::ffi::OsStr::to_str).is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// `FFX_HOST_IGGY_VECTOR_AA=1` (or `true`, `on`) draws a movie of vector
+/// shapes with 8 samples ([`Render::gdraw_for`]); off by default, every
+/// movie one sample ([`Render::gdraw`]). Off because the replays' battle
+/// screenshots stopped matching the original with it on
+/// (docs/formats/pc-ui.md "Vector movies"). A comparison knob for replays,
+/// not a player setting (docs/host.md). Read once per process.
+fn vector_aa_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| vector_aa_on_in(std::env::var_os("FFX_HOST_IGGY_VECTOR_AA").as_deref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::{render_for, vector_aa_on_in};
+
+    #[test]
+    fn the_vector_aa_knob_turns_on_with_1_true_or_on_only() {
+        assert!(!vector_aa_on_in(None));
+        for off in ["", "0", "false", "off", "yes", "8x8", "11"] {
+            assert!(!vector_aa_on_in(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", "true", "TRUE", "On", " 1 "] {
+            assert!(vector_aa_on_in(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    /// An uncompressed movie of one shape (`FWS`, empty RECT, 0 fps, 1 frame).
+    fn shape_movie() -> Vec<u8> {
+        // DefineShape (code 2) with a 20-byte body, ShowFrame, End
+        let mut body = vec![0u8, 0, 0, 1, 0];
+        body.extend_from_slice(&[0x94, 0x00]); // tag 2, 20 bytes
+        body.extend_from_slice(&[0; 20]);
+        body.extend_from_slice(&[0x40, 0x00, 0x00, 0x00]); // ShowFrame, End
+        let mut m = b"FWS	".to_vec();
+        m.extend_from_slice(&u32::try_from(body.len() + 8).unwrap().to_le_bytes());
+        m.extend_from_slice(&body);
+        m
+    }
+
+    #[test]
+    fn a_movie_of_shapes_plays_with_8_samples_only_when_the_knob_is_on() {
+        let m = shape_movie();
+        assert_eq!(render_for(&m, true).quality.as_deref(), Some("8x8"));
+        assert_eq!(render_for(&m, false).quality.as_deref(), Some("low"));
+        // a movie that does not parse is drawn with one sample either way
+        assert_eq!(render_for(b"junk", true).quality.as_deref(), Some("low"));
     }
 }

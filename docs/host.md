@@ -156,7 +156,14 @@ tools/build-host.sh        # x86_64-pc-windows-msvc, through cargo xwin (Unicorn
 - `FFX_HOST_NOTES=1`: the run's notes (turns, Iggy calls, FMOD loads, a
   game thread that failed) on stderr as they happen (the harness's
   `notes` lists them too); `FFX_HOST_IGGY_OUT=DIR` (feature `swf`): every
-  30th image of each Flash player.
+  30th image of each Flash player; `FFX_HOST_IGGY_VECTOR_AA=1` (also
+  `true`, `on`; feature `swf`): a Flash movie of vector shapes only (the
+  autosave chocobo) draws with 8 samples (`Render::gdraw_for`) instead of
+  one. Off by default: with it on the battle screenshots of
+  `devsave-109-sin` stopped matching the original (docs/formats/pc-ui.md,
+  "Vector movies"). A knob for comparing replays, not a player setting: it
+  is not a `fixes.rs` id, the settings file cannot set it, and it is read
+  once per run.
 
 ## The arena
 
