@@ -1524,46 +1524,63 @@ things:
   `animate`, so the hold is the first boundary entered after the command;
   18 of 18 runs matched after that.
 
-Where the original's mixer starts (2026-12-02, parity2; an observation,
-not an explained cause). The original showed two modes at the start of a
-`load direct` capture. In one, FMOD's first `EventSystem::update` came at
-the boundary of the load: the boot and the title ran without one, and
-`audiomark start` says `updates 1`, sample 1,600. One run of this
-investigation was in that mode (menu-browse, `loadsave` at frame 193); the
-older references (menu-browse, battle-attack, battle-shout) have the same
-start mark, which is the only other evidence for it. In the other mode
-FMOD updated every frame from the boot on, and the start mark says
-`updates` equal to its frame (158 to 163 in six menu-browse runs; the
-`loadsave` came at frame 158 to 163). Two back to back runs gave one of
-each, and the two runs with `FFX_FMOD_LOG` on both gave the every-frame
-mode. In that mode the title's sounds and the load's fade-in are as many
-blocks into their mix at the mark as the boot took frames, so two runs
-differ from the first sample (menu-browse, 96,064 of 658,743 frames,
-largest difference 0.0055). Only the first mode was ever recorded as a
-reference. Which FFX.exe code path decides when the first update comes is
-not identified, and the claim that the first mode is the repeatable one
-rests on those few runs: it needs more original runs with the log off
-(a second mode-one run that matches the first sample for sample) before it
-is settled. The Rust mixer updated every frame from frame 2 (153 updates
-at menu-browse's mark) and so differed from those references (97,591 of
-658,871 frames, first difference 0.00144 at the mark's first frame).
+Where the original's mixer starts (2026-12-02, audio lane). The original's
+FMOD `EventSystem::update` ran in two modes at the start of a `load
+direct` capture. In one, the first update came at the boundary of the
+load (`audiomark start` says `updates 1`, sample 1,600). In the other,
+FMOD updated every frame from the boot on, and the mark says `updates`
+equal to its frame (158 to 163 in six menu-browse runs). In that mode
+the title's sounds and the load's fade-in are as many blocks into their
+mix at the mark as the boot took frames, so two runs differ from the
+first sample (menu-browse, 96,064 of 658,743 frames, largest difference
+0.0055). Which FFX.exe code path decides is not identified.
 
-With `FFX_AUDIO_HOLD=1` and `--audio-wav` under a harness, the Rust mixer
-is held: `EventSystem::update` mixes and counts nothing (its callbacks and
-movie reads still come) until the harness loads a save (`loadsave` or
-`devsave`, after the load took) or marks `audiomark start`
-(`Audio::release`), so its first update comes at that boundary's turn.
-`tools/replays/run-all.sh --audio` sets it. Without the variable, or
-without a harness, the mixer runs from the start, so a capture that never
-loads a save (a boot or title capture) is not silent. Held, the Rust
-mixer's cadence is fitted to that one mode of the original: it can hide an
-update-cadence bug that the original's other mode would show.
+`FFX_AUDIO_HOLD=1` (`tools/replays/run-all.sh --audio` sets it) holds the
+mixer in both the hook (`audio_wav::event_system_update` returns without
+calling FMOD) and the Rust host (`Audio::release`): no mixing and no
+count until the harness loads a save (`loadsave` or `devsave`, after the
+load took) or marks `audiomark start`. Without the variable, or without
+a harness, the mixer runs from the start. Held, both clocks start at
+the same place: menu-browse's marks say sample 1,600 on the original and
+on the port (the old reference started at 1,600 and the port at 244,800).
+Holding only until `audiomark start` does not work: the load needs
+FMOD's updates (event-besaid waits 3,001 frames for `memochek.ebp` and
+the replay dies, menu-browse's connection resets), so the release stays
+at the load.
 
-menu-browse stays failing. With the hold both windows start together
-(sample 1,600 on both sides) and then differ from 0.58 s on (sample
-27,786, not block aligned): 69,735 frames, largest difference 0.0012. That
-residual is untraced. event-besaid, movie-fmv and battle-shout stay
-identical. A pass on the other three says nothing about menu-browse.
+menu-browse. The held original repeats against itself (two runs,
+identical, 658,871 frames). The held port differed from it in 1,457
+frames (largest 1.2e-10) in the last block of the title music's fade:
+the mixer's start ramp ends at the voice's gain, and a voice whose
+volume is below the silence threshold (2e-5) is silenced, but a ramp that
+ended on such a volume left the gain at the last ramp step instead of
+zero. `Voice` in `crates/ffx-sound/src/mixer.rs` now ends such a ramp
+at zero (test `a_ramp_to_a_volume_below_silent_ends_silent`).
+
+battle-attack. The original did not repeat against itself (96,064
+frames, largest 0.0055). That is the start, not a random pick: of two
+back-to-back runs the first had its first update after the mark
+(`updates 0`, sample 0) and the second before it (`updates 1`, sample
+1,600), and compared with a window aligned at the marks they are a block
+apart. A run with the update before the mark (mark at frame 161, 154 in
+the port) matches the port sample for sample over its whole length
+(1,583,543 frames, 0 differing). Runs whose `loadsave` came late (mark at
+frame 189 or 199) also differ from those in the first 31 blocks after the
+mark, largest 0.017, and are identical after that: the game's state at
+the mark depends on how many frames the boot took, which the replay does
+not pin. Which of the two start timings a run gets is not decided by the
+hook; two captures of one replay can still disagree in the first second.
+
+Rust port against the original with the hold (`run-all.sh --audio`,
+2026-12-02, same build), frames compared and differing frames: menu-browse
+658,871 and 0 (both references), event-besaid 1,216,000 and 0, movie-fmv
+510,400 and 0, battle-shout 671,863 and 0, battle-attack 1,583,543 and 0.
+The event-besaid and movie-fmv references are the older every-frame-mode
+recordings; battle-attack's reference is one original run (the one with
+the update before the mark), since the original does not repeat there.
+battle-ifrit needs save slot 5, which this checkout does not have, and was
+not run.
+
 
 Under Fahrenheit (ffx-remix's test installs, `fhstage0.exe`, 2026-11-07),
 after `lockstep on` FMOD stopped ticking: the marks' sample and update
