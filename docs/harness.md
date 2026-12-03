@@ -158,6 +158,26 @@ with `key` (arrows `c8`/`d0`/`cb`/`cd`, Enter `1c`, Esc `01`).
   4.3-5.2 s), with no key presses to lose, and the state matches the menu
   path's (the replays give the recorded originals' events and
   screenshots). The replays use it; `load N` (list entry N) stays.
+- `ffx-host` refuses a load while a battle stands (`g_BtlStatus`
+  `0x0112a8e0` not 0): `loadsave` and `devsave` answer `err a battle stands
+  ...`. The Load menu is only reachable from the title; sent mid-battle,
+  the load jumps the map under the running battle and the update never
+  ends. Traced (2026-12-03, a build with temporary prints, save 29 then an
+  `encounter`, one hang in three runs): the main thread spins in
+  `Chr_WrapAngle` (`0x0082ba70`, under `Ch_GetRot`, `MsGetChrDir`,
+  `MsGetDirDivide`, whose callers are the natives `0x700d` and `0x702c`)
+  on a character rotation of -3.26e36 (`0xfc1ce8d0`): a step of
+  6.283184 cannot change a value that large, so the loop has no exit. The
+  original's `Chr_WrapAngle` has the same loop (`ffx-oracle`
+  `chara.rs`, `the_original_wrap_angle_never_ends_for_a_huge_angle`: it
+  runs out of instructions on that value and on infinities), so the port
+  is not what loops. Open: that a real FFX.exe run reaches the same
+  rotation after the same mid-battle load was not run (the hook build was
+  not tried); the load is refused as a harness precondition. End the
+  battle first (`autobattle`, `waitstate battle-ended`). `ffx-hook`'s own
+  `loadsave` and `devsave` (the commands `ffx-harness` sends to the
+  original) have no such guard. No replay in `tools/replays` loads after a
+  battle starts.
 - Developer saves: `devsave <n>` (replay line `load devsave N [script]
   [lockstep]`) loads one of the 110 saves the developers left in the
   archive, by their own loader ("Developer saves" below).
