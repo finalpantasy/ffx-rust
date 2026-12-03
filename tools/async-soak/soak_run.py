@@ -134,8 +134,8 @@ def soak_phase(hn, port, secs, slots, pid, out):
                 if t - t_mem >= 10:
                     t_mem = t
                     try:
-                        g = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout.strip()
-                        wd.setdefault("vram", []).append([round(t - t0), int(g.split()[0])])
+                        g = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout.strip()
+                        wd.setdefault("vram", []).append([round(t - t0), int(g.split(",")[0]), int(g.split(",")[1])])  
                     except Exception:  # noqa: BLE001
                         pass
                     try:

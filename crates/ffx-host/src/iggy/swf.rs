@@ -594,7 +594,7 @@ mod tests {
         d.after(&Req::Size(7, (2, 2)));
         assert_eq!(d.size.get(&7), Some(&(2, 2)));
         d.after(&Req::Destroy(7));
-        assert!(d.size.get(&7).is_none() && d.mouse.get(&7).is_none());
+        assert!(!d.size.contains_key(&7) && !d.mouse.contains_key(&7));
     }
 
     #[test]
