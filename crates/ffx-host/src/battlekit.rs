@@ -75,6 +75,9 @@ const CHR_TOP: u32 = 0x0113_34d4;
 const ACTOR_SIZE: u32 = 0xf90;
 /// The extra MP `TOCheckBtlCommandUse` hands `MsCheckUseCommand`.
 const EXTRA_MP: u32 = 0x0133_f106;
+/// The `u16`s of an actor's command-off bits from `+0x690` that
+/// `MsSetRamChr` clears (11 words of 4 bytes).
+const COMMAND_WORDS: u32 = 22;
 /// `g_KernelCommand` (command.bin's table) and the save config's kana bit
 /// (`g_SaveMenu` `0x0113079c`, bit 3), which picks the name's variant.
 const KERNEL_COMMAND: u32 = 0x0112_a92c;
@@ -215,6 +218,10 @@ pub struct Check {
     pub dcd: u8,
     pub d8: u8,
     pub bits: u16,
+    /// The actor's command-off words from `+0x690` (`MsGetCommandUse`,
+    /// kind 3: a set bit turns the command off; a battle script sets them
+    /// with `MsSetCommandUse`, as Kimahri's Lancet lesson does).
+    pub words: Vec<u16>,
     pub extra: u16,
     /// Every actor in the battle (`+0xdd4` set): its index and HP.
     pub hps: Vec<(u8, i32)>,
@@ -247,7 +254,24 @@ impl Check {
         c.dcd = mem.u8(a + 0xdcd);
         c.d8 = mem.u8(a + 0x6d8);
         c.bits = mem.u16(a + 0x690);
+        c.words = (0..COMMAND_WORDS)
+            .map(|i| mem.u16(a + 0x690 + 2 * i))
+            .collect();
         c
+    }
+
+    /// Command `id` (`0x3xxx`) is turned off for this character
+    /// (`MsGetCommandUse`'s kind-3 bit; `TOCheckBtlCommandUse` then
+    /// refuses it).
+    #[must_use]
+    pub fn off(&self, id: u16) -> bool {
+        if id >> 12 != 3 {
+            return false;
+        }
+        let k = usize::from(id & 0xfff);
+        self.words
+            .get(k >> 4)
+            .is_some_and(|w| w & (1 << (k & 0xf)) != 0)
     }
 
     fn line(&self) -> String {
@@ -857,6 +881,8 @@ pub struct AutoBattle {
     closed_frames: u32,
     turn_presses: u32,
     fell_back: bool,
+    /// Entries Circle did nothing on this turn (level, id): skipped.
+    refused: Vec<(i8, u16)>,
     misses: Vec<String>,
     fallbacks: u32,
     // the window's stability and what was pressed
@@ -901,6 +927,7 @@ impl AutoBattle {
             closed_frames: 0,
             turn_presses: 0,
             fell_back: false,
+            refused: Vec::new(),
             misses: Vec::new(),
             fallbacks: 0,
             shape: (0, -1, 0xff, 0, 0),
@@ -975,6 +1002,7 @@ impl AutoBattle {
                     self.window_key = Some(key);
                     self.turn_presses = 0;
                     self.fell_back = false;
+                    self.refused.clear();
                     self.confirms_here = 0;
                     self.nav_stuck = 0;
                 }
@@ -1097,10 +1125,25 @@ impl AutoBattle {
                     };
                 }
             },
-            None if depth == 0 => find_entry(s, &Step::Name("Attack".into()))
-                .or_else(|| find_entry(s, &Step::Id(0x3000)))
-                .unwrap_or(0),
-            None => 0,
+            // the default: Attack, else the first entry the game takes (a
+            // battle script can turn commands off: Kimahri's Lancet lesson
+            // leaves only Special)
+            None => {
+                let usable = |i: usize| {
+                    let id = s.ids[i];
+                    !s.check.off(id) && !self.refused.contains(&(s.depth, id))
+                };
+                let attack = if depth == 0 {
+                    find_entry(s, &Step::Name("Attack".into()))
+                        .or_else(|| find_entry(s, &Step::Id(0x3000)))
+                } else {
+                    None
+                };
+                attack
+                    .filter(|&i| usable(i))
+                    .or_else(|| (0..s.ids.len()).find(|&i| usable(i)))
+                    .unwrap_or(0)
+            }
         };
         let cursor = s.cursor;
         if usize::try_from(cursor).ok() == Some(target) {
@@ -1129,6 +1172,11 @@ impl AutoBattle {
                 s.window_chr,
                 s.check.line()
             ));
+            if s.kind == 0
+                && let Some(&id) = usize::try_from(s.cursor).ok().and_then(|i| s.ids.get(i))
+            {
+                self.refused.push((s.depth, id));
+            }
             if !self.fell_back {
                 self.fell_back = true;
                 self.fallbacks += 1;
@@ -1791,6 +1839,29 @@ mod tests {
             control: false,
             ..State::default()
         }
+    }
+
+    #[test]
+    fn a_command_the_game_turned_off_is_skipped() {
+        // Kimahri's Lancet lesson: Attack, Item and the rest of word 0 off
+        let mut s = listing(
+            0,
+            0,
+            &[0x3000, 0x3114, 0x3116, 0x3001],
+            &["Attack", "Special", "Wht Magic", "Item"],
+        );
+        s.check.words = vec![0x003f, 0, 0];
+        assert!(s.check.off(0x3000) && s.check.off(0x3001));
+        assert!(!s.check.off(0x3114) && !s.check.off(0x2000));
+        let mut a = AutoBattle::new(Plan::default(), 40, 100, 10_000);
+        // the cursor on Attack: the driver moves down to Special
+        let (_, b) = first_press(&mut a, &s, 0, 100).unwrap();
+        assert_eq!(b, pad::DOWN);
+        // nothing off: Attack is taken where the cursor stands
+        let mut a = AutoBattle::new(Plan::default(), 40, 100, 10_000);
+        s.check.words.clear();
+        let (_, b) = first_press(&mut a, &s, 0, 100).unwrap();
+        assert_eq!(b, pad::CONFIRM);
     }
 
     /// Steps the driver on `s` for `frames` updates from `from`; the first

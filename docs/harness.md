@@ -2812,10 +2812,16 @@ The kit logs each command window with its character's
 (`battlekit: window ...`, and `battlekit: stuck ...` when Circle does
 nothing), so a command the game refuses shows which check refused it.
 
-Known open: the earlier report of `TOCheckBtlCommandUse(3, 0x3000)` turning
-Attack down after `encounter` came from a save not recorded; it is likely
-the same case (a scripted fight on the next map, where events turn
-commands off with `MsSetCommandUse`), not confirmed.
+The earlier failure (`TOCheckBtlCommandUse(3, 0x3000)` negative after
+`encounter`) is the game's own: slot 29 (map 18, Mi'ihen Highroad) walks into
+Kimahri's Lancet lesson (battle 10/0/8), whose script turns his basic
+commands off with `MsSetCommandUse` (actor `+0x690` word 0 = `0x3f`:
+Attack, Item and the next four), so the original refuses Attack too.
+`autobattle`'s default choice skips a command whose `+0x690` bit is set and
+any entry Circle did nothing on this turn, and takes the first entry left
+(Special, then Lancet). Proof: `tools/battlekit/run.py --save 29 --replay
+tools/replays/battlekit-encounter.txt` walks into the battle at update 2146
+and wins it in 4 turns, back on the field.
 
 ## Tests
 
