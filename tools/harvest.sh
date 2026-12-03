@@ -7,8 +7,9 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 : "${FFX_GAME_DIR:?set FFX_GAME_DIR}"
 snaps=${FFX_SNAPSHOTS:-$HOME/ffx-work/snapshots}
-cargo build --release -q --manifest-path "$here/Cargo.toml" -p ffx-oracle --example harvest
-bin=$here/target/release/examples/harvest
+[ "${FFX_NO_BUILD:-}" = 1 ] || cargo build --release -q --manifest-path "$here/Cargo.toml" -p ffx-oracle --example harvest
+bin=${CARGO_TARGET_DIR:-$here/target}/release/examples/harvest
+[ -x "$bin" ] || bin=$bin.exe  # Windows
 out=${FFX_HARVEST:-$HOME/ffx-work/harvest}
 mkdir -p "$out"
 run() { # snapshot driver frames
