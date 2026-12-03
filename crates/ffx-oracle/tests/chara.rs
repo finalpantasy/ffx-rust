@@ -1230,6 +1230,37 @@ fn helpers_match_the_original() {
     }
 }
 
+/// The original's `Chr_WrapAngle` (`0x0082ba70`, `Ch_GetRot`'s wrap) has no
+/// exit for an angle too large for a 6.283184 step to change it, or for an
+/// infinity: the port keeps that loop (`ffx_chara::chr::wrap_angle`), so
+/// it is not run on them here and the parity test above stops at 1e4. A
+/// `loadsave` sent mid-battle (docs/harness.md) left `MsGetDirDivide`
+/// reading such a rotation (-3.26e36, `0xfc1ce8d0`) from a character:
+/// the host's main thread spun in this loop. The
+/// original spins on the same input; a small angle returns.
+#[test]
+fn the_original_wrap_angle_never_ends_for_a_huge_angle() {
+    let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+        eprintln!("FFX_GAME_DIR is not set; skipping");
+        return;
+    };
+    let exe = PathBuf::from(dir).join("FFX.exe");
+    let mut o = Oracle::load(&exe).unwrap();
+    o.set_fpu_control(0x027f).unwrap();
+    o.set_max_instructions(200_000);
+    let small = o.call_f64(0x0082_ba70, &[0x40c9_0fd8]); // about 2 pi
+    assert!(small.is_ok(), "{small:?}");
+    for bits in [0xfc1c_e8d0u32, 0x7c1c_e8d0, 0x7f80_0000, 0xff80_0000] {
+        let r = o.call_f64(0x0082_ba70, &[bits]);
+        assert!(
+            matches!(r, Err(ffx_oracle::Error::Runaway(..))),
+            "{bits:#x}: {r:?}"
+        );
+        // a spin leaves the x87 stack as it was; the next call starts clean
+        o.set_fpu_control(0x027f).unwrap();
+    }
+}
+
 fn helpers_match_the_original_on(t: &mut Twin) {
     let mut rng = Xorshift(0x5eed_0004);
     // the angle wrap on its own, both sides of every bound
