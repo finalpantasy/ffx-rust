@@ -47,6 +47,12 @@ pub use ruffle_core::events::MouseButton;
 /// Ruffle's external value, for users of [`CallOut`] (`ffx-host`).
 pub use ruffle_core::external::Value as RuffleValue;
 
+/// Microseconds spent in `Player::render` and in the read-back of the
+/// image by [`Stage::capture_premultiplied`] since the process began (the
+/// host's profile reads them as tallies).
+pub static RENDER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CAPTURE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The GPU device every stage shares.
 pub struct Gpu {
     descriptors: Arc<Descriptors>,
@@ -544,7 +550,12 @@ impl Stage {
             return Err(anyhow!("a supersampled stage has no premultiplied image"));
         }
         let mut p = self.lock();
+        let t = std::time::Instant::now();
         p.render();
+        RENDER_US.fetch_add(
+            u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let renderer =
             <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(p.renderer_mut())
                 .ok_or_else(|| anyhow!("not the wgpu texture renderer"))?;
@@ -553,6 +564,7 @@ impl Stage {
         let (w, h) = (target.size.width, target.size.height);
         let info = target.buffer.as_ref().ok_or_else(|| anyhow!("no frame"))?;
         let (buffer, dims) = info.buffer.inner();
+        let t = std::time::Instant::now();
         let rows =
             ruffle_render_wgpu::utils::capture_image(&device, buffer, dims, None, |rgba, _| {
                 let mut out = Vec::with_capacity(dims.height * dims.unpadded_bytes_per_row);
@@ -561,6 +573,10 @@ impl Stage {
                 }
                 out
             });
+        CAPTURE_US.fetch_add(
+            u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok((w, h, rows))
     }
 

@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::ThreadId;
 
@@ -33,8 +34,54 @@ use ffx_swf::stage::{GameFont, Gpu, MouseButton, Render, Stage};
 use super::Value;
 use crate::exec::Exec;
 
-/// A premultiplied image: width, height, RGBA rows.
-pub type Image = (u32, u32, Vec<u8>);
+/// A premultiplied image: width, height, RGBA rows. Shared: a player's
+/// image is handed out again until the player changes ([`Drawn`]).
+pub type Image = std::sync::Arc<(u32, u32, Vec<u8>)>;
+
+/// Each player's last image, kept until a request changes the player. The
+/// game draws at its frame rate (144 a second with the FPS unlock) and
+/// ticks at 30, and a draw is a render and a read-back from Ruffle's own
+/// GPU device (about 1 ms with the GPU free, 30 to 100 ms when the game's
+/// frames or another process's keep it busy): the same picture is not
+/// read back again. Every request but a draw can change what a movie
+/// shows (a tick, a call, an event, a new size), so each one drops the
+/// player's image.
+#[derive(Default)]
+struct Drawn {
+    images: HashMap<u32, Image>,
+    /// Each player's display size and last mouse position: the game sets
+    /// the size and moves the mouse at every frame, to what they already
+    /// are.
+    size: HashMap<u32, (u32, u32)>,
+    mouse: HashMap<u32, (i32, i32)>,
+}
+
+impl Drawn {
+    /// What the request does to the players' images.
+    fn after(&mut self, req: &Req) {
+        match req {
+            Req::Draw(..) => {}
+            Req::Size(p, size) => {
+                if self.size.insert(*p, *size) != Some(*size) {
+                    self.images.remove(p);
+                }
+            }
+            Req::Event(p, super::Event::Move { x, y }) => {
+                if self.mouse.insert(*p, (*x, *y)) != Some((*x, *y)) {
+                    self.images.remove(p);
+                }
+            }
+            Req::Create(p, ..) | Req::Destroy(p) => {
+                self.images.remove(p);
+                self.size.remove(p);
+                self.mouse.remove(p);
+            }
+            Req::Event(p, _) | Req::Tick(p) | Req::Call(p, ..) => {
+                self.images.remove(p);
+            }
+        }
+    }
+}
 
 enum Req {
     Create(u32, Vec<u8>, (u32, u32)),
@@ -44,6 +91,21 @@ enum Req {
     Tick(u32),
     Call(u32, String, Vec<Value>),
     Draw(u32, Option<std::path::PathBuf>),
+}
+
+impl Req {
+    /// The name the profile's waits and tallies use.
+    fn name(&self) -> &'static str {
+        match self {
+            Req::Create(..) => "swf_create",
+            Req::Destroy(_) => "swf_destroy",
+            Req::Size(..) => "swf_size",
+            Req::Event(..) => "swf_event",
+            Req::Tick(_) => "swf_tick",
+            Req::Call(..) => "swf_call",
+            Req::Draw(..) => "swf_draw",
+        }
+    }
 }
 
 /// What reaches the stage thread.
@@ -95,6 +157,15 @@ impl Slot {
 /// this game thread and waits for it to be done.
 fn ask(e: &mut Exec, req: Req) -> Option<Image> {
     let tx = super::iggy(e).swf.sender()?;
+    let (name, t) = (req.name(), std::time::Instant::now());
+    let image = ask_stage(e, &tx, req);
+    // the stage thread's answer is a wait of the asking thread (the render
+    // thread draws and ticks, the main thread calls)
+    crate::perf::blocked(name, 0, 0, false, t, t.elapsed());
+    image
+}
+
+fn ask_stage(e: &mut Exec, tx: &Sender<ToStage>, req: Req) -> Option<Image> {
     {
         let (rtx, rrx) = channel::<Reply>();
         tx.send(ToStage::Req(req, std::thread::current().id(), rtx))
@@ -229,6 +300,7 @@ struct Stages {
     gpu: Option<Gpu>,
     font: Option<GameFont>,
     players: HashMap<u32, Stage>,
+    drawn: Drawn,
     inbox: Rc<Receiver<ToStage>>,
     current: Current,
     nested: Queue,
@@ -237,6 +309,7 @@ struct Stages {
 
 impl Stages {
     fn run(&mut self, req: Req) -> Option<Image> {
+        self.drawn.after(&req);
         match req {
             Req::Create(p, swf, size) => {
                 self.create(p, &swf, size);
@@ -244,6 +317,10 @@ impl Stages {
             }
             Req::Destroy(p) => {
                 self.players.remove(&p);
+                crate::log::note(&format!(
+                    "iggy: stage {p:#x} gone: {} players",
+                    self.players.len()
+                ));
                 None
             }
             Req::Size(p, (w, h)) => {
@@ -283,22 +360,60 @@ impl Stages {
                 None
             }
             Req::Draw(p, out) => {
-                let s = self.players.get_mut(&p)?;
-                if let Some(path) = out {
-                    match s.capture() {
-                        Ok(img) => {
-                            let _ = img.save(&path);
-                        }
-                        Err(e) => crate::log::note(&format!("iggy: no image of {p:#x}: {e}")),
+                let t = std::time::Instant::now();
+                let r = self.draw(p, out);
+                let took = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
+                crate::perf::tally("swf_draw_us", took);
+                // the split of the stage's draws, as the counters grew
+                crate::perf::tally("swf_render_us", ffx_swf::stage::RENDER_US.swap(0, Relaxed));
+                crate::perf::tally(
+                    "swf_capture_us",
+                    ffx_swf::stage::CAPTURE_US.swap(0, Relaxed),
+                );
+                if took > 20_000 {
+                    // the 1st, 2nd, 4th, ... of them
+                    static SLOW: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let n = SLOW.fetch_add(1, Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        crate::log::note(&format!(
+                            "iggy: slow draw {n} ({} ms) of {p:#x}: {} players",
+                            took / 1000,
+                            self.players.len()
+                        ));
                     }
                 }
-                match s.capture_premultiplied() {
-                    Ok(img) => Some(img),
-                    Err(e) => {
-                        crate::log::note(&format!("iggy: no image of {p:#x}: {e}"));
-                        None
-                    }
+                r
+            }
+        }
+    }
+
+    fn draw(&mut self, p: u32, out: Option<std::path::PathBuf>) -> Option<Image> {
+        // a file of the image (FFX_HOST_IGGY_OUT) is always drawn anew
+        if out.is_none()
+            && let Some(image) = self.drawn.images.get(&p)
+        {
+            crate::perf::tally("swf_draw_kept", 1);
+            return Some(Image::clone(image));
+        }
+        let s = self.players.get_mut(&p)?;
+        if let Some(path) = out {
+            match s.capture() {
+                Ok(img) => {
+                    let _ = img.save(&path);
                 }
+                Err(e) => crate::log::note(&format!("iggy: no image of {p:#x}: {e}")),
+            }
+        }
+        match s.capture_premultiplied() {
+            Ok(img) => {
+                let image = Image::new(img);
+                self.drawn.images.insert(p, Image::clone(&image));
+                Some(image)
+            }
+            Err(e) => {
+                crate::log::note(&format!("iggy: no image of {p:#x}: {e}"));
+                None
             }
         }
     }
@@ -340,6 +455,12 @@ impl Stages {
                     &self.backlog,
                 ));
                 self.players.insert(p, s);
+                crate::log::note(&format!(
+                    "iggy: stage {p:#x} made at {}x{}: {} players",
+                    size.0,
+                    size.1,
+                    self.players.len()
+                ));
             }
             None => crate::log::note(&format!("iggy: Ruffle refused {p:#x}")),
         }
@@ -373,6 +494,7 @@ fn stage_thread(inbox: Receiver<ToStage>) {
         gpu,
         font: None,
         players: HashMap::new(),
+        drawn: Drawn::default(),
         inbox: Rc::new(inbox),
         current: Rc::new(RefCell::new(None)),
         nested: Rc::new(RefCell::new(VecDeque::new())),
@@ -429,7 +551,51 @@ fn vector_aa_on() -> bool {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{render_for, vector_aa_on_in};
+    use super::{Drawn, Image, Req, render_for, vector_aa_on_in};
+
+    #[test]
+    fn a_players_image_is_kept_until_a_request_changes_the_player() {
+        use crate::iggy::Event;
+        let img = || Image::new((1, 1, vec![1, 2, 3, 4]));
+        let mut d = Drawn::default();
+        let fresh = |d: &mut Drawn| {
+            d.images.insert(7, img());
+            d.images.insert(8, img());
+        };
+        fresh(&mut d);
+        // a draw, and the size and mouse position the player has: no change
+        d.after(&Req::Size(7, (4, 4)));
+        d.after(&Req::Event(7, Event::Move { x: 1, y: 2 }));
+        fresh(&mut d);
+        for req in [
+            Req::Draw(7, None),
+            Req::Size(7, (4, 4)),
+            Req::Event(7, Event::Move { x: 1, y: 2 }),
+        ] {
+            d.after(&req);
+            assert!(d.images.contains_key(&7) && d.images.contains_key(&8));
+        }
+        // each other request drops its player's image, and only that one's
+        for (req, name) in [
+            (Req::Tick(7), "tick"),
+            (Req::Size(7, (2, 2)), "a new size"),
+            (Req::Event(7, Event::Move { x: 3, y: 2 }), "a mouse move"),
+            (Req::Event(7, Event::None), "an event"),
+            (Req::Call(7, "f".into(), vec![]), "call"),
+            (Req::Create(7, vec![], (1, 1)), "create"),
+            (Req::Destroy(7), "destroy"),
+        ] {
+            fresh(&mut d);
+            d.after(&req);
+            assert!(!d.images.contains_key(&7), "{name}");
+            assert!(d.images.contains_key(&8), "{name} left the other player");
+        }
+        // a new player of the same id starts from nothing
+        d.after(&Req::Size(7, (2, 2)));
+        assert_eq!(d.size.get(&7), Some(&(2, 2)));
+        d.after(&Req::Destroy(7));
+        assert!(d.size.get(&7).is_none() && d.mouse.get(&7).is_none());
+    }
 
     #[test]
     fn the_vector_aa_knob_turns_on_with_1_true_or_on_only() {
