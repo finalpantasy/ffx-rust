@@ -425,7 +425,30 @@ pub mod bridge {
             3 | 4 => 377.0,
             _ => 0.0,
         };
-        scaled(target_height(m, scene), base)
+        let h = target_height(m, scene);
+        scaled(h, base) + pillar_width(m, h)
+    }
+
+    /// The ultrawide option's left bar of a target `h` high: the minimap's
+    /// scissor sits inside the 16:9 UI, which is in the middle of the
+    /// wider target (`docs/ultrawide.md`). 0 with the option off, on a
+    /// window not wider than 16:9 and in a boxed frame.
+    fn pillar_width(m: &impl Mem, h: u32) -> u32 {
+        // `g_PhyreApplication`'s pointer: the window's size at `+0x26c`, `+0x270`
+        const APP: Global<u32> = Global::new(0x00cc_9cd8);
+        if !ffx_bridge::wide::on() {
+            return 0;
+        }
+        let app = APP.get(m);
+        let (w, ht) = (m.read::<u32>(app + 0x26c), m.read::<u32>(app + 0x270));
+        if ffx_bridge::wide::window_aspect(w, ht).is_none() || ffx_bridge::wide::boxed() {
+            return 0;
+        }
+        // the target is the window's shape: `h * w / ht` wide
+        let width = u64::from(h) * u64::from(w) / u64::from(ht);
+        #[allow(clippy::cast_possible_truncation)] // a bar is narrower than the window
+        let bar = (width.saturating_sub(u64::from(h) * 16 / 9) / 2) as u32;
+        bar
     }
 
     /// `PhyreScene_getMinimapViewportY(this)` (`FUN_0065e560`): 111 in

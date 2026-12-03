@@ -47,7 +47,9 @@ pub mod bridge {
     pub fn render(h: &mut impl Host, ebp: u32, scene: u32) -> u32 {
         prologue(h, scene);
         let abmap = global(h, GRAPHIC_ABMAP);
-        let r = if abmap != 0 && h.read::<i32>(abmap.wrapping_add(4)) < 4 {
+        let sphere_grid = abmap != 0 && h.read::<i32>(abmap.wrapping_add(4)) < 4;
+        wide_frame(h, scene, sphere_grid);
+        let r = if sphere_grid {
             abmap_frame(h, scene)
         } else {
             match main_frame(h, ebp, scene) {
@@ -65,6 +67,31 @@ pub mod bridge {
         tail(h, scene);
         iggy(h);
         0
+    }
+
+    /// The ultrawide option's frame setup (`docs/ultrawide.md`): on a window
+    /// wider than 16:9, whether this frame is drawn boxed (16:9 with bars: the
+    /// sphere grid, a movie, a 2D-background room) and the UI cameras' shape.
+    /// Nothing happens with the option off.
+    fn wide_frame(h: &mut impl Host, scene: u32, sphere_grid: bool) {
+        use ffx_bridge::wide;
+        if !wide::on() {
+            return;
+        }
+        let app = h.call_sym(GET_APPLICATION, Conv::Cdecl, &[]);
+        let (w, ht) = (h.read::<u32>(app + 0x26c), h.read::<u32>(app + 0x270));
+        let Some(aspect) = wide::window_aspect(w, ht) else {
+            wide::set_boxed(false);
+            return;
+        };
+        let fmv = h.call_sym(FMV_INSTANCE, Conv::Cdecl, &[]);
+        let movie = h.read::<u8>(fmv.wrapping_add(0x6d2)) != 0
+            || h.read::<u8>(fmv.wrapping_add(0x6d0)) != 0;
+        let flat = ffx_graphic::scene::bridge::IS_3D.get(h) == 0;
+        let boxed = sphere_grid || movie || flat;
+        wide::set_boxed(boxed);
+        let bits = if boxed { 0x3fe3_8e39 } else { aspect.to_bits() };
+        crate::h3_glue59::bridge::set_ui_aspect(h, scene, bits);
     }
 
     /// How [`main_frame`] ends, past the common [`tail`].

@@ -718,6 +718,11 @@ pub mod bridge {
         h.write(this + 0x1_0dd4, height);
         let fh = height as i32 as f32;
         let ratio = (f64::from(fw) / f64::from(fh)) as f32;
+        // the ultrawide option: a wider window keeps its width (the
+        // post-process targets are as wide as the window; docs/ultrawide.md)
+        if ffx_bridge::wide::window_aspect(width, height).is_some() {
+            return width;
+        }
         if f64::from(ratio) > ASPECT_LIMIT.get(h) {
             let v = f64::from(fh) / RESOLUTION_DIVISOR.get(h) * VU0_FIXED_SCALE.get(h);
             let r = ftol(h, v);

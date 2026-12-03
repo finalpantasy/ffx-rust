@@ -57,11 +57,17 @@ pub enum Fix {
     /// `auto-item-ko-wearer`: Auto-Potion and Auto-Med are not queued for a
     /// wearer the hit knocked out.
     AutoItemKoWearer,
+    /// `ultrawide`: a window wider than 16:9 shows more of the 3D world to
+    /// the sides (the vertical field of view stays), with the UI kept at
+    /// 16:9 in the middle; movies and 2D screens stay 16:9 with bars. Off
+    /// by default: a player's option, not a defect of the original
+    /// (`docs/ultrawide.md`).
+    Ultrawide,
 }
 
 impl Fix {
     /// Every fix, in bit order.
-    pub const ALL: [Fix; 12] = [
+    pub const ALL: [Fix; 13] = [
         Fix::FarplaneVideo,
         Fix::BattleOver16Hits,
         Fix::RumbleGraded,
@@ -74,6 +80,7 @@ impl Fix {
         Fix::EnglishTextTypos,
         Fix::RngSeedEntropy,
         Fix::AutoItemKoWearer,
+        Fix::Ultrawide,
     ];
 
     /// The id players and `FFX_FIXES` use (the settings key).
@@ -92,6 +99,7 @@ impl Fix {
             Fix::EnglishTextTypos => "english-text-typos",
             Fix::RngSeedEntropy => "rng-seed-entropy",
             Fix::AutoItemKoWearer => "auto-item-ko-wearer",
+            Fix::Ultrawide => "ultrawide",
         }
     }
 

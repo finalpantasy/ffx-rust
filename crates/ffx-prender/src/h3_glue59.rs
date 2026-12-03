@@ -240,11 +240,39 @@ pub mod bridge {
         let main: u32 = h.read(scene + 0xdc);
         copy_f32(h, main.wrapping_add(0xbc), camera + 0xbc);
         update(h, camera);
-        h.write(camera + 0x150, WIDE);
+        // the ultrawide option: the UI camera spans the wider picture
+        // (the UI stays 16:9 in the middle; docs/ultrawide.md)
+        // (with the option off, no extra call: the original's calls only)
+        let aspect = if ffx_bridge::wide::on() {
+            let app = h.call_sym(GET_APPLICATION, Conv::Cdecl, &[]);
+            let (w, ht) = (h.read::<u32>(app + 0x26c), h.read::<u32>(app + 0x270));
+            ffx_bridge::wide::window_aspect(w, ht)
+                .filter(|_| !ffx_bridge::wide::boxed())
+                .map_or(WIDE, f32::to_bits)
+        } else {
+            WIDE
+        };
+        h.write(camera + 0x150, aspect);
         update(h, camera);
         h.write(camera + 0x154, FAR_540);
         update(h, camera);
         view_matrices(h, camera);
+    }
+
+    /// The ultrawide option's per-frame UI camera shape: the two ortho
+    /// cameras (`+0xa84`, `+0x4fc`) get `aspect` (`f32` bits) when it is not
+    /// the one they have.
+    pub fn set_ui_aspect(h: &mut impl Host, scene: u32, aspect: u32) {
+        if aspect == ffx_bridge::wide::ui_aspect_bits() {
+            return;
+        }
+        for at in [0xa84, 0x4fc] {
+            let camera = scene + at;
+            h.write(camera + 0x150, aspect);
+            update(h, camera);
+            view_matrices(h, camera);
+        }
+        ffx_bridge::wide::set_ui_aspect_bits(aspect);
     }
 
     /// The start matrix (`ebp - 0x148`: 1 on the diagonal and at `[14]`),
