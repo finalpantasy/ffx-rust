@@ -36,9 +36,13 @@
 //!
 //! Then one `World` message (the scene: the last `.ebp` opened; the camera
 //! channel's eye and look-at point) and the frames. Not written: the
-//! hook's `hashes.txt` (render target and back buffer contents need GPU
-//! read-backs) and `capture.ffxref`; `tools/scene-gate.sh` runs drawdiff
-//! alone when a run has no `hashes.txt`.
+//! hook's `capture.ffxref`. With `hash` the capture also writes a partial
+//! `hashes.txt`: `frame k`, the `t <draw> <role> <hash>` lines (the colour
+//! and depth targets' contents when the game binds other targets after
+//! drawing into them; the role is the description without the hook's `#n`)
+//! and `p backbuffer <hash>`. No `d`, `c`, `z`, `x`, `held` or `opened`
+//! lines (drawdiff compares those on the stream); `tools/compare-captures.py`
+//! compares the lines both runs have (docs/drawdiff.md, "Scene gates").
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -137,6 +141,8 @@ struct Window {
     rings: HashMap<Id, Vec<u8>>,
     world: Option<Msg>,
     reply: Option<Sender<String>>,
+    /// The `hashes.txt` lines: `frame k`, the `t` lines, `p backbuffer`.
+    text: Vec<String>,
 }
 
 /// What the layer keeps for gate captures ([`super::Config::gate`]).
@@ -150,6 +156,9 @@ pub struct Store {
     /// [`super::Backend::object`]).
     state_objects: HashMap<Id, usize>,
     window: Option<Window>,
+    /// The frame in progress's hash-mode lines and back buffer hash
+    /// ([`Store::set_frame_hashes`]).
+    pending: Option<(Vec<String>, Option<u64>)>,
 }
 
 /// What [`Store::present`] needs from the layer.
@@ -283,6 +292,7 @@ impl Store {
             rings: HashMap::new(),
             world: None,
             reply: Some(reply),
+            text: Vec::new(),
         });
         Ok(())
     }
@@ -295,6 +305,28 @@ impl Store {
         {
             w.rings = rings.collect();
         }
+    }
+
+    /// Whether a hash-mode capture waits for presents: the layer then notes
+    /// target contents ([`Store::set_frame_hashes`]).
+    #[must_use]
+    pub fn hashing(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.reply.is_some() && w.opts.hash)
+    }
+
+    /// A game texture's description.
+    #[must_use]
+    pub fn texture_desc(&self, id: Id) -> Option<TextureDesc> {
+        self.textures.get(&id).map(|t| t.desc)
+    }
+
+    /// The `t` lines of the frame about to be presented and its back
+    /// buffer's hash; [`Store::present`] keeps them when it takes the
+    /// frame.
+    pub fn set_frame_hashes(&mut self, lines: Vec<String>, back: Option<u64>) {
+        self.pending = Some((lines, back));
     }
 
     /// Whether a capture waits for presents, and which update it wants
@@ -312,6 +344,7 @@ impl Store {
     /// whether the frame before the window has just been presented (the
     /// layer snapshots the rings then).
     pub fn present(&mut self, label: Option<u32>, frame: &Frame, live: &mut Live<'_>) -> bool {
+        let pending = self.pending.take();
         let Some(want) = self.wants() else {
             return false;
         };
@@ -344,6 +377,15 @@ impl Store {
         });
         for id in frame_objects(&frame) {
             self.use_object(&mut w, id);
+        }
+        if w.opts.hash {
+            w.text.push(format!("frame {}", w.frames.len()));
+            if let Some((lines, back)) = pending {
+                w.text.extend(lines);
+                if let Some(h) = back {
+                    w.text.push(format!("p backbuffer {h:016x}"));
+                }
+            }
         }
         w.frames.push((label, frame));
         if w.frames.len() >= w.opts.frames as usize {
@@ -503,7 +545,16 @@ fn write(w: &Window, msgs: &[Msg]) -> String {
     }
     let r = std::fs::create_dir_all(&w.opts.dir)
         .and_then(|()| std::fs::write(w.opts.dir.join("capture.ffxgfx"), &out))
-        .and_then(|()| std::fs::write(w.opts.dir.join("frames.txt"), text));
+        .and_then(|()| std::fs::write(w.opts.dir.join("frames.txt"), text))
+        .and_then(|()| {
+            if w.opts.hash {
+                let mut t = w.text.join("\n");
+                t.push('\n');
+                std::fs::write(w.opts.dir.join("hashes.txt"), t)
+            } else {
+                Ok(())
+            }
+        });
     match r {
         Ok(()) => format!(
             "ok {draws} draws, {} frames (updates {}..{})",
@@ -546,13 +597,41 @@ fn frame_objects(f: &Frame) -> Vec<Id> {
 }
 
 /// FNV-1a, as the hook's `gfx::hash`.
-fn fnv(bytes: &[u8]) -> u64 {
+#[must_use]
+pub fn fnv(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+/// A render or depth target's content hash as the hook's `t` line has it
+/// (`hash_rows` of mip 0, slice 0): FNV-1a of the texel rows without the
+/// row padding.
+#[must_use]
+pub fn target_hash(d: &TextureDesc, sub: &Subresource) -> u64 {
+    let compressed = matches!(d[4], 70..=84 | 94..=99);
+    let rows = if compressed { d[1].div_ceil(4) } else { d[1] } as usize;
+    let used = row_bytes(d[4], d[0])
+        .unwrap_or(sub.row_pitch)
+        .min(sub.row_pitch) as usize;
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for r in 0..rows {
+        let at = r * sub.row_pitch as usize;
+        for &b in sub.data.get(at..at + used).unwrap_or(&[]) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// A target's role without the hook's `#n`: `<w>x<h>f<format>b<bind>`.
+#[must_use]
+pub fn role_base(d: &TextureDesc) -> String {
+    format!("{}x{}f{}b{:x}", d[0], d[1], d[4], d[8])
 }
 
 /// The bytes of one row of texels at `width`, as the hook's capture
@@ -684,6 +763,24 @@ mod tests {
         assert!(!Options::wanted(&["d"]));
         assert!(Options::parse(&["hash"]).is_err());
         assert!(Options::parse(&["d", "draws", "1", "2"]).is_err());
+    }
+
+    #[test]
+    fn a_target_hash_is_the_hooks_over_the_unpadded_rows() {
+        // 4x4 B8G8R8A8 (format 87), pitch 32: 16 texel bytes a row
+        let d: TextureDesc = [4, 4, 1, 1, 87, 1, 0, 0, 0x20, 0, 0];
+        let data: Vec<u8> = (0..128)
+            .map(|i| if i % 32 < 16 { 7 } else { 0xee })
+            .collect();
+        let h = target_hash(
+            &d,
+            &Subresource {
+                row_pitch: 32,
+                data,
+            },
+        );
+        assert_eq!(h, fnv(&[7u8; 64]));
+        assert_eq!(role_base(&d), "4x4f87b20");
     }
 
     #[test]

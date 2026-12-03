@@ -36,15 +36,32 @@ import sys
 
 
 class Noise:
-    def __init__(self, path):
+    """The allowances of the allow files for one scene: a `[scene]` section
+    applies to that scene only (`scene` None: every section does), `[*]` and
+    lines before any section to all."""
+
+    def __init__(self, paths, scene=None):
         self.drop_vs = set()
         self.vb = {}   # vs -> {slot}
         self.srv = {}  # vs -> {"p1", "v0", ...}
-        if not path:
-            return
+        self.targets = set()  # (draw, role): `#@ target` lines
+        for path in paths:
+            self.read(path, scene)
+
+    def read(self, path, scene):
+        section = '*'
         for raw in open(path):
+            if raw.startswith('#@ target ') and (section == '*' or scene is None or section == scene):
+                # a comment to drawdiff: this target's hash cannot match
+                # (the cause is on the line): `#@ target draw=N role=R cause: ...`
+                sel = dict(w.split('=', 1) for w in raw.split(' cause:', 1)[0].split()[2:] if '=' in w)
+                self.targets.add((sel.get('draw'), sel.get('role')))
+                continue
             line = raw.split('#', 1)[0].strip()
-            if not line or line.startswith('['):
+            if line.startswith('['):
+                section = line.strip('[]')
+                continue
+            if not line or not (section == '*' or scene is None or section == scene):
                 continue
             words = line.split(' cause:', 1)[0].split()
             sel = dict(w.split('=', 1) for w in words[1:] if '=' in w)
@@ -155,21 +172,118 @@ def split_frames(lines):
     return out
 
 
-def compare(a, b, noise, verbose):
-    la = drop_shaders(open(a).read().splitlines(), noise.drop_vs)
-    lb = drop_shaders(open(b).read().splitlines(), noise.drop_vs)
+def targets_only(lines):
+    """The `frame`, `t` and `p` lines, a `t` line's role without the hook's
+    `#n` (which counts every earlier use of that description)."""
+    out = []
+    for line in lines:
+        w = line.split(' ')
+        if w[0] == 't' and len(w) > 3:
+            w[2] = re.sub(r'#[0-9]+$', '', w[2])
+            out.append(' '.join(w))
+        elif w[0] in ('frame', 'p'):
+            out.append(line)
+    return out
+
+
+def hashless(line):
+    return line.rsplit(' ', 1)[0] if line[0] in 'tp' else line
+
+
+def without_dropped(full, kept, other):
+    """`other` (one frame of B) minus the lines A's noisy shaders took out
+    of `full` (one frame of A): by key, not by hash."""
+    gone = {}
+    for x in full:
+        gone[hashless(x)] = gone.get(hashless(x), 0) + 1
+    for x in kept:
+        gone[hashless(x)] -= 1
+    out = []
+    for y in other:
+        k = hashless(y)
+        if not y.startswith('frame ') and gone.get(k, 0) > 0:
+            gone[k] -= 1
+            continue
+        out.append(y)
+    return out
+
+
+UNSTABLE = [0]
+EQUAL = [0]
+
+
+def unstable(kept, other, noise):
+    """(frame, index) of the `t` and `p` lines of A (`kept`: one list a
+    frame) where the second original run `other`, filtered the same way, has
+    another hash: no comparison with the port can tell there."""
+    lo = split_frames(targets_only(drop_shaders(open(other).read().splitlines(), noise.drop_vs)))
+    out = set()
+    for f, (x, y) in enumerate(zip(kept, lo)):
+        if len(x) != len(y):
+            continue
+        for i, (u, v) in enumerate(zip(x, y)):
+            if u != v and u[0] in 'tp' and hashless(u) == hashless(v):
+                out.add((f, i))
+    return out
+
+
+def first_noisy_draws(shown, text_a):
+    """{frame: the number of the first draw of A with an allowed difference}
+    from drawdiff's `--show-allowed` output (`changed A#n` items with an
+    `[allowed:` line; n counts A's draws, clears and copies from 0)."""
+    frames = split_frames(text_a)
+    out, frame, item = {}, -1, None
+    for line in open(shown).read().splitlines():
+        m = re.match(r'frame (\d+) ', line)
+        if m:
+            frame, item = int(m.group(1)), None
+            continue
+        m = re.match(r'\s+(?:changed|moved)\s+A#(\d+) ', line)
+        if m:
+            item = int(m.group(1))
+            continue
+        if item is not None and '[allowed:' in line and frame not in out and frame < len(frames):
+            kinds = [x.split(' ', 1)[0] for x in frames[frame] if x.split(' ', 1)[0] in ('d', 'c', 'z', 'x')]
+            out[frame] = sum(1 for k in kinds[:item + 1] if k == 'd')
+            item = None
+    return out
+
+
+def compare(a, b, noise, verbose, other=None, shown=None):
+    text_a = open(a).read().splitlines()
+    la = drop_shaders(text_a, noise.drop_vs)
+    lb = open(b).read().splitlines()
+    if not any(x.startswith('d ') for x in lb):
+        # ffx-rust.exe's hashes.txt (crates/ffx-host/src/gfx/gate.rs): only
+        # `frame`, `t` and `p` lines. Draws, clears, copies and the held
+        # scene inputs are the stream's (drawdiff). What A's noisy shaders
+        # take out of A is taken out of B by key.
+        full = split_frames(targets_only(text_a))
+        kept = split_frames(targets_only(la))
+        lbf = split_frames(targets_only(lb))
+        if not (len(full) == len(kept) == len(lbf)):
+            return [f'{len(kept)} against {len(lbf)} frames'], 0
+        lb = [x for f, k, o in zip(full, kept, lbf) for x in without_dropped(f, k, o)]
+        la = [x for f in kept for x in f]
+        skip = unstable(kept, other, noise) if other else set()
+        noisy_at = first_noisy_draws(shown, text_a) if shown else {}
+    else:
+        skip = set()
+        noisy_at = {}
+        lb = drop_shaders(lb, noise.drop_vs)
     fa, fb = split_frames(la), split_frames(lb)
     if len(fa) != len(fb):
         return [f'{len(fa)} against {len(fb)} frames'], 0
     bad, follows = [], 0
-    for xa, xb in zip(fa, fb):
-        r = compare_frame(xa, xb, noise, verbose)
+    for f, (xa, xb) in enumerate(zip(fa, fb)):
+        r = compare_frame(xa, xb, noise, verbose, {i for g, i in skip if g == f}, noisy_at.get(f))
         bad += r[0]
         follows += r[1]
     return bad, follows
 
 
-def compare_frame(la, lb, noise, verbose):
+def compare_frame(la, lb, noise, verbose, skip=frozenset(), noisy_from=None):
+    listed = noise.targets
     ka, kb = [key(x) for x in la], [key(x) for x in lb]
     bad, follows = [], 0
     noisy = False
@@ -180,15 +294,29 @@ def compare_frame(la, lb, noise, verbose):
             for y in lb[j1:j2]:
                 bad.append('only B: ' + y[:160])
             continue
-        for x, y in zip(la[i1:i2], lb[j1:j2]):
+        for n, (x, y) in enumerate(zip(la[i1:i2], lb[j1:j2])):
             if x == y:
+                if x[0] in 'tp':
+                    EQUAL[0] += 1
                 continue
             kind = x.split(' ', 1)[0]
+            w = x.split(' ')
+            if i1 + n in skip or (w[0] == 't' and (w[1], w[2]) in listed):
+                UNSTABLE[0] += 1
+                continue
             if kind == 'd':
                 diff = noisy_draw(x, y, noise)
                 noisy = True
                 if diff:
                     bad.append(f'{x[:40]}: {diff}')
+                continue
+            if kind in ('t', 'p') and noisy_from is not None and (
+                    kind == 'p' or int(x.split(' ')[1]) >= noisy_from):
+                # ffx-rust.exe's capture: a draw of A with an allowed
+                # difference (drawdiff) came before this target hash
+                follows += 1
+                if verbose:
+                    print('   follows:', x, '|', y.rsplit(' ', 1)[-1])
                 continue
             if kind in ('t', 'p') and noisy:
                 follows += 1
@@ -202,25 +330,37 @@ def compare_frame(la, lb, noise, verbose):
 def main():
     argv = sys.argv[1:]
     verbose = '-v' in argv
-    allow = None
-    if '--allow' in argv:
-        i = argv.index('--allow')
-        allow = argv[i + 1]
-        del argv[i:i + 2]
+    allows, scene, second, shown = [], None, None, None
+    for flag in ('--allow', '--scene', '--noise-run', '--noisy-from'):
+        while flag in argv:
+            i = argv.index(flag)
+            if flag == '--allow':
+                allows.append(argv[i + 1])
+            elif flag == '--scene':
+                scene = argv[i + 1]
+            elif flag == '--noisy-from':
+                shown = argv[i + 1]
+            else:
+                second = argv[i + 1]
+            del argv[i:i + 2]
     args = [a for a in argv if not a.startswith('-')]
     if len(args) < 3:
         print(__doc__)
         return 2
-    noise = Noise(allow)
+    noise = Noise(allows, scene)
     status = 0
     for cap in args[2:]:
         try:
-            bad, follows = compare(f'{args[0]}/{cap}/hashes.txt', f'{args[1]}/{cap}/hashes.txt', noise, verbose)
+            other = f'{second}/{cap}/hashes.txt' if second else None
+            bad, follows = compare(f'{args[0]}/{cap}/hashes.txt', f'{args[1]}/{cap}/hashes.txt', noise, verbose, other, shown)
         except OSError as e:
             print(f'== {cap}: missing ({e})')
             status = 1
             continue
-        print(f'== {cap}: {len(bad)} differences beyond the noise; {follows} target hashes follow a noisy draw')
+        print(f'== {cap}: {len(bad)} differences beyond the noise; {EQUAL[0]} target hashes equal; {follows} target hashes follow a noisy draw'
+              + (f'; {UNSTABLE[0]} unchecked: the two original runs differ there, or the allow files list it (`#@ target`)' if UNSTABLE[0] else ''))
+        UNSTABLE[0] = 0
+        EQUAL[0] = 0
         for line in bad[:int(os.environ.get("LINES_MAX", "20"))]:
             print('  ' + line)
         if bad:

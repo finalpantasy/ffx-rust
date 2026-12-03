@@ -2714,9 +2714,12 @@ that starts the harness by hand can set `FFX_FIXES` the same way.
   buffers' hashes, index buffers' bytes, the dynamic buffers' bytes at the
   window's start; region copies and resolves left out of the frames, as
   the hook's capture has only `CopyResource`), the `World` message (the last `.ebp` opened, the
-  camera) and the frames, plus `frames.txt`. No `hashes.txt` (target
-  contents need GPU read-backs): `tools/scene-gate.sh` runs drawdiff alone
-  for such a run. The present of the update the capture waits for is not
+  camera) and the frames, plus `frames.txt`. With `hash`: a partial
+  `hashes.txt` (`frame`, `t` and `p backbuffer` lines: the layer reads the
+  current colour and depth targets back when the game binds others, and the
+  back buffer before the present; `tools/scene-gate.sh` compares them with
+  `tools/compare-captures.py`, drawdiff the rest). A run without `hash` is
+  compared by drawdiff alone. The present of the update the capture waits for is not
   held in lockstep: its frame is taken inside that present, and the
   script's `gfxcapture result` waits at that update's boundary.
 - **How far it gets (2026-10-29, host-pc2).** The 64-bit build

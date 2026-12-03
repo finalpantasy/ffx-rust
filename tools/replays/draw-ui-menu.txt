@@ -36,14 +36,14 @@ read 0x0112ca90 4
 wait 120
 press triangle 4 40
 shot $OUT\draw-ui-menu-1.bmp
-gfxcapture $OUT\menu-main frames 1 now async
+gfxcapture $OUT\menu-main hash frames 1 now async
 wait 1
 gfxcapture result
 press down 4 15
 press down 4 15
 press circle 4 40
 shot $OUT\draw-ui-menu-2.bmp
-gfxcapture $OUT\menu-items frames 1 now async
+gfxcapture $OUT\menu-items hash frames 1 now async
 wait 1
 gfxcapture result
 # back to the field: out of the item list, close the menu
@@ -52,6 +52,6 @@ press triangle 4 30
 wait 60
 key 1 4 40
 shot $OUT\draw-ui-menu-3.bmp
-gfxcapture $OUT\menu-esc frames 1 now async
+gfxcapture $OUT\menu-esc hash frames 1 now async
 wait 1
 gfxcapture result

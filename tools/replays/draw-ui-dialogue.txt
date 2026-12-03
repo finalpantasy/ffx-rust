@@ -28,7 +28,7 @@ waitfor 0x01325d94:4 40000000 c0ffffff 1500
 wait 37
 read 0x01325d94 4
 shot $OUT\draw-ui-title.bmp
-gfxcapture $OUT\title frames 1 now async
+gfxcapture $OUT\title hash frames 1 now async
 wait 1
 gfxcapture result
 # New Game: the Flash menu reads keys (Up, Enter)
@@ -37,6 +37,6 @@ key 1c 3 20
 wait 60
 read 0x01326d70 0x60
 shot $OUT\draw-ui-choice.bmp
-gfxcapture $OUT\choice frames 1 now async
+gfxcapture $OUT\choice hash frames 1 now async
 wait 1
 gfxcapture result

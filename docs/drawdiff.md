@@ -466,9 +466,14 @@ tools/scene-gate.sh <scene> <run A> <run B>
 gate capture (`crates/ffx-host/src/gfx/gate.rs`, docs/harness.md "Two
 processes") writes `capture.ffxgfx` as the hook's hash mode does, so
 drawdiff compares it with the original's references (`scene-gate.sh
-<scene> dg-<replay>-s1 <rust run>`, below). It writes no `hashes.txt`;
-`scene-gate.sh` then skips `compare-captures.py` (target and back buffer
-hashes) and says so. The run's `ffx-rust.log` is kept beside the
+<scene> dg-<replay>-s1 <rust run>`, below). With `hash` in the replay's
+`gfxcapture` line it also writes a partial `hashes.txt`: `frame k`, `t <draw>
+<role> <hash>` (a render or depth target's contents when the game binds other
+targets after drawing into them; the role without the hook's `#n`) and `p
+backbuffer <hash>`. `compare-captures.py` compares those lines with the
+original's; draws, clears, copies and the held inputs are drawdiff's. A run
+without `hash` is compared by drawdiff alone and `scene-gate.sh` says "draw
+stream only". The run's `ffx-rust.log` is kept beside the
 captures, and marks the run as an `ffx-rust` one: `scene-gate.sh` then
 adds `allow/gate/rust.txt`, what differs by design between the programs
 (GDraw: `FFX.exe`'s Iggy draws its movies on the game's device, with
@@ -651,53 +656,63 @@ other values (`0x00490000`, `0x000a0000`, `0x005e0000`), so several
 ports' frames reach that stack word. Not a port bug: the junk read is
 `Ch_DrawMain`'s.
 
-### Scene gates on ffx-rust.exe (fork rc6, 2026-12-02)
+### Scene gates on ffx-rust.exe (fork rc6.1, 2026-12-02)
 
 Every gate below ran the original (`FFX.exe`, `original` mode) and `ffx-rust.exe`
-(rc6) side by side on the same save, in a hidden-desktop job. Gates that had
-no two-original baseline got one (`-orig2`, `-o2`): what differs between two
-original runs is on the gate's allow list, and a pair is only called a pass
-when the port shows nothing else.
+(rc6.1 plus the hash-mode capture of `gate.rs`) side by side on the same save, in a
+hidden-desktop job. Two original runs (`-orig2`, `-o2`) are the noise baseline: what
+differs between them is on the gate's allow list.
 
-| Gate | Result | What the allow list carries |
-|---|---|---|
-| menu (deck), bsil0000, bsil0300, battle | PASS | as before; bsil0300's 54 GDraw draws missing (rust.txt) |
-| draw-field | PASS | besaid-101's two GDraw `clear-depth` (rust.txt, `[bsil0000]`) |
-| ui-menu | PASS (draw stream only; 6 vertex-buffer fields not compared) | stale NoTexture UVs; the pause menu's 152 GDraw draws and the fullscreen triangle whose ring the hook cannot read (rust.txt) |
-| ui-dialogue | PASS (draw stream only; 66 vertex-buffer fields not compared) | the same GDraw triangles and quads; GlobalTime up to 7 ulp |
-| fx-magic | PASS (draw stream only) | CameraVec junk word, GlobalTime 1 ulp, stale NoTexture UVs |
-| kami0100, fx-overdrive (stand-in slot 5) | PASS (draw stream only) | junk words (CameraVec, LightVec, `ffxLcMatrix[3]`), stale UVs, GlobalTime |
+| Gate | Result | Checked | Not checked or excused |
+|---|---|---|---|
+| menu (deck) | PASS | stream; 12 target and back buffer hashes equal | |
+| bsil0000 | PASS | stream; 93 hashes equal | |
+| bsil0300 | PASS | stream; 72 hashes equal | GDraw's 54 draws per frame and what follows them in A (rust.txt) |
+| battle | PASS | stream; 96 hashes equal | |
+| draw-field | PASS | stream; 249 hashes equal | |
+| ui-menu | PASS | stream including every vertex buffer; 1 hash equal (menu-esc; menu-main and menu-items: 0, GDraw draws precede every target change) | 1 depth hash (`#@ target` in rust.txt) |
+| ui-dialogue | PASS | stream including every vertex buffer; 45 hashes equal | |
+| fx-magic | PASS | stream; 79 hashes equal | 8 hashes follow draws with GlobalTime 1 ulp |
+| kami0100 (stand-in slot 5) | PASS | stream; 42 hashes equal | 30 hashes the two originals disagree on |
+| fx-overdrive (stand-in slot 5) | PASS | stream; 125 hashes equal | 6 hashes the two originals disagree on |
 
-A PASS on a Rust capture is the draw stream alone: `ffx-rust.exe` writes no
-`hashes.txt`, so target and back buffer hashes are not compared, and
-`scene-gate.sh` says so in its verdict line. Where the original's ring is out
-of bounds (below), the verdict line also counts the vertex-buffer fields it
-could not compare.
+The verdict line of `scene-gate.sh` says what a PASS covered: "N target and back
+buffer hashes equal", the hashes that follow a draw with an allowed difference, the
+ones the two original runs disagree on (`REF2=<second run of A>`), the ones an allow
+file lists, and "draw stream only" when a run has no `hashes.txt`.
 
-`rust.txt` holds only what the original's GDraw (Iggy on the game's device)
-draws and ffx-rust.exe composites from Ruffle's image (`composite.rs`): the
-fullscreen triangles' rings read "out of bounds" on the original side (the
-layer writes them, outside the hook's copy of the game's ring writes), so the
-pair cannot match by bytes. The original's bytes are not in the capture at
-all, so no run of the original can check the port's there; that the layer
-writes the ring is inferred from its place, not traced. Those vertex buffers
-(7 vertex shaders; only the scenes that draw them, `[test20]` and `[cdsp0000]`
-in `rust.txt`) are unchecked: 6 fields in ui-menu, 66 in ui-dialogue. The
-shots stand in, and they are weak evidence: 0 to 6 levels apart in ui-menu,
-and 928 and 666 px apart in ui-dialogue (the noise between two original runs
-is of that size). A vertex or position bug in those draws would show only
-there.
+A target or back buffer hash that differs counts as a failure unless (1) it follows
+a draw of A with an allowed difference (drawdiff's `--show-allowed`: the first such
+draw of the frame, and every `t` after it and the `p`), (2) the second original run
+has another hash at that place, (3) an `any vs=` entry drops it (a shader's draws and
+every hash after them in A, dropped from B by key), or (4) an allow file lists it as
+`#@ target draw=N role=R cause: ...` (a comment to drawdiff, read by
+`compare-captures.py`). The first rule means that in a capture whose draws carry an
+allowed difference from its start (GlobalTime 1 ulp in fx-magic) a hash that differs
+is not told apart from the noise: a gate pass says what was equal, not that the rest
+would have been. In fx-magic that is the real case: battle-magic-2's hashes differ from both originals' at
+draws 109, 122, 312 to 314 and 358; the first two are at the places where two original runs
+differ in battle-magic-3, whose draws carry the same GlobalTime 1 ulp (106 pixel and 27 vertex
+shader draws in both). The later ones were not matched to an original pair.
 
-The animated quad `vs 1d1e29b68503e9b0` varies between two original runs in
-named slots only (vb2 and vb3 in fx-overdrive, vb0 in ui-dialogue, vb0 and
-vb3 in ui-menu); the allow lists name those slots, so its other slots are
-compared, and `compare-captures.py` (which reads only `field=vb<n>`) honors
-them: `scene-gate.sh fx-overdrive g-fxod-o1 g-fxod-o2` passes both checks.
-GDraw's missing depth-stencil clears are limited to two a frame
-(`MAX_MISSING_CLEAR_DEPTH`, `scene-gate.sh` fails a rust gate above it):
-targets 16 and 17 on bsil0300 and besaid-101, 2 and 3 on the pause menu.
-`scene-gate-capture.sh rust` runs the script without its `snapshot` lines
-(ffx-rust.exe does not serve them; the `wait` before each stays).
+An allow file's `[scene]` section applies to that scene only, in drawdiff and in
+`compare-captures.py` (which got `--scene`; before, it applied every section to every
+scene). `rust.txt` holds only what the original's GDraw (Iggy on the game's device)
+draws and ffx-rust.exe composites from Ruffle's image (`composite.rs`): the pause
+menu's and the autosave prompt's draws, GDraw's two depth-stencil clears a frame
+(`MAX_MISSING_CLEAR_DEPTH`, `scene-gate.sh` fails a rust gate above it; targets 16
+and 17 on bsil0300, bsil0000 and besaid-101, 2 and 3 on the pause menu), and the one
+depth hash above. The vertex-buffer entries for GDraw's fullscreen triangles and
+quads (7 shaders) are gone: an original recorded in hash mode holds those rings (the
+`out of bounds` came from the references without `hash`), so ui-menu and ui-dialogue
+now compare them; the replays carry `hash`, and a reference without it fails there.
+
+The animated quad `vs 1d1e29b68503e9b0` varies between two original runs in named
+slots only (vb2 and vb3 in fx-overdrive, vb0 in ui-dialogue, vb0 and vb3 in ui-menu);
+the allow lists name those slots, so its other slots are compared, and
+`compare-captures.py` honors them: `scene-gate.sh fx-overdrive g-fxod-o1 g-fxod-o2`
+passes both checks. `scene-gate-capture.sh rust` runs the script without its
+`snapshot` lines (ffx-rust.exe does not serve them; the `wait` before each stays).
 
 ## Noise in cdsp0000
 

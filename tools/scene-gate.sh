@@ -10,8 +10,8 @@
 #   bytes, texture and buffer keys);
 # - tools/compare-captures.py: the hashes.txt records (target and back
 #   buffer contents, held scene inputs), with the allow file's noise; left
-#   out (and said so, in the verdict line too) when a run has none
-#   (ffx-rust.exe's captures).
+#   out (and said so, in the verdict line: "PASS (draw stream only)") when
+#   a run has none (a replay whose gfxcapture line has no `hash`).
 # Scenes: bsil0000, bsil0300 (replay besaid), kami0100 (replay kami),
 # ui-menu, ui-dialogue, fx-magic, fx-overdrive (replays draw-ui-menu, draw-ui-dialogue,
 # draw-fx-magic, draw-fx-overdrive; allow files hold only what a run showed),
@@ -64,16 +64,37 @@ for cap in "${caps[@]}"; do
     "$DRAWDIFF" "$c/$a/$cap" "$c/$b/$cap" "${allows[@]}" --limit "${LIMIT:-2}" > "$out/$cap.txt" 2>&1 || bad=1
     grep -E "^frame|^  (missing|extra|changed|moved) |^    |^result|^error" "$out/$cap.txt" | head -"${LINES_MAX:-30}"
 done
-# ffx-rust's captures (scene-gate-capture.sh ... rust) carry no hashes.txt
-# (target contents need GPU read-backs): drawdiff alone then
+# hashes.txt: a hash-mode capture of either program writes one (ffx-rust.exe's
+# holds `frame`, `t` and `p` lines only: compare-captures.py compares what both
+# have); a run without one (its replay's gfxcapture line has no `hash`) leaves
+# the hash step out, and the verdict says "draw stream only"
 hashes=1
+unchecked=0
+follow=0
+equal=0
 for cap in "${caps[@]}"; do
     [ -f "$c/$a/$cap/hashes.txt" ] && [ -f "$c/$b/$cap/hashes.txt" ] || hashes=""
 done
 if [ -n "$hashes" ]; then
-    "${FFX_PYTHON:-python3}" -I "$repo/tools/compare-captures.py" "$c/$a" "$c/$b" --allow "$allow" "${caps[@]}" || bad=1
+    # per capture: a `[scene]` section of an allow file applies to its scene
+    # only (the one drawdiff printed); REF2 (a second run of A) marks the
+    # target hashes the two originals disagree on as unchecked
+    cmp_allows=(--allow "$allow")
+    [ -f "$c/$b/ffx-rust.log" ] && cmp_allows+=(--allow "$repo/crates/ffx-drawdiff/allow/gate/rust.txt")
+    for cap in "${caps[@]}"; do
+        scene_of="$(grep -m1 -oE '\(scene [A-Za-z0-9_-]+\)' "$out/$cap.txt" | head -1 | sed -E 's/^.scene ([A-Za-z0-9_-]+).$/\1/')"
+        "$DRAWDIFF" "$c/$a/$cap" "$c/$b/$cap" "${allows[@]}" --show-allowed --limit 1000000 > "$out/$cap.all" 2>&1
+        extra=(--noisy-from "$out/$cap.all")
+        [ -n "$scene_of" ] && extra+=(--scene "$scene_of")
+        [ -n "${REF2:-}" ] && extra+=(--noise-run "$c/$REF2")
+        "${FFX_PYTHON:-python3}" -I "$repo/tools/compare-captures.py" "$c/$a" "$c/$b" "${cmp_allows[@]}" "${extra[@]}" "$cap" > "$out/$cap.hash" 2>&1 || bad=1
+        cat "$out/$cap.hash"
+        equal=$((equal + $(sed -nE 's/^== [^:]*: .*differences[^;]*; ([0-9]+) target hashes equal.*/\1/p' "$out/$cap.hash" | awk '{n += $1} END {print n + 0}')))
+        follow=$((follow + $(sed -nE 's/^== [^:]*: .*; ([0-9]+) target hashes follow.*/\1/p' "$out/$cap.hash" | awk '{n += $1} END {print n + 0}')))
+        unchecked=$((unchecked + $(awk '{for (i = 1; i < NF; i++) if ($(i + 1) == "unchecked:") n += $(i)} END {print n + 0}' "$out/$cap.hash")))
+    done
 else
-    echo "=== no hashes.txt in both runs (an ffx-rust capture): target and back buffer hashes not compared"
+    echo "=== no hashes.txt in both runs: target and back buffer hashes not compared (the capture's replay needs \`hash\` in its gfxcapture line, in the original run and the rust run)"
 fi
 # What an ffx-rust verdict leaves unchecked (allow/gate/rust.txt):
 # vertex buffers whose original ring is out of bounds in the hook's copy
@@ -93,7 +114,10 @@ if [ -f "$c/$b/ffx-rust.log" ]; then
 fi
 rm -rf "$out"
 note=""
-[ -z "$hashes" ] && note="draw stream only, target and back buffer hashes not compared"
+[ -z "$hashes" ] && note="draw stream only"
+[ -n "$hashes" ] && note="${note:+$note; }$equal target and back buffer hashes equal"
+[ "$follow" -gt 0 ] && note="${note:+$note; }$follow target hashes follow a draw with an allowed difference (they differ or not, the allowed difference explains it)"
+[ "$unchecked" -gt 0 ] && note="${note:+$note; }$unchecked target hashes not checked (original-run noise, or listed #@ target in an allow file)"
 [ "$oob" -gt 0 ] && note="${note:+$note; }$oob vertex-buffer fields not compared (the original's ring is out of bounds)"
 verdict=PASS
 [ $bad = 0 ] || verdict=FAIL

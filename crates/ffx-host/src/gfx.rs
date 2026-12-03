@@ -592,6 +592,16 @@ impl Resource {
     }
 }
 
+/// A hash-mode gate capture's notes on the frame in progress: its `t`
+/// lines and draw counters ([`Gfx::gate_targets_leave`]).
+#[derive(Debug, Default)]
+struct HashRec {
+    lines: Vec<String>,
+    draws: u32,
+    since_rt: u32,
+    dumps: u32,
+}
+
 /// A view: its class, resource and description words.
 #[derive(Debug, Clone)]
 struct View {
@@ -1102,6 +1112,9 @@ pub struct Gfx {
     /// resolves (indices into `cmds`): the hook's capture records only
     /// `CopyResource`, so gate captures leave these out.
     region_copies: Vec<usize>,
+    /// A hash-mode gate capture's notes on this frame (reset at each
+    /// `Present`).
+    hash: HashRec,
     /// `FFX_HOST_GFX_SHOTS`: the folder and every how many `Present`s
     /// ([`trace`]).
     shots: Option<(std::path::PathBuf, u32)>,
@@ -1409,6 +1422,7 @@ impl Gfx {
             split: split::Split::default(),
             gate,
             region_copies: Vec::new(),
+            hash: HashRec::default(),
             shots: trace::shots_from_env(),
             frame_hash: trace::FrameHash::from_env(),
         };
@@ -2067,6 +2081,8 @@ impl Gfx {
             dsv: b.dsv,
         };
         self.cmds.push(Cmd::Draw(Box::new(d)));
+        self.hash.draws += 1;
+        self.hash.since_rt += 1;
         if let Some(s) = self.frame_sizes.last_mut() {
             s.0 += 1;
         }
@@ -2326,12 +2342,20 @@ impl Gfx {
         {
             h.record(&bgra);
         }
+        // a hash-mode gate capture's back buffer hash, before the flip
+        // (the hook's `end_frame`)
+        let back_hash = if self.gate.as_ref().is_some_and(gate::Store::hashing) {
+            self.back_buffer_hash()
+        } else {
+            None
+        };
         let hr = self.backend.present(a[1], a[2]);
         if self.fresh.active && hr == S_OK && a[2] & DXGI_PRESENT_TEST == 0 {
             self.fresh.present(Instant::now());
         }
         let f = self.frame();
-        self.gate_present(e, &f);
+        self.gate_present(e, &f, back_hash);
+        self.hash = HashRec::default();
         self.emit(&Msg::Frame(f));
         self.cmds.clear();
         self.region_copies.clear();
@@ -2386,13 +2410,14 @@ impl Gfx {
     /// A gate capture's `Present` ([`gate::Store::present`]): this frame
     /// is taken when it shows the update the capture wants next; after the
     /// one before the window, the dynamic buffers' bytes are noted.
-    fn gate_present(&mut self, e: &Exec, f: &ffx_gfx::Frame) {
+    fn gate_present(&mut self, e: &Exec, f: &ffx_gfx::Frame, back_hash: Option<u64>) {
         let Some(g) = self.gate.as_mut() else {
             return;
         };
         if g.wants().is_none() {
             return;
         }
+        g.set_frame_hashes(std::mem::take(&mut self.hash.lines), back_hash);
         let mem = e.mem();
         let resources = &self.resources;
         let backend = &mut self.backend;
@@ -2425,6 +2450,61 @@ impl Gfx {
                 g.snapshot_rings(now.into_iter());
             }
         }
+    }
+
+    /// The back buffer's content hash, as the hook's capture hashes it
+    /// (FNV-1a of the texel rows; `None` without a real device).
+    fn back_buffer_hash(&mut self) -> Option<u64> {
+        let (_, _, mut bytes) = self.backend.back_buffer_image()?;
+        // the image is BGRA; the hook hashes the texels as the swap chain
+        // holds them (R8G8B8A8, formats 27 to 32: red first)
+        let format = self.resources.get(&self.back_buffer)?.desc.get(4).copied();
+        if matches!(format, Some(27..=32)) {
+            for px in bytes.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+        Some(gate::fnv(&bytes))
+    }
+
+    /// The game is about to bind other render targets: a hash-mode gate
+    /// capture notes the contents of the current colour and depth targets
+    /// if anything was drawn into them (`t <draw> <role> <hash>`, as the
+    /// hook's `render_targets`; the role is the target's description
+    /// without the hook's `#n`, which depends on every earlier use).
+    fn gate_targets_leave(&mut self) {
+        let hashing = self.gate.as_ref().is_some_and(gate::Store::hashing);
+        if hashing && self.hash.since_rt > 0 && self.hash.dumps < 200 {
+            for view in [self.bound.rtv[0], self.bound.dsv] {
+                let Some(res) = self.views.get(&view).map(|v| v.resource) else {
+                    continue;
+                };
+                let line = if res == self.back_buffer {
+                    let h = self.back_buffer_hash().unwrap_or(0);
+                    format!("t {} backbuffer {h:016x}", self.hash.draws)
+                } else {
+                    let desc = self.gate.as_ref().and_then(|g| g.texture_desc(res));
+                    let (role, h) = match desc {
+                        Some(d) => {
+                            let h = if d[5] == 1 {
+                                self.backend
+                                    .read_texture(res, &d)
+                                    .and_then(|subs| subs.into_iter().next())
+                                    .map_or(0, |s| gate::target_hash(&d, &s))
+                            } else {
+                                0
+                            };
+                            (gate::role_base(&d), h)
+                        }
+                        None => ("untracked".to_string(), 0),
+                    };
+                    format!("t {} {role} {h:016x}", self.hash.draws)
+                };
+                self.hash.lines.push(line);
+            }
+            self.hash.dumps += 1;
+        }
+        self.hash.since_rt = 0;
     }
 
     /// The update the running gate capture wants next (its present is not
@@ -3153,6 +3233,7 @@ impl Gfx {
                 // D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL: the UAVs only
                 if a[1] != u32::MAX {
                     let v = Words::<8>::read(&mem, a[2], a[1].min(8));
+                    self.gate_targets_leave();
                     self.bound.rtv = [0; 8];
                     self.bound.rtv[..v.len()].copy_from_slice(&v);
                     self.bound.dsv = a[3];
