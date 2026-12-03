@@ -87,6 +87,10 @@ cloth = true
 # other objects the scripts move) between their last two ticks.
 # @label Map objects
 objects = true
+# Draw the swaying morph meshes (trees, grass, banners) between their last two
+# ticks: their morph weights are blended, not held for the frames between.
+# @label Swaying surfaces
+morphs = true
 # Also move the camera on frames of between_ticks = "repeat".
 # @label Camera on repeated frames
 repeats = true

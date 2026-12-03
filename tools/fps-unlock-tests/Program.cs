@@ -111,3 +111,50 @@ Require(t is { X0: 10, X1: 11, X2: 12, Stamp: 9 }, $"each call of a multi-tick f
 Require(UvSlide.Slides(t), "equal steps after a catch-up frame slide again at once");
 
 Console.WriteLine("PASS: the UV slide: scroll, rest, wrap, jump, flip-book, history and multi-tick frames.");
+
+// The morph weights' glide (UvSlide.Glides): a sway, a lerp and a turn glide; a key's end point (a hold, then a jump) does not.
+Require(UvSlide.Glides(0, .01f, .02f), "a lerp glides");
+Require(UvSlide.Glides(0, .01f, .025f), "a step that grows (a Hermite ease-in) glides, unlike a scroll");
+Require(UvSlide.Glides(.5f, .52f, .51f), "a sway that turns glides");
+Require(!UvSlide.Glides(.5f, .5f, .5f), "a weight at rest has nothing to glide");
+Require(!UvSlide.Glides(0, 0, 1), "a key's end point (a hold, then a jump to 1) is drawn as the game draws it");
+Require(!UvSlide.Glides(0, .01f, .5f), "a step 50 times the one before is a jump");
+Require(UvSlide.Glides(.2f, .2f, .23f), "a weight that starts out of a hold with a small step glides");
+Require(!UvSlide.Glides(0, .01f, float.NaN), "a weight that is not a number is left alone");
+var flip = new UvSlide.Track { X0 = .3f, Y0 = 0, X1 = .32f, Y1 = .25f, X2 = .35f, Y2 = .5f };
+Require(UvSlide.WeightGlides(flip) && !UvSlide.Slides(flip), "a curved weight glides while its pair is no scroll (the UV table keeps the tick's value)");
+
+// A sway sampled at 30 ticks a second, drawn at 144 frames a second between its last two ticks: every tick's step glides,
+// and the drawn weight changes on every frame (the game's value would change on the tick frames only, about 1 in 4.8).
+{
+    const double tickHz = 30, drawHz = 144;
+    float Sway(int tick) => (float)(.5 + .4 * Math.Sin(2 * Math.PI * .7 * tick / tickHz));
+    var track = new UvSlide.Track();
+    int lastTick = 0, frames = 0, changed = 0, tickChanged = 0, glided = 0, ticks = 0;
+    float drawn = float.NaN, held = float.NaN;
+    for (int f = 0; f < 144 * 4; f++) {
+        double time = f / drawHz;
+        int tick = (int)Math.Floor(time * tickHz) + 1;
+        while (lastTick < tick) {
+            lastTick++;
+            UvSlide.Note(ref track, Sway(lastTick), 0, lastTick, false);
+            if (lastTick > 2) {
+                ticks++;
+                if (UvSlide.WeightGlides(track)) glided++;
+            }
+        }
+        float alpha = (float)(time * tickHz - Math.Floor(time * tickHz));
+        float v = UvSlide.At(track, alpha).X;
+        if (lastTick > 2) {
+            frames++;
+            if (v != drawn) changed++;
+            if (track.X2 != held) tickChanged++;
+        }
+        drawn = v;
+        held = track.X2;
+    }
+    Require(glided == ticks, $"every step of a sway glides, got {glided} of {ticks}");
+    Require(changed == frames, $"the drawn weight changes on every frame, got {changed} of {frames}");
+    Require(tickChanged * 4 < frames, $"the game's own weight changes on the tick frames only, got {tickChanged} of {frames}");
+    Console.WriteLine($"PASS: morph weights: a 0.7 Hz sway at 144 fps changes on {changed} of {frames} frames ({tickChanged} with the tick's value alone).");
+}

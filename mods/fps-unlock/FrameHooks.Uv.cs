@@ -10,7 +10,9 @@ namespace Yuta.FfxMods.FpsUnlock;
 ///     stood still. The game's own calls are noted per object (the last three values); a frame drawn between ticks puts the
 ///     value between the last two into the morph manager's slots for an object whose last two steps were equal (a scroll)
 ///     (<see cref="UvSlide"/>). A step that differs (a flip-book frame, a track that ended or turned) is not slid: the
-///     tick's own value stays.
+///     tick's own value stays. The same pair is the morph weight of the swaying meshes (trees, grass, banners): a weight
+///     whose last step is not a jump (<see cref="UvSlide.Glides"/>) is slid in the three weight tables whatever its curve
+///     (<c>frames.interpolate.morphs</c>; <c>YUTA_FPS_UNLOCK_NO_MORPH=1</c> turns it off for a comparison).
 /// </summary>
 /// <remarks>
 ///     The mod does not call the game's setter: <c>MorphManager_setWeights_006abfc0</c> writes the pair into the four tables
@@ -29,6 +31,7 @@ internal sealed unsafe partial class FrameHooks {
     private float _uvDrawn;
     private int _uvMap = -1;
     private readonly bool _uvOff = Environment.GetEnvironmentVariable("YUTA_FPS_UNLOCK_NO_UV") == "1";
+    private readonly bool _morphOff = Environment.GetEnvironmentVariable("YUTA_FPS_UNLOCK_NO_MORPH") == "1";
 
     /// <summary><c>graphicSetMaterialUV</c>: counted for the smooth trace, and the game's own calls noted as the object's value.</summary>
     private void h_material_uv(ref Call call) {
@@ -67,7 +70,7 @@ internal sealed unsafe partial class FrameHooks {
     private void PutUvBack() {
         if (_uvSaved.Count == 0) return;
         try {
-            UvSlots(0, 0, 0, restore: true);
+            UvSlots(0, 0, 0, restore: true, scrolls: true);
         }
         finally {
             _uvSaved.Clear();
@@ -93,16 +96,21 @@ internal sealed unsafe partial class FrameHooks {
             foreach (UvSlide.Track t in _uvTracks.Values) if (t.Stamp == _uvTick) _uvDrawn += t.X2 + 3 * t.Y2;
             return;
         }
-        bool place = s.InterpolateObjects && _inFrame && _frame.Kind is FrameKind.Tick or FrameKind.Redraw && !Ffx.MovieOn && !Ffx.WaitFramesByTime;
+        bool place = (s.InterpolateObjects || s.InterpolateMorphs) && _inFrame && _frame.Kind is FrameKind.Tick or FrameKind.Redraw && !Ffx.MovieOn && !Ffx.WaitFramesByTime;
         // A frame that ran several ticks draws the last tick's value: its alpha spans more than the last step.
         float a = (float)Math.Clamp(_frame.Alpha, 0, 1);
         place &= a < 1 && !_uvMulti;
+        bool morphs = s.InterpolateMorphs && !_morphOff;
         foreach ((uint obj, UvSlide.Track t) in _uvTracks) {
             if (t.Stamp != _uvTick) continue;
-            if (place && UvSlide.Slides(t)) {
+            // A steady scroll slides everything the pair reaches; a weight that glides (a sway, a lerp) slides the three
+            // weight tables only, so a UV scroll that steps (a flip-book) keeps the tick's value.
+            bool scroll = place && s.InterpolateObjects && UvSlide.Slides(t);
+            bool glide = place && morphs && UvSlide.WeightGlides(t);
+            if (scroll || glide) {
                 (float x, float y) = UvSlide.At(t, a);
                 // An object the manager has no slot for (Zanarkand's: none at all) draws nothing of the game's calls.
-                if (UvSlots(obj, x, y, restore: false) > 0) {
+                if (UvSlots(obj, x, y, restore: false, scroll) > 0) {
                     _uvDrawn += x + 3 * y;
                     Stats.Add(Counter.ObjectsInterpolated);
                 }
@@ -116,14 +124,15 @@ internal sealed unsafe partial class FrameHooks {
     ///     Walks the four tables of <c>g_MorphManager</c> (three of 8-byte {object, weight} entries at <c>+0</c>, <c>+8</c>,
     ///     <c>+0x10</c>, one of 16-byte {object, x, y, ...} at <c>+0x18</c>; count in the low 31 bits, data pointer 4 bytes on).
     ///     Writing: the slots of the entries whose object's <c>+0x58</c> is <paramref name="id"/> take <paramref name="x"/> (the
-    ///     16-byte entries <paramref name="y"/> too), as <c>0x006abfc0</c> does, and their bits are kept; returns how many slots were written (0 when the manager has no entry for the object). Restoring: the kept
+    ///     16-byte entries <paramref name="y"/> too, when <paramref name="scrolls"/>; else only the three weight tables), as
+    ///     <c>0x006abfc0</c> does, and their bits are kept; returns how many slots were written (0 when the manager has no entry for the object). Restoring: the kept
     ///     bits go back where the slot still holds what the mod wrote.
     /// </summary>
-    private int UvSlots(uint id, float x, float y, bool restore) {
+    private int UvSlots(uint id, float x, float y, bool restore, bool scrolls) {
         uint mm = Game.Read<uint>(MorphManagerGlobal);
         int slots = 0;
         if (mm == 0) return slots;
-        for (uint table = 0; table < 4; table++) {
+        for (uint table = 0; table < (scrolls ? 4u : 3u); table++) {
             uint head = mm + table * 8, stride = table == 3 ? 16u : 8u;
             uint count = Game.Read<uint>(head) & 0x7fffffff;
             if (count > 1_000_000) continue;
