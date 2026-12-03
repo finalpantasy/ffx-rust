@@ -101,6 +101,14 @@ if [ -n "$hashes" ]; then
     # only (the one drawdiff printed); REF2 (a second run of A) marks the
     # target hashes the two originals disagree on as unchecked
     cmp_allows=(--allow "$allow")
+    # a tolerated ring slot (tolerance_as_allow: `resource ... field=vb<n>`)
+    # is left out of the hash lines as an allowed one is (its bound holds
+    # in the drawdiff run above); only those lines, so no `any` rule drops
+    # a shader here
+    if [ -f "$out/tolerances.as-allow.txt" ]; then
+        grep -E '^(\[|resource )' "$out/tolerances.as-allow.txt" > "$out/tolerances.rings.txt"
+        grep -q '^resource ' "$out/tolerances.rings.txt" && cmp_allows+=(--allow "$out/tolerances.rings.txt")
+    fi
     [ -f "$c/$b/ffx-rust.log" ] && cmp_allows+=(--allow "$repo/crates/ffx-drawdiff/allow/gate/rust.txt")
     for cap in "${caps[@]}"; do
         scene_of="$(grep -m1 -oE '\(scene [A-Za-z0-9_-]+\)' "$out/$cap.txt" | head -1 | sed -E 's/^.scene ([A-Za-z0-9_-]+).$/\1/')"

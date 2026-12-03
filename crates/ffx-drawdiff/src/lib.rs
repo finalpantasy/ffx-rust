@@ -195,6 +195,10 @@ pub struct Item {
     pub constants: Vec<cb::Constants>,
     /// A one-line description for the report.
     pub label: String,
+    /// The bytes each ring slot's window holds (`vb<n>`, as its field is
+    /// named), for a tolerance's word-by-word comparison: the field itself
+    /// is only the bytes' key.
+    pub rings: Vec<(String, Vec<u8>)>,
 }
 
 /// One difference between the two captures.

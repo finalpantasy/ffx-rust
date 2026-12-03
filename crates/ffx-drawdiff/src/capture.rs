@@ -615,6 +615,7 @@ impl Builder<'_> {
             fields,
             constants: Vec::new(),
             label,
+            rings: Vec::new(),
         }
     }
 
@@ -676,6 +677,7 @@ impl Builder<'_> {
             )
         });
         let mut fields = Vec::new();
+        let mut rings = Vec::new();
         let st = |fields: &mut Vec<Field>, name: &str, v: Value| {
             fields.push(field(name, Class::State, v));
         };
@@ -731,10 +733,13 @@ impl Builder<'_> {
                     )
                 } else {
                     match self.bytes(id).and_then(|b| b.get(from..to)) {
-                        Some(bytes) => (
-                            key::ring(bytes),
-                            format!("ring {:016x} {} B", key::ring(bytes), bytes.len()),
-                        ),
+                        Some(bytes) => {
+                            rings.push((format!("vb{slot}"), bytes.to_vec()));
+                            (
+                                key::ring(bytes),
+                                format!("ring {:016x} {} B", key::ring(bytes), bytes.len()),
+                            )
+                        }
                         None => (key::ring(&[]), format!("ring out of bounds {from}..{to}")),
                     }
                 }
@@ -866,6 +871,7 @@ impl Builder<'_> {
             fields,
             constants,
             label,
+            rings,
         }
     }
 }

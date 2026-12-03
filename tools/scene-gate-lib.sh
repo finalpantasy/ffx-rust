@@ -2,14 +2,17 @@
 # (which runs them on fixture files). docs/drawdiff.md, "Scene gates".
 
 # tolerance_as_allow <tolerances file> <out file>: the file's `ulp <n>` rules
-# as `any` allow rules with the same selectors and cause. drawdiff run with
+# as `any` allow rules with the same selectors and cause (`resource` for a
+# ring slot's, `field=vb<n>`, so that compare-captures.py, which gets this
+# copy too, leaves out only that slot of the draw's hash line, as for an
+# allowed ring, and not the shader's draws). drawdiff run with
 # the tolerance drops a difference within <n> ulp without a trace; this copy,
 # used WITHOUT the tolerance, lists those draws as allowed, which is how
 # compare-captures.py finds the first draw of a frame whose constants differ
 # (the hashes after it "follow"). The gate's own drawdiff run keeps the
 # bound: a difference over it fails there.
 tolerance_as_allow() {
-    sed -E 's/^ulp +[0-9]+ +/any /' "$1" > "$2"
+    sed -E -e '/^ulp .* field=vb[0-9]+ /s/^ulp +[0-9]+ +/resource /'         -e 's/^ulp +[0-9]+ +/any /' "$1" > "$2"
 }
 
 # gdraw_clears <capture>: 1 when the original's frames of that capture hold

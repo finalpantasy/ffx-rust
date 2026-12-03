@@ -207,7 +207,10 @@ ulp 1 ps=0123456789abcdef var=Fog* cause: ...
   with `TODO`, is refused.
 
 A tolerance covers two float words of a matching field that are at most
-`n` ULPs apart (NaNs never). The scene gates have one where two runs
+`n` ULPs apart (NaNs never). On a ring slot (`field=vb<n>`, whose field is
+the key of the bytes the draw reads) it compares the two windows word by
+word: the same length, and every pair of 4-byte words equal or within `n`
+ULPs as `f32` (one rule for all of them). The scene gates have one where two runs
 round differently (`allow/gate/<scene>.tolerances.txt`, passed by
 `tools/scene-gate.sh`; "Scene gates on ffx-rust.exe" below); in-process
 comparisons have no rounding to tolerate. An allowed difference is still
@@ -679,7 +682,7 @@ tolerance file with a bound. ui-menu and ui-dialogue use a hash-mode pair
 | ui-dialogue | PASS | stream including every vertex buffer (the same one allow entry); 45 hashes equal | |
 | fx-magic | PASS | stream, GlobalTime within 8 ulp; 79 hashes equal | 8 hashes follow draws with GlobalTime 1 ulp |
 | kami0100 (stand-in slot 5) | PASS | stream; 42 hashes equal | 30 hashes the two originals disagree on |
-| fx-overdrive (stand-in slot 5) | PASS | stream, GlobalTime within 8 ulp, the uninitialized `ffxLcMatrix[3]` within 3.2e8 ulp; 125 hashes equal | 6 hashes the two originals disagree on; the cloth ring `vb5` of one draw (battle-overdrive-2: o1, o2 and ffx-rust.exe all differ) |
+| fx-overdrive (stand-in slot 5) | PASS | stream, GlobalTime within 8 ulp, the uninitialized `ffxLcMatrix[3]` within 3.2e8 ulp; 125 hashes equal | 6 hashes the two originals disagree on; the cloth ring `vb5` of `bb9bf1c768e1480f` within 16 ulp (battle-overdrive-2: o1, o2 and ffx-rust.exe differ by up to 8 ulp) |
 
 The verdict line of `scene-gate.sh` says what a PASS covered: "N target and back
 buffer hashes equal", the hashes that follow a draw with an allowed difference, the
@@ -737,7 +740,8 @@ uninitialized differently is a tolerance with a bound
 fx-overdrive hold `GlobalTime` to 8 ulp (seen: 1 to 2), fx-overdrive holds the
 uninitialized `ffxLcMatrix[3]` words to 3.2e8 ulp (seen: 3.0e8, original 3.55e-28 against
 the port's 0; a value over about 1.6e-27 fails), and the junk reads of
-`SgSpec_CameraVec[0].z` and `SgSpec_LightVec[0].z` to one denormal range (2^23 ulp). A
+`SgSpec_CameraVec[0].z` and `SgSpec_LightVec[0].z` to one denormal range (2^23 ulp),
+and the cloth ring `vb5` of `bb9bf1c768e1480f` to 16 ulp per word (seen: 8; below). A
 bound one under the observed value fails (checked: `ffxLcMatrix` at 299,967,567 gave 21
 constants, `GlobalTime` at 1 ulp gave 100). They are not pinned, as bsil0000, bsil0300
 and kami0100 are, because the replays have no `pin` and the captures would be taken
@@ -746,10 +750,6 @@ again. What is still excused, unbounded:
 - A hash after a draw of A with an allowed or tolerated difference "follows" it (the
   rule above), so fx-magic's 8 hashes after its GlobalTime draws are not checked for
   real, only counted.
-- fx-overdrive's cloth ring (`vs bb9bf1c768e1480f` `vb5`, 352 B, one draw in
-  battle-overdrive-2) differs in all three runs (o1, o2, ffx-rust.exe), so the
-  baseline cannot judge it; the cause is the cloth wind of the other gates, inferred
-  from the shader and slot, not traced here. A cloth bug passes there.
 - The NoTexture quad's `vb3` (stale UVs, `4b348451d7564b41`) is one entry for every
   draw of that shader, in every scene of the new gates, and so are `1d1e29b68503e9b0`'s
   `vb2` and `vb3` in fx-overdrive.
@@ -757,6 +757,17 @@ again. What is still excused, unbounded:
   never has (GDraw's, rust.txt). Between the two hash-mode originals menu-esc also
   differs in the `depth` field of 12 GDraw draws (`compare-captures.py`), which a
   rust gate cannot see (its `hashes.txt` has no draw lines).
+
+fx-overdrive's cloth ring (`vs bb9bf1c768e1480f` `vb5`, 352 B, one draw in
+battle-overdrive-2) was the last unbounded entry. It differs in all three runs (o1,
+o2, ffx-rust.exe) in the last bits of 7 of its 22 vertices (x, y, z; w equal), up to
+8 ulp: it is bounded at 16 ulp now (2026-12-03, `results/43-overdrive.md`). Not the cloth wind: with the same
+CRT seeds for the cloth jobs (ctrl work 0's count written at lockstep), the same
+wind and the same updates, two original runs still differ by 5 ulp and two
+ffx-rust.exe runs by 0, while another seed moves these vertices by about 3e5 ulp.
+So FFX.exe's own cloth step rounds differently from run to run there (by thread
+scheduling; which operation was not traced), and ffx-rust.exe lands inside that
+spread. A cloth bug that moves a vertex further fails.
 
 `tools/gate-selftest.sh` runs the clear count, the tolerance conversion and
 `compare-captures.py` (equal, different, `#@ target`, scene sections, the second
