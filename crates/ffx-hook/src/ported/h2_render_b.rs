@@ -1930,13 +1930,11 @@ ported! {
     }
     /// `PBounds_transformBox_004f63d0`.
     PBounds_transformBox_004f63d0 @ 0x004f_63d0 => extern "C" fn s_004f63d0(lo: u32, hi: u32, out_lo: u32, out_hi: u32, m: u32) {
-        let mut fr = super::StackFrame::<76>::new();
-        h10::transform_box(&mut mem(), lo, hi, out_lo, out_hi, m, fr.at());
+        h10::transform_box(&mut mem(), lo, hi, out_lo, out_hi, m);
     }
     /// `PBounds_transformBox_004ffe40` (an exact copy of `0x004f63d0`).
     PBounds_transformBox_004ffe40 @ 0x004f_fe40 => extern "C" fn s_004ffe40(lo: u32, hi: u32, out_lo: u32, out_hi: u32, m: u32) {
-        let mut fr = super::StackFrame::<76>::new();
-        h10::transform_box(&mut mem(), lo, hi, out_lo, out_hi, m, fr.at());
+        h10::transform_box(&mut mem(), lo, hi, out_lo, out_hi, m);
     }
     /// `Phyre_PRendering_PSceneWideParameters_PSceneWideParametersKey_initialize`.
     Phyre_PRendering_PSceneWideParameters_PSceneWideParametersKey_initialize @ 0x004f_e940 => extern "thiscall" fn s_004fe940(this: u32, camera: u32, vector: u32, viewport: u32) -> u32 {
