@@ -153,10 +153,7 @@ impl Arena {
             return Err(Error::Map(start, size, format!("overlaps {}", r.name)));
         }
         sys::commit(self.base, start, size)?;
-        let last = u32::try_from((end - 1) >> PAGE_SHIFT).unwrap_or(u32::MAX);
-        for page in start / PAGE..=last {
-            self.pages[(page / 64) as usize].fetch_or(1 << (page % 64), Ordering::Release);
-        }
+        self.set_pages(start, size, true);
         regions.push(Region {
             start,
             size,
@@ -165,6 +162,57 @@ impl Arena {
         regions.sort_by_key(|r| r.start);
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    /// Sets or clears the page bits of `start..start + size` (whole pages,
+    /// below 4 GB).
+    fn set_pages(&self, start: u32, size: u32, on: bool) {
+        let end = u64::from(start) + u64::from(size);
+        let last = u32::try_from((end - 1) >> PAGE_SHIFT).unwrap_or(u32::MAX);
+        for page in start / PAGE..=last {
+            let (word, bit) = (&self.pages[(page / 64) as usize], 1 << (page % 64));
+            if on {
+                word.fetch_or(bit, Ordering::Release);
+            } else {
+                word.fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
+
+    /// Unmaps the region that starts at `start` if it is named `name`
+    /// (`VirtualFree(addr, 0, MEM_RELEASE)` of a `VirtualAlloc` region):
+    /// its memory goes back to the OS and its addresses can be mapped
+    /// again. The region's size; `None` (nothing unmapped) when no region
+    /// of that name starts there.
+    pub fn unmap(&self, start: u32, name: &str) -> Option<u32> {
+        let mut regions = self.regions.lock().ok()?;
+        let i = regions
+            .iter()
+            .position(|r| r.start == start && r.name == name)?;
+        let size = regions[i].size;
+        // the bits first: a checked access after this misses instead of
+        // reaching pages on their way back to the OS
+        self.set_pages(start, size, false);
+        sys::decommit(self.base, start, size);
+        regions.remove(i);
+        self.generation.fetch_add(1, Ordering::Release);
+        Some(size)
+    }
+
+    /// Gives the memory of the whole pages inside `addr..addr + len` back
+    /// to the OS and leaves them mapped and zeroed: what a later commit of
+    /// decommitted pages reads on Windows (`VirtualFree(MEM_DECOMMIT)`).
+    /// The bytes given back; 0 when the range is not all mapped.
+    pub fn discard(&self, addr: u32, len: u32) -> u32 {
+        let lo = addr.next_multiple_of(PAGE);
+        let hi = (u64::from(addr) + u64::from(len)) & !u64::from(PAGE - 1);
+        let Ok(hi) = u32::try_from(hi.min(u64::from(u32::MAX) & !u64::from(PAGE - 1))) else {
+            return 0;
+        };
+        if hi <= lo || !self.is_mapped(lo, (hi - lo) as usize) {
+            return 0;
+        }
+        sys::discard(self.base, lo, hi - lo)
     }
 
     /// Maps `size` bytes in the first free gap at or above `from`, 64 KB
@@ -478,6 +526,49 @@ mod sys {
 
     const SIZE: usize = 1 << 32;
 
+    /// `start..start + size` narrowed to the whole host pages inside it.
+    fn inner_span(start: u32, size: u32, page: usize) -> (usize, usize) {
+        let lo = (start as usize).next_multiple_of(page);
+        let hi = (start as usize + size as usize) / page * page;
+        (lo, hi.saturating_sub(lo))
+    }
+
+    /// Fresh anonymous pages over the whole host pages of `start..start +
+    /// size`, with `prot`: their old memory goes back to the OS. The bytes
+    /// replaced.
+    fn replace(base: *mut u8, start: u32, size: u32, prot: libc::c_int) -> u32 {
+        let (at, len) = inner_span(start, size, host_page());
+        if len == 0 {
+            return 0;
+        }
+        // SAFETY: inside the reservation, which this replaces in place.
+        let p = unsafe {
+            libc::mmap(
+                base.add(at).cast(),
+                len,
+                prot,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            0
+        } else {
+            u32::try_from(len).unwrap_or(u32::MAX)
+        }
+    }
+
+    /// Decommits a released region (inaccessible again).
+    pub(super) fn decommit(base: *mut u8, start: u32, size: u32) {
+        replace(base, start, size, libc::PROT_NONE);
+    }
+
+    /// Zeroes pages and gives their memory back; they stay accessible.
+    pub(super) fn discard(base: *mut u8, start: u32, size: u32) -> u32 {
+        replace(base, start, size, libc::PROT_READ | libc::PROT_WRITE)
+    }
+
     pub(super) fn reserve() -> Result<*mut u8> {
         // SAFETY: a fresh anonymous reservation, inaccessible until committed.
         let p = unsafe {
@@ -524,8 +615,8 @@ mod sys {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows_sys::Win32::System::Memory::{
-        GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
-        ResetWriteWatch, VirtualAlloc, VirtualFree,
+        GetWriteWatch, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS,
+        PAGE_READWRITE, ResetWriteWatch, VirtualAlloc, VirtualFree,
     };
 
     use crate::{Error, Result};
@@ -601,6 +692,29 @@ mod sys {
             return Err(Error::Map(0, 0, "4 GB reservation refused".into()));
         }
         Ok(p.cast())
+    }
+
+    /// Decommits a released region (its pages are whole arena pages, which
+    /// are whole host pages here).
+    pub(super) fn decommit(base: *mut u8, start: u32, size: u32) {
+        // SAFETY: inside the reservation; the pages stay reserved.
+        unsafe { VirtualFree(base.add(start as usize).cast(), size as usize, MEM_DECOMMIT) };
+    }
+
+    /// Zeroes whole pages and gives their memory back (decommit, then
+    /// commit again: fresh pages cost nothing until touched); they stay
+    /// accessible but for the moment between the two calls.
+    pub(super) fn discard(base: *mut u8, start: u32, size: u32) -> u32 {
+        // SAFETY: inside the reservation, committed (the caller checked).
+        let ok = unsafe {
+            VirtualFree(base.add(start as usize).cast(), size as usize, MEM_DECOMMIT) != 0
+        };
+        if commit(base, start, size).is_err() {
+            crate::log::note(&format!(
+                "arena: {start:#x} + {size:#x} decommitted and not committed again"
+            ));
+        }
+        if ok { size } else { 0 }
     }
 
     pub(super) fn commit(base: *mut u8, start: u32, size: u32) -> Result<()> {

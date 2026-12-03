@@ -1126,11 +1126,19 @@ to under 2 KB a minute. The other 4.9 MB a load is not attributed. A
 pages every 45 s) puts the growth after warm-up in large read-write private
 allocations, not 16-byte blocks: 35 new allocations of 0.3 to 26 MB (174 MB)
 and 19 grown ones (38 MB) between 130 s and 445 s. It cannot tell the guest
-arena from the host's own allocations. The arena has no unmap and
-`VirtualFree` answers 1 without freeing anything (`imports.rs`), so guest
-`VirtualAlloc` regions are a suspect; nothing here shows they are the
-cause. A harness line that counts the arena's regions and bytes is the next
-step. The soak runs do not show the frame pacing unchanged either way: two
+arena from the host's own allocations. At the time the arena had no unmap
+and `VirtualFree` answered 1 without freeing anything, so guest
+`VirtualAlloc` regions were a suspect. Now `VirtualFree(addr, 0,
+MEM_RELEASE)` of a `VirtualAlloc` region unmaps it (`Arena::unmap`: the
+pages are decommitted, the range can be mapped again, each thread's
+emulator drops it at its next `sync_regions`), and `MEM_DECOMMIT` zeroes
+the whole pages of the range and gives their memory back
+(`Arena::discard`); both are counted in the log (`VirtualFree: released`,
+`VirtualFree: N MB decommitted`), and `FFX_HOST_VIRTUALFREE=keep` brings
+the old behavior back for an A/B. The page manager is what frees this way
+(`VirtualFree_Release` 0x00943940 and `VirtualFree_Decommit` 0x009438e0);
+dlmalloc's segment release asks `VirtualQuery` first, which answers 0 here,
+so it never frees. The soak runs do not show the frame pacing unchanged either way: two
 A/B pairs run on a busy machine moved with their place in the run order
 (30 to 120 flips per second for one build, `update_ms` moving with
 `flip_ms`, long `CdReadSync` stalls), and an earlier pair read 125 flips per
