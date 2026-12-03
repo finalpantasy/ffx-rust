@@ -15,4 +15,4 @@ import os
 import os
 fn=D+'/notes.txt'
 n=open(fn,encoding='utf-8',errors='replace').read().split(chr(10)) if os.path.exists(fn) else []
-print('notes bad:',[l[:200] for l in n if re.search(r'GPU error|panic|validation|device lost|worker',l,re.I)][:8])
+print('notes bad:',[l[:200] for l in n if re.search(r'GPU error|panic|validation|device lost|worker',l,re.I) and 'runs on a render worker thread' not in l][:8])
