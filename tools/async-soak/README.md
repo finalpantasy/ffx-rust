@@ -19,6 +19,10 @@ python -I tools/async-soak/fpscheck.py vk-async vk-sync      # one line for each
 python -I tools/async-soak/sum.py vk-async                   # every cycle
 ```
 
+- Paths: `WS` (the workspace: `slot.py`, `bench/`), `ASYNCSOAK_STAGE`
+  (default `$WS/asyncsoak-stage`) and `RUNS` are read from the environment by
+  `run.sh`, `soak_run.py`, `fpscheck.py` and `sum.py`; unset, `WS` is
+  `A:/dev/ffx-rust-claude` (the workspace the soaks ran in).
 - Output goes to `$RUNS` (default `$WS/asyncfix-runs`): `TAG/result.json`
   (`soak_partial.json` when the slot cut the run off), `TAG/run.log`,
   `TAG.slotlog`. `QUIET=1` holds every slot for the run.

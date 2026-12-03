@@ -178,22 +178,27 @@ impl Gfx {
         // SHADER_RESOURCE, no CPU access, no flags
         let desc = [w, h, 1, 1, RGBA8, 1, 0, 0, 0x8, 0, 0];
         let init = [(w * 4, 0, rows.to_vec())];
-        let made = ok(self.backend.create(
+        if !ok(self.backend.create(
             texture(slot),
             &Create::Texture {
                 dims: 2,
                 desc: &desc,
                 init: &init,
             },
-        )) && ok(self.backend.create(
+        )) {
+            return None;
+        }
+        if !ok(self.backend.create(
             view(slot),
             &Create::View {
                 class: class::SRV,
                 resource: texture(slot),
                 desc: None,
             },
-        ));
-        if !made {
+        )) {
+            // the slot stays unused ((0, 0)): give its texture back so the
+            // next pick of it does not make a second one under the same id
+            self.backend.release(texture(slot));
             return None;
         }
         self.composite.sizes[slot] = (w, h);

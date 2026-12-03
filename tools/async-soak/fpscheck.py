@@ -1,8 +1,11 @@
 """Per-cycle summary of a soak run: python -I fpscheck.py RUN_DIR... (the min and median fps of the moving windows, the swf draws kept and the memory)."""
 import json, os, re, statistics, sys
 
+# a bare TAG is looked up in $RUNS (default $WS/asyncfix-runs, as in run.sh)
+RUNS = os.environ.get("RUNS") or os.path.join(os.environ.get("WS", "A:/dev/ffx-rust-claude"), "asyncfix-runs")
+
 for d in sys.argv[1:]:
-    p = d if os.path.isdir(d) else os.path.join("A:/dev/ffx-rust-claude/asyncfix-runs", d)
+    p = d if os.path.isdir(d) else os.path.join(RUNS, d)
     r = json.load(open(p + "/result.json")) if os.path.exists(p + "/result.json") else {"soak": json.load(open(p + "/soak_partial.json"))}
     s = r["soak"]
     fps = []

@@ -2092,8 +2092,9 @@ thread):
   each player's image and hands it out again until a request changes the
   player: a tick, a call, an event, a new display size or a new mouse
   position (the game sets the same size and the same position every frame,
-  and those change nothing). In the soaks 70 % of the draws were kept
-  (`swf_draw_kept` of the `frametime` tallies). `FFX_HOST_IGGY_OUT` draws
+  and those change nothing). In the soaks about half of the draws were
+  kept (the h1 soak: 6631 kept, 5503 drawn; `swf_draw_kept` of the
+  `frametime` tallies). `FFX_HOST_IGGY_OUT` draws
   anew every time.
 - **Where the time goes** (`frametime stop`): the asking thread's wait for
   the stage thread is a `wait` line per request kind (`swf_draw`,

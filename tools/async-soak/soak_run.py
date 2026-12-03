@@ -20,9 +20,11 @@ import sys
 import time
 from pathlib import Path
 
-PLAY = Path(os.environ.get("ASYNCSOAK_STAGE", "A:/dev/ffx-rust-claude/asyncsoak-stage"))
-sys.path.insert(0, r"A:\dev\ffx-rust-claude\bench\winpresent")
-sys.path.insert(0, r"A:\dev\ffx-rust-claude\bench")
+# WS: the workspace folder (slot.py, bench/); ASYNCSOAK_STAGE: the stage
+WS = Path(os.environ.get("WS", "A:/dev/ffx-rust-claude"))
+PLAY = Path(os.environ.get("ASYNCSOAK_STAGE", str(WS / "asyncsoak-stage")))
+sys.path.insert(0, str(WS / "bench" / "winpresent"))
+sys.path.insert(0, str(WS / "bench"))
 import run_windowed as rw  # noqa: E402
 import run_case as rc  # noqa: E402
 
