@@ -4205,7 +4205,6 @@ impl Wgpu {
         false
     }
 
-    /// Shows the back buffer on the window and returns the blit submission.
     /// With `FFX_HOST_SWF_TRACE`, a line of the process's private bytes and
     /// this device's memory every 5 seconds (the map-change soak's
     /// diagnostic, beside the stage's own lines).
@@ -4233,6 +4232,7 @@ impl Wgpu {
         ));
     }
 
+    /// Shows the back buffer on the window and returns the blit submission.
     fn show(&mut self) -> Option<w::SubmissionIndex> {
         if run_overdue(&self.run) {
             return None;

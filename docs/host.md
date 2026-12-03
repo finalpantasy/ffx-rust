@@ -2118,11 +2118,12 @@ thread):
   opens a menu holds its private bytes within 1 % for the last 360 s of
   an 8 minute soak. A menu's frame rate is the game's own 30 ticks a
   second (the FPS unlock has nothing to redraw between ticks there) plus
-  repeated frames. The read-back now draws into the previous image's bytes
-  when the game no longer holds it (`Stage::capture_premultiplied_into`,
-  `iggy::swf::recycled`): 5.5 to 3.4 ms a 4K frame in `stage-bench`
-  (`--reuse`), and the async soak's menu went from 22 to 31 frames a second
-  (median of the frames the FPS unlock reports with the 4K stage open).
+  repeated frames. The read-back draws into the previous image's bytes
+  when the game no longer holds it (`Stage::capture_premultiplied_into`;
+  `Drawn::take_spare` hands over the bytes of the image the last request
+  dropped, `swf_draw_recycled` counts the draws that got them): 5.5 to
+  3.4 ms a 4K frame in `stage-bench --reuse`, which bypasses the host. The
+  host's own gain is not measured yet.
 - `FFX_HOST_SWF_TRACE=1` (with `FFX_HOST_NOTES=1`; feature `swf`): at each
   stage create and destroy, and every 5 s of draws, a line
   `iggy-trace: ... private N MB, K players [id=WxH/kept image KB ...],
