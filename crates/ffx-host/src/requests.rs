@@ -46,8 +46,6 @@ pub enum Request {
     },
 }
 
-/// `0x0086ff40(map, entrance, 1)`: the map change `Native_MapChange` makes.
-const MAP_CHANGE: u32 = 0x0086_ff40;
 /// `g_BtlFieldIndex` (`u16`), then the group and the formation.
 const BTL_FIELD_INDEX: u32 = 0x0112_c256;
 /// `ResetEncountExe(full)`.
@@ -165,15 +163,17 @@ pub(crate) fn boundary(e: &mut Exec, frame: u32) {
     // a test room or developer save asked for with the restored keys (restored::poll_hotkeys)
     if let Some(n) = crate::restored::take_save() {
         let r = crate::devsave::load(e, n);
+        if r.is_ok() {
+            crate::restored::saved(n);
+        }
         crate::log::note(&format!(
             "restored: developer save {n} at frame {frame}: {r:?}"
         ));
     }
     if let Some((map, entrance)) = crate::restored::take_jump() {
-        let r = e.call_cdecl(MAP_CHANGE, &[u32::from(map), u32::from(entrance), 1]);
+        let r = crate::devsave::jump(e, map, entrance);
         crate::log::note(&format!(
-            "restored: room {map} entrance {entrance} at frame {frame}: {:?}",
-            r.map(|_| ())
+            "restored: room {map} entrance {entrance} at frame {frame}: {r:?}"
         ));
     }
     if !e.shared().requests.waiting.load(Ordering::Acquire) {
@@ -195,10 +195,7 @@ pub(crate) fn boundary(e: &mut Exec, frame: u32) {
                 reply(r);
             }
             Request::MapJump { map, entrance } => {
-                let r = e
-                    .call_cdecl(MAP_CHANGE, &[u32::from(map), u32::from(entrance), 1])
-                    .map(|_| format!("map jump {map} entrance {entrance}"))
-                    .map_err(|err| err.to_string());
+                let r = crate::devsave::jump(e, map, entrance);
                 crate::log::note(&format!(
                     "requests: MapJump({map}, {entrance}) at frame {frame}: {r:?}"
                 ));

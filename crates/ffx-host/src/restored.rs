@@ -76,10 +76,10 @@ pub fn on(item: Item) -> bool {
 /// The test rooms: (`DirectInput` key, `eventid.bin` number, name).
 /// Ctrl+Shift+key while the test rooms are on.
 pub const ROOMS: [(usize, u16, &str); 4] = [
-    (0x3b, 33, "test30 (map warp)"),
-    (0x3c, 3, "test01 (story point warp)"),
-    (0x3d, 4, "test02 (flag and scenario editor)"),
-    (0x3e, 328, "testbattle (battle debug menu)"),
+    (0x3b, 33, "test30"),
+    (0x3c, 3, "test01"),
+    (0x3d, 4, "test02"),
+    (0x3e, 328, "testbattle"),
 ];
 /// Developer saves: Ctrl+Shift+F5 loads the next, F6 the previous.
 const SAVE_NEXT: usize = 0x3f;
@@ -97,19 +97,23 @@ static CURSOR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(
 static HELD: AtomicU64 = AtomicU64::new(0);
 
 /// Reads a keyboard state (`DirectInput`, one byte per key, bit 7 down) for
-/// the chords of the items that are on. A chord acts once per press.
-pub fn poll_hotkeys(keys: &[u8]) {
+/// the chords of the items that are on. A chord acts once per press, and
+/// the key of a chord that is on is cleared in `keys` (the game does not
+/// see it; Ctrl and Shift stay).
+pub fn poll_hotkeys(keys: &mut [u8]) {
     poll_with(BITS.load(Ordering::Acquire), keys);
 }
 
-fn poll_with(bits: u64, keys: &[u8]) {
+fn poll_with(bits: u64, keys: &mut [u8]) {
     let down = |k: usize| keys.get(k).is_some_and(|b| b & 0x80 != 0);
     let chord = down(DIK_LCTRL) && down(DIK_LSHIFT);
     let mut held = 0u64;
+    let mut taken = [0usize; 10];
     let was = HELD.load(Ordering::Acquire);
     let mut press = |slot: usize, key: usize| -> bool {
         if chord && down(key) {
             held |= 1 << slot;
+            taken[slot] = key;
             was & (1 << slot) == 0
         } else {
             false
@@ -132,6 +136,9 @@ fn poll_with(bits: u64, keys: &[u8]) {
         }
     }
     HELD.store(held, Ordering::Release);
+    for key in taken.into_iter().filter(|&k| k != 0) {
+        keys[key] = 0;
+    }
 }
 
 /// The jump the player asked for (map, entrance), taken out.
@@ -141,14 +148,16 @@ pub(crate) fn take_jump() -> Option<(u16, u8)> {
     Some((map, u8::try_from(v & 0xff).ok()?))
 }
 
-/// The developer save the player asked for, taken out; it becomes the
-/// cursor for the next press.
+/// The developer save the player asked for, taken out. The cursor moves
+/// only when the load worked ([`saved`]): a failed load is asked for again.
 pub(crate) fn take_save() -> Option<i32> {
     let n = SAVE.swap(0, Ordering::AcqRel);
-    (n != 0).then(|| {
-        CURSOR.store(n, Ordering::Release);
-        n
-    })
+    (n != 0).then_some(n)
+}
+
+/// Developer save `n` loaded: the next press goes on from it.
+pub(crate) fn saved(n: i32) {
+    CURSOR.store(n, Ordering::Release);
 }
 
 /// Whether any item is on.
@@ -305,12 +314,13 @@ mod tests {
     #[test]
     fn the_master_switch_turns_the_items_on() {
         let on = "[restored]\nenabled = true\n";
-        assert_eq!(resolve(true, true, Some(on), None).bits, ALL);
-        let one_off = "[restored]\nenabled = true\ntest-rooms = false\n";
+        // the shipped defaults: the test rooms do not work yet, so they are off
         assert_eq!(
-            resolve(true, true, Some(one_off), None).bits,
+            resolve(true, true, Some(on), None).bits,
             Item::DeveloperSaves.bit()
         );
+        let both = "[restored]\nenabled = true\ntest-rooms = true\n";
+        assert_eq!(resolve(true, true, Some(both), None).bits, ALL);
         // an item on with the master off stays off
         let master_off = "[restored]\nenabled = false\ndeveloper-saves = true\n";
         assert_eq!(resolve(true, true, Some(master_off), None).bits, 0);
@@ -329,39 +339,137 @@ mod tests {
         assert_eq!((r.bits, r.warnings.len()), (0, 1));
     }
 
+    /// The chord state is process-wide: tests that use it take turns.
+    static CHORDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Clears the chord state; the guard keeps the other tests out.
+    fn fresh() -> std::sync::MutexGuard<'static, ()> {
+        let g = CHORDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        JUMP.store(0, Ordering::Release);
+        SAVE.store(0, Ordering::Release);
+        CURSOR.store(0, Ordering::Release);
+        HELD.store(0, Ordering::Release);
+        g
+    }
+
+    /// One poll of `keys`, as the input path does it (the source state is
+    /// the caller's own); returns the state the game would see.
+    fn poll(bits: u64, keys: &[u8; 256]) -> [u8; 256] {
+        let mut seen = *keys;
+        poll_with(bits, &mut seen);
+        seen
+    }
+
+    fn chord_keys(f: usize) -> [u8; 256] {
+        let mut k = [0u8; 256];
+        k[DIK_LCTRL] = 0x80;
+        k[DIK_LSHIFT] = 0x80;
+        k[f] = 0x80;
+        k
+    }
+
     #[test]
     fn chords_act_once_per_press() {
+        let _g = fresh();
         let mut k = [0u8; 256];
-        poll_with(ALL, &k);
+        poll(ALL, &k);
         assert_eq!(take_jump(), None);
         k[DIK_LCTRL] = 0x80;
         k[0x3b] = 0x80;
-        poll_with(ALL, &k);
+        poll(ALL, &k);
         assert_eq!(take_jump(), None, "needs shift too");
         k[DIK_LSHIFT] = 0x80;
-        poll_with(0, &k);
+        poll(0, &k);
         assert_eq!(take_jump(), None, "items off");
         k[0x3b] = 0;
-        poll_with(ALL, &k);
+        poll(ALL, &k);
         k[0x3b] = 0x80;
-        poll_with(ALL, &k);
+        poll(ALL, &k);
         assert_eq!(take_jump(), Some((33, 0)));
-        poll_with(ALL, &k);
+        poll(ALL, &k);
         assert_eq!(take_jump(), None, "held: no repeat");
         k[0x3b] = 0;
         k[0x3f] = 0x80;
-        poll_with(ALL, &k);
+        poll(ALL, &k);
         assert_eq!(take_save(), Some(1));
+        saved(1);
         k[0x3f] = 0;
-        poll_with(ALL, &k);
+        poll(ALL, &k);
         k[0x3f] = 0x80;
-        poll_with(ALL, &k);
+        poll(ALL, &k);
         assert_eq!(take_save(), Some(2));
+        saved(2);
         k[0x3f] = 0;
         k[0x40] = 0x80;
-        poll_with(ALL, &k);
+        poll(ALL, &k);
         assert_eq!(take_save(), Some(1));
-        CURSOR.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn off_means_off() {
+        let _g = fresh();
+        for f in [0x3b, 0x3c, 0x3d, 0x3e, SAVE_NEXT, SAVE_PREV] {
+            let k = chord_keys(f);
+            let seen = poll(0, &k);
+            assert_eq!(seen, k, "F-key {f:#x}: the state is left alone");
+            assert_eq!(take_jump(), None, "F-key {f:#x}");
+            assert_eq!(take_save(), None, "F-key {f:#x}");
+        }
+        // one item on leaves the other's chords alone
+        let k = chord_keys(0x3b);
+        poll(Item::DeveloperSaves.bit(), &k);
+        assert_eq!(take_jump(), None, "test rooms off");
+        let k = chord_keys(SAVE_NEXT);
+        poll(Item::TestRooms.bit(), &k);
+        assert_eq!(take_save(), None, "developer saves off");
+    }
+
+    #[test]
+    fn the_chords_yield_their_requests() {
+        let _g = fresh();
+        poll(Item::TestRooms.bit(), &chord_keys(0x3b));
+        assert_eq!(take_jump(), Some((33, 0)));
+        poll(Item::TestRooms.bit(), &[0; 256]);
+        poll(Item::TestRooms.bit(), &chord_keys(0x3e));
+        assert_eq!(take_jump(), Some((328, 0)));
+        poll(Item::DeveloperSaves.bit(), &[0; 256]);
+        poll(Item::DeveloperSaves.bit(), &chord_keys(SAVE_NEXT));
+        assert_eq!(take_save(), Some(1));
+    }
+
+    #[test]
+    fn a_failed_load_does_not_move_the_cursor() {
+        let _g = fresh();
+        let on = Item::DeveloperSaves.bit();
+        poll(on, &chord_keys(SAVE_NEXT));
+        assert_eq!(take_save(), Some(1));
+        // the load failed: `saved` is not called, the next press asks for 1 again
+        poll(on, &[0; 256]);
+        poll(on, &chord_keys(SAVE_NEXT));
+        assert_eq!(take_save(), Some(1));
+        saved(1);
+        poll(on, &[0; 256]);
+        poll(on, &chord_keys(SAVE_NEXT));
+        assert_eq!(take_save(), Some(2));
+    }
+
+    #[test]
+    fn the_chord_key_does_not_reach_the_game() {
+        let _g = fresh();
+        let k = chord_keys(0x3b);
+        let seen = poll(ALL, &k);
+        assert_eq!(seen[0x3b], 0, "the F-key is taken");
+        assert_eq!(seen[DIK_LCTRL], 0x80, "Ctrl stays");
+        assert_eq!(seen[DIK_LSHIFT], 0x80, "Shift stays");
+        // held on the next polls: still taken, no second request
+        assert_eq!(poll(ALL, &k)[0x3b], 0);
+        assert_eq!(take_jump(), Some((33, 0)));
+        // without Shift nothing is taken
+        let mut plain = k;
+        plain[DIK_LSHIFT] = 0;
+        assert_eq!(poll(ALL, &plain)[0x3b], 0x80);
     }
 
     #[test]

@@ -473,7 +473,7 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
                 let (r, mut out) =
                     keyboard(Some(state.as_deref().map_err(|&r| r)), &held, harness());
                 if crate::restored::any()
-                    && let Some(o) = out.as_ref()
+                    && let Some(o) = out.as_mut()
                 {
                     crate::restored::poll_hotkeys(o);
                 }

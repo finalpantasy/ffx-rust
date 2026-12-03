@@ -17,9 +17,9 @@ enabled = false
 # @label Developer saves
 # @restart
 developer-saves = true
-# The developers' test rooms: a map warp (Ctrl+Shift+F1), a story point warp
-# (F2), a flag and scenario editor (F3) and a battle debug menu (F4). They are
-# bare tools, not story content.
-# @label Test rooms
+# The developers' test rooms (Ctrl+Shift+F1 to F4). NOT WORKING YET: the game
+# stops while it opens test01 and test30 (docs/restored-content.md), so this
+# stays off. It is here for modders who want to look into it.
+# @label Test rooms (does not work yet)
 # @restart
-test-rooms = true
+test-rooms = false
