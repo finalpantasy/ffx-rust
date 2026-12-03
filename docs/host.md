@@ -656,8 +656,32 @@ consecutive returns from the original `Renderer_PresentFlip` routine.
 The first flip has no interval. The report counts both retained and
 dropped intervals. You can run `timing` during a pacing window.
 
+`pacing stop FILE` also writes the window's flips to FILE, one line each:
+the flip's number, its time in ms since the window's first flip, and the
+ms since the flip before (`tools/maphitch/trans.py` drives map changes and
+reads them).
+
 Flip returns measure host throughput. Use presentation telemetry to
 measure displayed cadence.
+
+**Map-change hitches (2026-12-02, maphitch).** `tools/maphitch/trans.py`
+changes maps on a save copy on a hidden desktop (4K Vulkan, the FPS mod at
+144) and writes each load's flips (`pacing stop FILE`), `summ.py` prints
+them and `shotdiff.py` compares lockstep shots of two runs. On a quiet
+machine a 12 s window holding a map load has P99 15-18 ms (P50 8-9 ms) and
+4-7 intervals over 25 ms that sum to 220-1,040 ms, nearly all in the first
+1.3 s: the main thread's real sleeps (the loading screen's
+`SleepThreadInMillisecond` 140 and 60 ms), waits on semaphores for the
+loader, and `iggy::create_from_memory` asking the SWF thread for each
+menu player. The render thread is busy 7 ms of every 8.5 ms flip at 4K,
+the loader only 0.4 s of CPU in the window. Shortening the loading
+screen's two sleeps to one frame (7 ms) was tried and is worse: the
+windows hold 430-1,000 flips instead of 790-1,120, P99 rises to 30-190 ms
+and the load runs to the end of the window, since more loading-screen
+frames keep the render thread busy (the render lock that the loader's
+textures take is the likely meeting point; not measured). The shots of a
+lockstep load on the real clock differ between two runs of the same build
+(`shotdiff.py`), so they do not show a fade unchanged.
 
 **Timing a run.** The harness's `timing` answers, since the last
 `timing`: updates and flips; the host time an update spends in

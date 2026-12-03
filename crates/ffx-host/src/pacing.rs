@@ -42,13 +42,23 @@ impl Pacing {
         }
     }
 
-    pub(crate) fn stop(&self) -> Result<String, &'static str> {
+    pub(crate) fn stop(&self) -> Result<String, String> {
+        self.stop_dump(None)
+    }
+
+    /// [`Pacing::stop`], also writing the flip returns' times to `dump`
+    /// (one `<ms since the window's start> <ms since the previous flip>`
+    /// line each), to see where in a window a long flip fell.
+    pub(crate) fn stop_dump(&self, dump: Option<&str>) -> Result<String, String> {
         let (window, end) = {
             let mut window = self.window.lock().map_err(|_| "pacing lock poisoned")?;
             let window = window.take().ok_or("pacing has not started")?;
             self.active.store(false, Ordering::Release);
             (window, Instant::now())
         };
+        if let Some(path) = dump {
+            std::fs::write(path, window.timeline()).map_err(|e| format!("{path}: {e}"))?;
+        }
         Ok(window.report(end))
     }
 }
@@ -60,6 +70,7 @@ struct Window {
     updates: usize,
     flip_returns: usize,
     last_flip: Option<Instant>,
+    first_flip: Duration,
     intervals: Vec<Duration>,
 }
 
@@ -71,6 +82,7 @@ impl Window {
             updates: 0,
             flip_returns: 0,
             last_flip: None,
+            first_flip: Duration::ZERO,
             intervals: Vec::with_capacity(MAX_INTERVALS),
         }
     }
@@ -80,6 +92,9 @@ impl Window {
             Event::Update => self.updates += 1,
             Event::FlipReturn => {
                 self.flip_returns += 1;
+                if self.last_flip.is_none() {
+                    self.first_flip = now.duration_since(self.start);
+                }
                 if let Some(last) = self.last_flip.replace(now)
                     && self.intervals.len() < MAX_INTERVALS
                 {
@@ -87,6 +102,24 @@ impl Window {
                 }
             }
         }
+    }
+
+    /// The flip returns in order: `<ms since start> <ms since the previous>`.
+    fn timeline(&self) -> String {
+        use std::fmt::Write as _;
+        let mut at = self.first_flip;
+        let mut out = String::new();
+        for (i, d) in self.intervals.iter().enumerate() {
+            at += *d;
+            let _ = writeln!(
+                out,
+                "{} {:.3} {:.3}",
+                i + 1,
+                at.as_secs_f64() * 1e3,
+                d.as_secs_f64() * 1e3
+            );
+        }
+        out
     }
 
     #[allow(clippy::cast_precision_loss)] // counts fit exactly in f64 in any practical window
@@ -140,6 +173,25 @@ mod tests {
             "clock virtual wall_ms 10000.000 updates 100 updates_per_s 10.000 \
              flip_returns 101 flip_returns_per_s 10.100 flip_intervals 100 dropped_intervals 0 \
              flip_p50_ms 50.000 flip_p95_ms 95.000 flip_p99_ms 99.000"
+        );
+    }
+
+    #[test]
+    fn the_timeline_lists_each_flip_with_its_time_and_interval() {
+        let start = Instant::now();
+        let mut window = Window::new("real", start);
+        let mut now = start;
+        window.record(Event::FlipReturn, now);
+        for ms in [7, 66, 7] {
+            now += Duration::from_millis(ms);
+            window.record(Event::FlipReturn, now);
+        }
+        assert_eq!(
+            window.timeline(),
+            "1 7.000 7.000
+2 73.000 66.000
+3 80.000 7.000
+"
         );
     }
 

@@ -1558,7 +1558,11 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
                 Ok(format!("ok clock {mode}"))
             }
             ["pacing", "stop"] => Ok(format!("ok {}", shared.clock.pacing.stop()?)),
-            _ => Err("pacing start|stop".into()),
+            // and the flip returns' times, one line each, to a file
+            ["pacing", "stop", file] => {
+                Ok(format!("ok {}", shared.clock.pacing.stop_dump(Some(file))?))
+            }
+            _ => Err("pacing start|stop [file]".into()),
         },
         // where the wall time between two flips goes (`crate::perf`)
         "frametime" => match words.as_slice() {
