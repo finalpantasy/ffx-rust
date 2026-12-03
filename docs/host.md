@@ -1309,7 +1309,11 @@ device with a note.
 **The window.** `Platform::gfx_window` (default `None`) hands out a
 `platform::GfxWindow`: the window's `raw-window-handle` handles, its
 client size, and `on_window_thread`, which runs the surface's creation on
-the thread that owns the window (Metal wants the main thread). With a
+the thread that owns the window (Metal wants the main thread). On Windows
+the job is handed over without blocking: with the render worker, the
+window's thread is the one waiting for the worker's reply while the worker
+makes the surface, so it runs the job inside that wait (before rc6.5 the
+request sat out a 2 s timeout, adding about 2 s to the first frame). With a
 window the back end makes a surface and presents onto it; without one it
 draws offscreen (headless runs, tests, replays). Either way it draws into
 an offscreen back buffer of the swap chain's size and format. `Present`

@@ -370,7 +370,7 @@ impl AsyncBackend {
             self.st.failed.store(true, Ordering::Release);
             return None;
         }
-        let reply = self.rx.recv();
+        let reply = crate::platform::wait_answering(&self.rx);
         crate::perf::tally(
             "ask_wait_us",
             u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),

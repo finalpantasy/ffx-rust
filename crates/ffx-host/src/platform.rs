@@ -39,6 +39,24 @@ pub mod steam_api;
 #[cfg(windows)]
 pub mod windows;
 
+/// Waits for `rx` while running what the render worker asks of the
+/// window's thread (Windows); elsewhere a plain wait.
+///
+/// # Errors
+/// The sender is gone.
+pub fn wait_answering<T>(
+    rx: &std::sync::mpsc::Receiver<T>,
+) -> Result<T, std::sync::mpsc::RecvError> {
+    #[cfg(windows)]
+    {
+        windows::gfx_window::wait_answering(rx)
+    }
+    #[cfg(not(windows))]
+    {
+        rx.recv()
+    }
+}
+
 /// A rectangle, as Win32's `RECT`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rect {

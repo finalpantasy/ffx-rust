@@ -14,7 +14,9 @@
 use std::collections::VecDeque;
 use std::num::NonZeroIsize;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use raw_window_handle as rwh;
 use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -51,8 +53,24 @@ impl Slot {
     }
 }
 
+/// Waits for `rx` while running what the render worker asks of this
+/// thread (the worker makes the window's surface while the window's
+/// thread waits for its reply).
+pub(crate) fn wait_answering<T>(rx: &Receiver<T>) -> Result<T, RecvError> {
+    let got = loop {
+        match rx.recv_timeout(Duration::from_millis(1)) {
+            Ok(v) => break Ok(v),
+            Err(RecvTimeoutError::Timeout) => run_pending(),
+            Err(RecvTimeoutError::Disconnected) => break Err(RecvError),
+        }
+    };
+    run_pending();
+    got
+}
+
 /// What waits for a window's thread.
-static JOBS: Mutex<VecDeque<Arc<Slot>>> = Mutex::new(VecDeque::new());
+/// Each with the thread it is for.
+static JOBS: Mutex<VecDeque<(u32, Arc<Slot>)>> = Mutex::new(VecDeque::new());
 
 /// The registered message that asks a window's thread to [`run_pending`]
 /// (0xC000 and up; 0 when Windows refused the name, which nothing sends).
@@ -71,12 +89,15 @@ pub(super) fn message() -> u32 {
 /// Runs what waits for the window's thread ([`super::host_wndproc`], at
 /// [`message`]).
 pub(super) fn run_pending() {
+    // SAFETY: a plain query.
+    let me = unsafe { GetCurrentThreadId() };
     loop {
-        let next = JOBS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop_front();
-        let Some(slot) = next else {
+        let next = {
+            let mut jobs = JOBS.lock().unwrap_or_else(PoisonError::into_inner);
+            let i = jobs.iter().position(|(t, _)| *t == me);
+            i.and_then(|i| jobs.remove(i))
+        };
+        let Some((_, slot)) = next else {
             return;
         };
         slot.run();
@@ -204,26 +225,30 @@ impl GfxWindow for Win32Window {
         let slot = Arc::new(Slot(Mutex::new(Some(f))));
         JOBS.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push_back(slot.clone());
-        let mut result = 0usize;
-        // SAFETY: a message without pointers for a window of this
-        // process; `result` outlives the call.
-        unsafe {
-            wm::SendMessageTimeoutW(
-                h,
-                message,
-                0,
-                0,
-                wm::SMTO_NORMAL,
-                ANSWER_MS,
-                &raw mut result,
-            );
-        }
-        // not run yet (the wait ran out): here; being run: wait for it
-        if slot.run() {
-            crate::log::note(
-                "windows platform: the window's thread did not answer; the surface is made on the render thread",
-            );
+            .push_back((owner, slot.clone()));
+        // not waited for: the window's thread may itself be waiting for
+        // this caller (the render worker makes the surface while the
+        // window's thread waits for its reply, in [`wait_answering`], which
+        // runs the job); else its next message pump does
+        // SAFETY: a message without pointers for a window of this process.
+        unsafe { wm::SendNotifyMessageW(h, message, 0, 0) };
+        let end = Instant::now() + Duration::from_millis(u64::from(ANSWER_MS));
+        while slot
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            if Instant::now() >= end {
+                // not run yet: here; being run: the lock waits for it
+                if slot.run() {
+                    crate::log::note(
+                        "windows platform: the window's thread did not answer; the surface is made on the render thread",
+                    );
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(200));
         }
     }
 }
@@ -333,5 +358,39 @@ pub(crate) mod tests {
         let (ran_tx, ran_rx) = mpsc::channel();
         win.on_window_thread(Box::new(move || ran_tx.send(()).unwrap()));
         assert_eq!(ran_rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn a_job_runs_in_the_window_threads_wait_for_the_worker() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        // the window's thread does not pump: it waits for a "worker" that
+        // asks it for a job first (the surface made during `open`)
+        let w = hidden_window(b"ffx-rust-test-gfx-waiter\0", 64, 64);
+        // SAFETY: a plain query.
+        let me = unsafe { GetCurrentThreadId() };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let (ran_tx, ran_rx) = mpsc::channel();
+        let h = w;
+        let worker = std::thread::spawn(move || {
+            let win = Win32Window::new(hwnd(h));
+            win.on_window_thread(Box::new(move || {
+                // SAFETY: a plain query.
+                ran_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            }));
+            reply_tx.send(7).unwrap();
+        });
+        let t = Instant::now();
+        assert_eq!(super::wait_answering(&reply_rx), Ok(7));
+        assert!(
+            t.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(ran_rx.try_recv(), Ok(me));
+        worker.join().unwrap();
+        // SAFETY: the test's window.
+        unsafe { wm::DestroyWindow(hwnd(w)) };
     }
 }
