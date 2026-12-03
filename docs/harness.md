@@ -1562,6 +1562,17 @@ volume is below the silence threshold (2e-5) is silenced, but a ramp that
 ended on such a volume left the gain at the last ramp step instead of
 zero. `Voice` in `crates/ffx-sound/src/mixer.rs` now ends such a ramp
 at zero (test `a_ramp_to_a_volume_below_silent_ends_silent`).
+The rule is the mixer's own threshold applied to the ramp's end, measured
+against the original's FMOD captures, not read from an FFX.exe address
+(the mixer is FMOD's, in FMODEx.dll; the capture is the only reference).
+The change applies to every voice, so the other audio replays were run
+with it: menu-browse, event-besaid and battle-attack match both stored
+references with 0 differing frames in the same-build run listed under
+"Rust port against the original with the hold" below (menu-browse's 1,457
+differing frames are the ones this change removed). The replays need the
+references in `~/ffx-work/replay-audio`, which are not on the machine the
+rc6.1 merge was checked on, so that run was not repeated there; the
+mixer's own tests were (`cargo test -p ffx-sound`).
 
 battle-attack. The first held originals did not repeat against
 themselves (96,064 frames, largest 0.0055). That was the start: of two

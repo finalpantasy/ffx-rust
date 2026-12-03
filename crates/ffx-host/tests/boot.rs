@@ -453,6 +453,8 @@ fn block_imports_called_directly_match_the_generic_path() {
             .call_direct(
                 MEMCPY_THUNK,
                 Conv::Cdecl,
+                0,
+                0,
                 &[base + d, base + s, n],
                 Float::None,
             )
@@ -469,7 +471,14 @@ fn block_imports_called_directly_match_the_generic_path() {
         let (want, imports) = (snapshot(&exec), exec.stats.imports["MSVCR110.dll!memset"]);
         exec.mem().write_bytes(base, &seed);
         let raw = exec
-            .call_direct(MEMSET_THUNK, Conv::Cdecl, &[base + d, byte, n], Float::F32)
+            .call_direct(
+                MEMSET_THUNK,
+                Conv::Cdecl,
+                0,
+                0,
+                &[base + d, byte, n],
+                Float::F32,
+            )
             .expect("served directly");
         assert_eq!(raw.eax, g);
         assert_eq!(snapshot(&exec), want, "memset {d:#x} {byte:#x} {n:#x}");
@@ -478,22 +487,22 @@ fn block_imports_called_directly_match_the_generic_path() {
     // not these: another arity, another convention, an ordinary function
     let words = [base, base, 4];
     assert!(
-        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, &words[..2], Float::None)
+        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, 0, 0, &words[..2], Float::None)
             .is_none()
     );
     assert!(
-        exec.call_direct(MEMCPY_THUNK, Conv::Stdcall, &words, Float::None)
+        exec.call_direct(MEMCPY_THUNK, Conv::Stdcall, 0, 0, &words, Float::None)
             .is_none()
     );
     assert!(
-        exec.call_direct(0x0094_9620, Conv::Cdecl, &words, Float::None)
+        exec.call_direct(0x0094_9620, Conv::Cdecl, 0, 0, &words, Float::None)
             .is_none()
     );
     // a milestone on the import: the generic path takes the call (and
     // stops at it)
     exec.stop_at("MSVCR110.dll!memcpy");
     assert!(
-        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, &words, Float::None)
+        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, 0, 0, &words, Float::None)
             .is_none()
     );
 }
@@ -508,7 +517,7 @@ fn block_imports_are_not_called_directly_unless_asked() {
     let words = [base, base + 0x20, 8];
     for thunk in [MEMCPY_THUNK, MEMSET_THUNK] {
         assert!(
-            exec.call_direct(thunk, Conv::Cdecl, &words, Float::None)
+            exec.call_direct(thunk, Conv::Cdecl, 0, 0, &words, Float::None)
                 .is_none()
         );
     }
@@ -536,13 +545,93 @@ fn block_imports_with_a_port_at_the_address_are_not_called_directly() {
     let base = exec.alloc(0x40);
     let words = [base, base + 0x20, 8];
     assert!(
-        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, &words, Float::None)
+        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, 0, 0, &words, Float::None)
             .is_none()
     );
     // the thunk's neighbor without a port is still served
     assert!(
-        exec.call_direct(MEMSET_THUNK, Conv::Cdecl, &words, Float::None)
+        exec.call_direct(MEMSET_THUNK, Conv::Cdecl, 0, 0, &words, Float::None)
             .is_some()
+    );
+}
+
+/// Both opt-in fast paths on (`Options::fast_imports` and
+/// `Shared::set_direct_calls`): a block function goes to its native
+/// version first, and any other cdecl call goes on to the direct
+/// port-to-port path. Each leaves what the generic call leaves (bytes,
+/// result, counts), and an address with no routed port is declined.
+#[test]
+fn block_imports_and_direct_calls_together_match_the_generic_path() {
+    use ffx_bridge::Mem as _;
+    use ffx_bridge::route::{Args, Conv, Float, Router as _};
+    use ffx_host::table::{Entry, Port, Ret};
+    const ROUTED: u32 = 0x0094_9620;
+    fn sum(a: &Args) -> Ret {
+        Ret::eax(a.stack.iter().take(3).fold(7u32, |n, w| n.wrapping_add(*w)))
+    }
+    let Some(exe) = exe() else { return };
+    let mut table = ffx_host::ports::table();
+    table.register(
+        ROUTED,
+        Entry {
+            name: "test_routed_sum",
+            conv: Conv::Cdecl,
+            words: 3,
+            port: Port::Routed(sum),
+        },
+    );
+    let mut exec = boot_fast_imports(&exe, true, table);
+    exec.shared().set_direct_calls(true);
+    let base = exec.alloc(0x100);
+    let seed: Vec<u8> = (0..0x80u32)
+        .map(|i| ((i * 5 + i / 7) & 0xff) as u8)
+        .collect();
+    let snapshot = |exec: &Exec| {
+        let mut got = vec![0u8; 0x80];
+        exec.mem().read_bytes(base, &mut got);
+        got
+    };
+    let words = [base + 8, base, 0x40];
+    // memcpy (overlapping): the block path, against the generic call
+    exec.mem().write_bytes(base, &seed);
+    let g = exec.call_cdecl(MEMCPY_THUNK, &words).unwrap();
+    let (want, imports) = (snapshot(&exec), exec.stats.imports["MSVCR110.dll!memcpy"]);
+    exec.mem().write_bytes(base, &seed);
+    let raw = exec
+        .call_direct(MEMCPY_THUNK, Conv::Cdecl, 0, 0, &words, Float::None)
+        .expect("block function served directly");
+    assert_eq!(raw.eax, g);
+    assert_eq!(snapshot(&exec), want);
+    assert_eq!(exec.stats.imports["MSVCR110.dll!memcpy"], imports + 1);
+    // a routed port: the direct path, against the generic call
+    let g = exec.call_cdecl(ROUTED, &words).unwrap();
+    let hits = exec.stats.ports.get(&ROUTED).copied().unwrap_or(0);
+    let raw = exec
+        .call_direct(ROUTED, Conv::Cdecl, 0, 0, &words, Float::None)
+        .expect("routed port served directly");
+    assert_eq!(raw.eax, g);
+    assert_eq!(
+        raw.eax,
+        sum(&Args {
+            ecx: 0,
+            edx: 0,
+            stack: words.to_vec(),
+            slots: 0,
+        })
+        .eax
+    );
+    assert_eq!(exec.stats.ports.get(&ROUTED).copied(), Some(hits + 1));
+    // not carried: an address with no port
+    assert!(
+        exec.call_direct(0x0094_9640, Conv::Cdecl, 0, 0, &words, Float::None)
+            .is_none()
+    );
+    // a milestone on the import ends the block path, and memcpy is no
+    // routed port either: the generic path takes it
+    exec.stop_at("MSVCR110.dll!memcpy");
+    assert!(
+        exec.call_direct(MEMCPY_THUNK, Conv::Cdecl, 0, 0, &words, Float::None)
+            .is_none()
     );
 }
 

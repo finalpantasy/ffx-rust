@@ -870,12 +870,17 @@ impl<F: Files> Engine<F> {
     /// Whether the group (an `EventProjectI::getGroup` handle) holds an
     /// event of this name: `Some(false)` is what FMOD answers with
     /// `FMOD_ERR_EVENT_NOTFOUND` (0x59), `None` a group or project this
-    /// engine does not know (it follows no loaded project).
+    /// engine does not know (it follows no loaded project). The names
+    /// compare without regard to ASCII case: whether FMOD Designer's own
+    /// lookup is case-sensitive is not shown by FFX.exe or the recorded
+    /// runs, so a name that differs only in case still counts as held
+    /// (the voice is kept, as it was before this check), and only a name
+    /// no event has is answered as missing.
     #[must_use]
     pub fn has_event_named(&self, group_handle: u32, name: &str) -> Option<bool> {
         let (project, group) = self.groups.get(&group_handle)?;
         let g = self.projects.get(project)?.project.group(group)?;
-        Some(g.events.iter().any(|e| e.name == name))
+        Some(g.events.iter().any(|e| e.name.eq_ignore_ascii_case(name)))
     }
 
     /// The event log's lines since the last call ([`Engine::trace`]).
@@ -1240,6 +1245,9 @@ mod tests {
         assert_eq!(engine.has_event_named(7, "fixture"), Some(true));
         // what FMOD answers `FMOD_ERR_EVENT_NOTFOUND` (0x59) to
         assert_eq!(engine.has_event_named(7, "010203ga"), Some(false));
+        // a name that differs only in case is not reported missing
+        assert_eq!(engine.has_event_named(7, "FIXTURE"), Some(true));
+        assert_eq!(engine.has_event_named(7, "Fixture"), Some(true));
         // a group the engine never saw is not a missing event
         assert_eq!(engine.has_event_named(99, "fixture"), None);
     }
