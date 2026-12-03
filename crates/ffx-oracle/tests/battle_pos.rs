@@ -342,3 +342,106 @@ fn positions_match_the_original_on_a_snapshot() {
     }
     check(&mut a, &mut b, &mut rng);
 }
+
+// ---- direct parity for three small battle ports that were only checked
+// through their callers (`MsOrderCalc`, `MsSEP3Dregist`, the status steps):
+// `MsOrderKey`, `MsSetChrMovePos` and `MsSEP3DPos`, each on the same fake
+// actors and characters as the position chain above.
+
+fn gaps_check(a: &mut Oracle, b: &mut Oracle, rng: &mut Xorshift) {
+    let at = scratch(a, b, 0x800);
+    let vec = scratch(a, b, 0x10);
+    patch_trig(a);
+    patch_trig(b);
+    let top = scratch(a, b, 0x1f * 0xf90);
+    set(a, b, ffx_battle::actor::bridge::CHR_TOP, top);
+    let chars = scratch(a, b, 0x3000);
+    for round in 0..3000 {
+        if round % 4 == 0 {
+            file(a, b, rng, at);
+            set(a, b, p::POS_FILE, at);
+            actors(a, b, rng, top);
+            bodies(a, b, rng, top, chars);
+            characters(a, b, rng, chars);
+            set(
+                a,
+                b,
+                ffx_battle::state::bridge::UNDERWATER,
+                i8::from(rng.below(3) == 0),
+            );
+        }
+        // MsOrderKey (0x0078f000): party members and others read +0x5ac,
+        // monsters (0x14..0x1c, by the low byte) only the index; the
+        // result keeps the high bits of a monster's index
+        let i = match rng.below(4) {
+            0 => rng.below(0x14),
+            1 => 0x14 + rng.below(8) + (rng.below(0x100) << 8),
+            2 => 0x1c + rng.below(3),
+            _ => rng.below(0x1f),
+        };
+        poke(
+            a,
+            b,
+            top + (i & 0xff).min(0x1e) * ACTOR + 0x5ac,
+            &[rng.byte()],
+        );
+        twin("MsOrderKey", a, b, 0x0078_f000, &[i], ALL, |m| {
+            ffx_battle::process::bridge::ms_order_key(m, i)
+        });
+        same("MsOrderKey", a, b);
+        // MsSetChrMovePos (0x0078f040): +0x425 set, the position into
+        // +0x3c0 of the given actor
+        let who = rng.below(0x1f);
+        let actor = top + rng.below(0x1f) * ACTOR;
+        twin(
+            "MsSetChrMovePos",
+            a,
+            b,
+            0x0078_f040,
+            &[who, actor],
+            ALL,
+            |m| {
+                ffx_battle::status::bridge::ms_set_chr_move_pos(m, &stand_in, who, actor)
+                    .cast_unsigned()
+            },
+        );
+        caller_registers(a, b);
+        same("MsSetChrMovePos", a, b);
+        // MsSEP3DPos (0x007a0bb0): kinds 1-4 (bit 8 ignored), any other
+        // leaves the vector alone; the index also past the actors
+        let kind = [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            0x101,
+            0x102,
+            0x103,
+            0x104,
+            rng.below(0x200),
+        ][rng.below(11) as usize];
+        let who = if rng.below(6) == 0 {
+            0x1f + rng.below(0xe0)
+        } else {
+            rng.below(0x1f)
+        };
+        let vals: Vec<u8> = (0..4).flat_map(|_| float(rng).to_le_bytes()).collect();
+        poke(a, b, vec, &vals);
+        twin("MsSEP3DPos", a, b, 0x007a_0bb0, &[kind, who, vec], 0, |m| {
+            ffx_battle::after_damage::bridge::ms_sep_3d_pos(m, &stand_in, kind, who, vec);
+            0
+        });
+        caller_registers(a, b);
+        same("MsSEP3DPos", a, b);
+    }
+}
+
+#[test]
+fn order_key_move_pos_and_sound_pos_match_the_original() {
+    let Some((mut a, mut b)) = synthetic() else {
+        return;
+    };
+    gaps_check(&mut a, &mut b, &mut Xorshift(0x5eed_0033));
+}
