@@ -59,9 +59,10 @@ cat > "$t/tol" <<'EOT'
 [*]
 ulp 8 var=scene field=*.cb0.scene.GlobalTime cause: clock
 ulp   320000000 var=ffxLcMatrix field=*.ffxLcMatrix[3].* cause: junk
+ulp 16 kind=draw vs=bb9bf1c768e1480f field=vb5 cause: cloth
 EOT
 tolerance_as_allow "$t/tol" "$t/as-allow"
-check "tolerance as allow: rules" "any var=scene field=*.cb0.scene.GlobalTime cause: clock|any var=ffxLcMatrix field=*.ffxLcMatrix[3].* cause: junk" "$(grep -v '^[#\[]' "$t/as-allow" | tr '\n' '|' | sed 's/|$//')"
+check "tolerance as allow: rules (a ring slot's as resource)" "any var=scene field=*.cb0.scene.GlobalTime cause: clock|any var=ffxLcMatrix field=*.ffxLcMatrix[3].* cause: junk|resource kind=draw vs=bb9bf1c768e1480f field=vb5 cause: cloth" "$(grep -v '^[#\[]' "$t/as-allow" | tr '\n' '|' | sed 's/|$//')"
 check "tolerance as allow: header lines stay" "# comment|[*]" "$(grep '^[#\[]' "$t/as-allow" | tr '\n' '|' | sed 's/|$//')"
 
 # --- compare-captures.py: A is an original hash-mode capture, B an ffx-rust one

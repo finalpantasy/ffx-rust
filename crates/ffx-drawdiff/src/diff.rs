@@ -310,6 +310,34 @@ impl Ctx<'_> {
         });
     }
 
+    /// Whether a tolerance covers ring slot `name` of the pair: both
+    /// windows hold the same number of 4-byte words and one `ulp` rule
+    /// selecting the slot covers every pair of words (taken as `f32`
+    /// bits; equal words pass, a NaN never does). Vertex records are
+    /// float words in the rings a tolerance names (`docs/drawdiff.md`,
+    /// "Rules").
+    fn ring_tolerated<'i>(&self, ia: &'i Item, ib: &'i Item, name: &str) -> bool {
+        let window = |it: &'i Item| -> Option<&'i [u8]> {
+            it.rings
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| b.as_slice())
+        };
+        let (Some(wa), Some(wb)) = (window(ia), window(ib)) else {
+            return false;
+        };
+        if wa.len() != wb.len() || wa.len() % 4 != 0 {
+            return false;
+        }
+        let word = |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        self.opts.tolerances.iter().any(|r| {
+            wa.chunks(4).zip(wb.chunks(4)).all(|(x, y)| {
+                let (x, y) = (word(x), word(y));
+                x == y || r.tolerates(self.scene, ia.kind, ia.vs, ia.ps, name, None, x, y)
+            })
+        })
+    }
+
     /// Field by field: states and resources by name, constants by stage,
     /// slot, variable and word.
     fn fields(&mut self, x: usize, ia: &Item, y: usize, ib: &Item) {
@@ -324,7 +352,9 @@ impl Ctx<'_> {
             match ord {
                 std::cmp::Ordering::Equal => {
                     let (p, q) = (&fa[i], &fb[j]);
-                    if !p.value.same(&q.value) {
+                    if !p.value.same(&q.value) && self.ring_tolerated(ia, ib, &p.name) {
+                        self.tolerated += 1;
+                    } else if !p.value.same(&q.value) {
                         self.push(
                             x,
                             ia,

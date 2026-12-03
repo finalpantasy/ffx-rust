@@ -573,6 +573,39 @@ fn a_shifted_ring_offset_with_the_same_bytes() {
 }
 
 #[test]
+fn a_ring_tolerance_compares_word_by_word() {
+    // The ring's first word 2 ulp up: a resource difference of `vb0`.
+    let mut bytes = ring_bytes(0);
+    let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) + 2;
+    bytes[0..4].copy_from_slice(&w.to_le_bytes());
+    let mut cmds = cmds();
+    cmds[8] = Cmd::UpdateBuffer {
+        id: RING,
+        offset: 0,
+        data: bytes,
+    };
+    let b = capture(&objects(), cmds);
+    assert_eq!(classes(&run(&b)), vec![(Class::Resource, "vb0".into())]);
+    let with = |rule: &str| {
+        let opts = Options {
+            tolerances: rules::parse("tol", rule).unwrap(),
+            ..Options::default()
+        };
+        compare(&base(), &b, &opts)
+    };
+    // a bound of 2 ulp on that slot covers it
+    let c = with("ulp 2 field=vb0 cause: test");
+    assert_eq!(c.unallowed(), 0);
+    assert_eq!(c.frames[0].tolerated, 1);
+    // 1 ulp, or another slot, does not
+    for rule in ["ulp 1 field=vb0 cause: test", "ulp 2 field=vb1 cause: test"] {
+        let c = with(rule);
+        assert_eq!(classes(&c), vec![(Class::Resource, "vb0".into())], "{rule}");
+        assert_eq!(c.frames[0].tolerated, 0, "{rule}");
+    }
+}
+
+#[test]
 fn a_draw_of_no_vertices_reads_no_ring_bytes() {
     // A draw of 0 vertices reads nothing from its rings, wherever their
     // bindings point: past the ring's end in one capture (the battle's
