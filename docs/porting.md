@@ -399,6 +399,67 @@ entry, and no hook.
 The PhyreEngine ones are `ffx_pcore::m5p_stubs` (M5 list `stubs`): nine
 shapes, one generic port each, and a generated table of the 179 copies.
 
+## Coverage: which ports the tests and the game run
+
+Two opt-in instruments, both off by default, answer "is every port that runs
+in play compared with the original somewhere?" (`tools/port-coverage.py`
+joins them).
+
+**Oracle side: `FFX_ORACLE_COVERAGE=<file>`** (`crates/ffx-oracle/src/coverage.rs`).
+Any test process with the variable set appends one line per original
+address the tests called through `Oracle::call` (and `call_cdecl`,
+`call_f64`), once per address and call site:
+
+```text
+D  <test binary>  0x<ffx.sym address>  <test file>:<line>   a test called it
+C  <test binary>  0x<address>          <file>:<line>        the harvest host called it for a port
+E  <test binary>  0x<address>          -                    the original's code entered it
+```
+
+A port runs as plain Rust inside the test, so no dispatch shows which port
+a test used; the `D` line, a test calling the original at that address and
+comparing, is the evidence. A test file's own `impl Host for ...` also calls
+the original through `Oracle::call` for the port's callbacks. The analysis
+counts a `D` from inside such a block as a callback (`C`). `E` lines need
+`FFX_ORACLE_COVERAGE_ENTRY=<file>` (function starts, one hex address per
+line; `tools/port-coverage.py entries` writes the ported ones): a block hook
+over the image notes each listed address the original reaches. `E` only
+bounds coverage from above: a callee the original ran inside a tested caller
+was compared as part of the caller's result, not on its own.
+A test that calls the original through machine code it wrote (`check_deep_n` in
+`tests/vfx.rs` pushes a `call sym` thunk and `Oracle::call`s the thunk) has no `D`
+for `sym`, only an `E`; the report calls a port with an `E` and a name in a test
+file `thunk` and does not list it as untested.
+
+```bash
+tools/port-coverage.py entries > entry.txt
+FFX_GAME_DIR=... FFX_ORACLE_COVERAGE=cov.txt FFX_ORACLE_COVERAGE_ENTRY=entry.txt     cargo test --release -p ffx-oracle
+```
+
+Off, `Oracle::call` pays one cached `None` test and no hook is installed.
+Tests that skip (no `FFX_SNAPSHOT`, no harvested store) call nothing, so
+their ports show no `D`; run with the snapshots the test names to count them.
+
+**Play side: `FFX_HOST_HOOK_HITS=<file>`** (`crates/ffx-host/src/hook_hits.rs`).
+`ffx-rust.exe` counts every entry of the function table (a call from the game
+to a ported address) in one process-wide array of atomic counters, and writes
+`address<TAB>name<TAB>calls` for the ports that ran every two seconds, at the
+harness `quit` and at exit. `FFX_HOST_HOOK_HITS=1` writes
+`ffx-rust.hits.tsv` in the working folder; `tools/replays/run-all.sh` with
+`FFX_HARNESS_EXE=rust FFX_HOST_HOOK_HITS=1` copies each replay's file to
+`<run>/rust/<replay>.hits.tsv`. Unset, the only cost is a test of an `Option`
+that is `None` in `PortHits::hit`; set, one relaxed `fetch_add` per port
+entry. A port that another port calls as Rust, with no table entry, is not
+counted; `FFX_HOOK_HITS` (docs/harness.md, "Hook-hit mode") is the
+in-game-DLL counterpart (first hit only, no counts).
+
+```bash
+tools/port-coverage.py report --oracle cov.txt --play replay/*.hits.tsv --tsv untested-hot.tsv
+```
+
+lists the ports that ran in play with no `D`, most-entered first, each of the
+first fifty with a line on what would cover it.
+
 ## What not to do
 
 - No raw pointers in module crates: `Mem` only, so the same code runs in

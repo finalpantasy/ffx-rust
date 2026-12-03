@@ -50,6 +50,10 @@
 #               written at the harness's quit to ffx-rust.profile.tsv in the
 #               game folder (1) or to FILE (a WSL path); docs/harness.md,
 #               "Unicorn coverage in ffx-rust"
+# FFX_HOST_HOOK_HITS=1|FILE in the environment (with --rust): ffx-rust.exe
+#               counts the ported functions the game enters and writes them
+#               (address, name, calls) to ffx-rust.hits.tsv in the game
+#               folder (1) or to FILE; docs/porting.md, "Coverage"
 # FFX_RUN_GAME_DRY=1 in the environment: print what would start (program,
 #               arguments, WSLENV) after the options are read, start nothing
 # FFX_NO_BUILD=1 in the environment: install the dinput8.dll / ffx-rust.exe
@@ -86,7 +90,7 @@ while [[ $# -gt 0 ]]; do
         --rust-map=build) export FFX_RUST_MAP=build FFX_GFX="${FFX_GFX:-1}"; export WSLENV="${WSLENV:+$WSLENV:}FFX_RUST_MAP:FFX_GFX:FFX_GFX_REDIRECT" ;;
         --seed) export FFX_HARNESS_SEED="$2"; export WSLENV="${WSLENV:+$WSLENV:}FFX_HARNESS_SEED"; shift ;;
         --hook-disable) export FFX_HOOK_DISABLE="$2"; export WSLENV="${WSLENV:+$WSLENV:}FFX_HOOK_DISABLE"; shift ;;
-        --rust) rust=1; export WSLENV="${WSLENV:+$WSLENV:}FFX_HOST_GFX_RECORD:FFX_HOST_GFX_CAPTURE:FFX_HOST_NOTES:FFX_HOST_TRACE:FFX_HOST_WATCH:FFX_HOST_DISABLE:FFX_HOST_ONLY:FFX_HOST_IGGY_OUT/p:FFX_HOST_GFX:FFX_HOST_HANG_SECS:FFX_HOST_GFX_TRACE/p:FFX_HOST_GFX_SHOTS/p:FFX_HOST_GFX_SHOT_EVERY:FFX_HOST_WGPU_BACKEND:FFX_HOST_WGPU_ADAPTER" ;;
+        --rust) rust=1; export WSLENV="${WSLENV:+$WSLENV:}FFX_HOST_GFX_RECORD:FFX_HOST_GFX_CAPTURE:FFX_HOST_NOTES:FFX_HOST_TRACE:FFX_HOST_WATCH:FFX_HOST_DISABLE:FFX_HOST_ONLY:FFX_HOST_IGGY_OUT/p:FFX_HOST_GFX:FFX_HOST_HANG_SECS:FFX_HOST_HOOK_HITS:FFX_HOST_GFX_TRACE/p:FFX_HOST_GFX_SHOTS/p:FFX_HOST_GFX_SHOT_EVERY:FFX_HOST_WGPU_BACKEND:FFX_HOST_WGPU_ADAPTER" ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -307,7 +311,7 @@ cd "$game"
 if [[ -n "${rust:-}" ]]; then
     # ffx-rust.exe's game addresses are its arena's (docs/host.md, "The
     # arena"), the same in every run, so --fixed-addresses needs no launcher.
-    rm -f "$game/ffx-rust.log" "$game/ffx-rust.profile.tsv" "$game/ffx-rust.profile.part"
+    rm -f "$game/ffx-rust.log" "$game/ffx-rust.profile.tsv" "$game/ffx-rust.profile.part" "$game/ffx-rust.hits.tsv" "$game/ffx-rust.hits.part"
     ./ffx-rust.exe ${rust_args[@]+"${rust_args[@]}"} > "$game/ffx-rust.log" 2>&1 &
     echo "ffx-rust.exe started (language $lang, pid $!, report in $game/ffx-rust.log)"
 elif [[ -n "${fixed:-}" ]]; then

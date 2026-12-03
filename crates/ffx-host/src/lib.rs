@@ -53,6 +53,7 @@ pub mod fixes;
 pub mod gfx;
 pub mod harness;
 pub mod hitch;
+pub mod hook_hits;
 pub mod iggy;
 pub mod image;
 pub mod imports;

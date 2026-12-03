@@ -2330,7 +2330,7 @@ impl Exec {
     /// thread.
     pub fn call_original(&mut self, addr: u32, conv: Conv, args: &Args) -> Result<Ret> {
         if let Some(entry) = self.shared.table.wrapped_port(addr).copied() {
-            self.stats.ports.add(addr, 1);
+            self.stats.ports.enter(addr);
             self.spot.count(spot::Count::Call, 1);
             self.spot.count(port_count(entry.port), 1);
             let esp = self.reg(RegisterX86::ESP).unwrap_or(0);
@@ -2776,7 +2776,7 @@ impl Exec {
     #[cfg(feature = "dev-unicorn")]
     fn enter_port(&mut self, at: u32) -> Result<u32> {
         let entry = *self.shared.table.get(at).ok_or(Error::Interrupt(3, at))?;
-        self.stats.ports.add(at, 1);
+        self.stats.ports.enter(at);
         let args = self.entry_args(entry.words)?;
         let saved = self.save_regs()?;
         self.spot.enter(spot::Kind::Port, at, args.slots - 4);

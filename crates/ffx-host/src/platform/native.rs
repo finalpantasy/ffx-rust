@@ -1078,6 +1078,7 @@ impl Platform for NativePlatform {
     }
 
     fn end_process(&self, code: u32) -> ! {
+        crate::hook_hits::flush();
         std::process::exit(code.cast_signed())
     }
 }

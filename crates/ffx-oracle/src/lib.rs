@@ -38,6 +38,7 @@ use ffx_bridge::snapshot::{BLOCK, Snapshot};
 use goblin::pe::PE;
 use unicorn_engine::{Arch, HookType, MemType, Mode, Prot, RegisterX86, Unicorn};
 
+pub mod coverage;
 pub mod harvest;
 pub use harvest::{CallState, Case, Driver, OracleHost, Store, harvested};
 mod win32;
@@ -292,6 +293,9 @@ struct State {
     call_top: Option<u64>,
     /// Blocks run in the `FFX_ORACLE_COVER` ranges (`ffx.sym` addresses).
     cover: BTreeSet<u32>,
+    /// Function starts already noted for `FFX_ORACLE_COVERAGE_ENTRY`
+    /// (`coverage`), so the process-wide note is made once per oracle.
+    entered: BTreeSet<u32>,
     /// [`Oracle::call`]'s instruction budget.
     max_instructions: usize,
 }
@@ -611,6 +615,23 @@ impl Oracle {
                     s.cover.insert(sym);
                 })?;
             }
+        }
+        if let Some(entry) = coverage::get().and_then(coverage::Coverage::entry) {
+            // function starts the original's code reaches (docs/porting.md)
+            uc.add_block_hook(
+                u64::from(base),
+                u64::from(base) + image_size - 1,
+                move |uc, addr, _| {
+                    let s = uc.get_data_mut();
+                    let sym = coverage::sym(u32::try_from(addr).unwrap_or(0), s.image_base);
+                    if entry.contains(&sym)
+                        && s.entered.insert(sym)
+                        && let Some(c) = coverage::get()
+                    {
+                        c.record(coverage::Kind::Entered, sym, "", 0);
+                    }
+                },
+            )?;
         }
         let mut o = Self { uc };
         // The game thread's x87 control word (53-bit precision, docs/porting.md);
@@ -1142,6 +1163,7 @@ impl Oracle {
     /// # Errors
     /// Fails on emulator faults, invalid memory accesses, calls to unstubbed
     /// imports, or clobbered callee-saved registers.
+    #[track_caller]
     pub fn call_cdecl(&mut self, addr: u32, args: &[u32]) -> Result<u32> {
         Ok(self.call(addr, Conv::Cdecl, args)?.eax)
     }
@@ -1153,6 +1175,7 @@ impl Oracle {
     /// # Errors
     /// As [`Oracle::call_cdecl`]; [`Error::NoFloat`] when the x87 stack is
     /// empty at the return.
+    #[track_caller]
     pub fn call_f64(&mut self, addr: u32, args: &[u32]) -> Result<f64> {
         self.call(addr, Conv::Cdecl, args)?
             .st0
@@ -1164,7 +1187,31 @@ impl Oracle {
     /// # Errors
     /// As [`Oracle::call_cdecl`]; also when a callee-pops convention leaves
     /// the stack unbalanced.
+    #[track_caller]
     pub fn call(&mut self, addr: u32, conv: Conv, args: &[u32]) -> Result<Ret> {
+        coverage::record_call(
+            coverage::Kind::Direct,
+            addr,
+            self.uc.get_data().image_base,
+            std::panic::Location::caller(),
+        );
+        self.call_unrecorded(addr, conv, args)
+    }
+
+    /// [`Oracle::call`] for the harvest host's callbacks into the original,
+    /// noted as such by `FFX_ORACLE_COVERAGE` (`coverage`).
+    #[track_caller]
+    pub(crate) fn call_callback(&mut self, addr: u32, conv: Conv, args: &[u32]) -> Result<Ret> {
+        coverage::record_call(
+            coverage::Kind::Callback,
+            addr,
+            self.uc.get_data().image_base,
+            std::panic::Location::caller(),
+        );
+        self.call_unrecorded(addr, conv, args)
+    }
+
+    fn call_unrecorded(&mut self, addr: u32, conv: Conv, args: &[u32]) -> Result<Ret> {
         const SAVED: [(RegisterX86, &str, u64); 4] = [
             (RegisterX86::EBX, "EBX", 0x1111_1111),
             (RegisterX86::ESI, "ESI", 0x2222_2222),
