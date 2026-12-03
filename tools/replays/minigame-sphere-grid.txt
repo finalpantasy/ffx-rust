@@ -1,0 +1,73 @@
+# Sphere Grid parity on the player's save 88 (ffx_088: Thunder Plains agency
+# kami0100, map 263 = 0x107, scenario 1315; Rikku, Lulu, Wakka; 64 Power,
+# 79 Mana, 80 Speed and 11 Ability Spheres). Same keys as menu-grid.txt
+# (which needs the developer's save slot 5): main menu, Sphere Grid, Use, Power
+# Sphere on the node under the cursor, a second one on the next node, Move one
+# node, leave, Aeons, Formation, back to the field. The trace holds the party
+# records (S.Lv, AP, stats), the item inventory (the spheres), the sphere
+# grid's save block (g_SaveAbilityMap, activated nodes and positions) and the
+# menu mask. Needs FFX_SAVES_FROM to hold a copy of the player's saves (never
+# committed; docs/harness.md, "Sandbox settings"). Shots minigame-sphere-grid-<n>.bmp.
+load direct 88 kami0100 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 1500
+wait 37
+trace 0x0113205c:0xa68 0x0113095c:0xe0 0x01130b5c:0x70 0x0112ec7c:0x1320 0x011307e8:0x14 0x018408ec:4
+press triangle 8 60
+press circle 4 90
+press circle 4 60
+shot $OUT\minigame-sphere-grid-1.bmp
+press circle 4 60
+press down 4 30
+press circle 4 60
+press circle 4 60
+shot $OUT\minigame-sphere-grid-2.bmp
+press circle 4 60
+shot $OUT\minigame-sphere-grid-3.bmp
+wait 60
+press circle 4 60
+press circle 4 60
+press right 4 30
+press circle 4 60
+press circle 4 60
+wait 60
+press circle 4 60
+press up 4 30
+press circle 4 60
+press right 4 30
+press circle 4 60
+shot $OUT\minigame-sphere-grid-4.bmp
+press circle 4 90
+shot $OUT\minigame-sphere-grid-5.bmp
+press cross 4 60
+shot $OUT\minigame-sphere-grid-6.bmp
+press circle 4 90
+press up 4 15
+press up 4 15
+press up 4 15
+press up 4 15
+press up 4 15
+press circle 4 60
+press circle 4 60
+shot $OUT\minigame-sphere-grid-7.bmp
+press cross 4 40
+press right 4 15
+press circle 4 60
+press down 4 15
+press circle 4 60
+shot $OUT\minigame-sphere-grid-8.bmp
+press cross 4 40
+press cross 4 40
+press cross 4 40
+press cross 4 40
+press down 4 15
+press circle 4 60
+press circle 4 40
+press down 4 15
+press circle 4 60
+press cross 4 40
+press cross 4 40
+press cross 4 60
+wait 60
+shot $OUT\minigame-sphere-grid-9.bmp
