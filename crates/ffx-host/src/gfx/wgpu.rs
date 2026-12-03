@@ -4205,6 +4205,33 @@ impl Wgpu {
         false
     }
 
+    /// With `FFX_HOST_SWF_TRACE`, a line of the process's private bytes and
+    /// this device's memory every 5 seconds (the map-change soak's
+    /// diagnostic, beside the stage's own lines).
+    fn trace_memory(&mut self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        if !*ON.get_or_init(|| std::env::var_os("FFX_HOST_SWF_TRACE").is_some()) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.is_some_and(|t| now.duration_since(t).as_secs() < 5) {
+            return;
+        }
+        *last = Some(now);
+        let Some(dev) = self.dev.as_ref() else { return };
+        let a = dev.device.generate_allocator_report();
+        crate::log::note(&format!(
+            "gfx-trace: private {} MB, wgpu used {} MB reserved {} MB, {} objects, presents {}",
+            crate::perf::private_mb(),
+            a.as_ref().map_or(0, |a| a.total_allocated_bytes >> 20),
+            a.as_ref().map_or(0, |a| a.total_reserved_bytes >> 20),
+            self.objects.len(),
+            self.epoch,
+        ));
+    }
+
     /// Shows the back buffer on the window and returns the blit submission.
     fn show(&mut self) -> Option<w::SubmissionIndex> {
         if run_overdue(&self.run) {
@@ -5018,6 +5045,7 @@ impl Backend for Wgpu {
             let _span = crate::perf::span(crate::perf::Kind::GfxPoll);
             let _ = dev.device.poll(w::PollType::Poll);
         }
+        self.trace_memory();
         S_OK
     }
 

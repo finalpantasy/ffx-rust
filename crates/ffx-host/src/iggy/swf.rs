@@ -45,10 +45,13 @@ pub type Image = std::sync::Arc<(u32, u32, Vec<u8>)>;
 /// frames or another process's keep it busy): the same picture is not
 /// read back again. Every request but a draw can change what a movie
 /// shows (a tick, a call, an event, a new size), so each one drops the
-/// player's image.
+/// player's image: into `stale`, where the next draw takes its bytes (a
+/// full-screen image is 33 MB at 4K) if the game has let go of it by then.
 #[derive(Default)]
 struct Drawn {
     images: HashMap<u32, Image>,
+    /// Each player's dropped image, until its next draw or its destroy.
+    stale: HashMap<u32, Image>,
     /// Each player's display size and last mouse position: the game sets
     /// the size and moves the mouse at every frame, to what they already
     /// are.
@@ -57,27 +60,45 @@ struct Drawn {
 }
 
 impl Drawn {
+    /// Drops the player's image, keeping it as the next draw's spare bytes.
+    fn drop_image(&mut self, p: u32) {
+        if let Some(image) = self.images.remove(&p) {
+            self.stale.insert(p, image);
+        }
+    }
+
+    /// The bytes the player's next image is drawn into: its last image's, if
+    /// the game no longer holds it, else a new vector.
+    fn take_spare(&mut self, p: u32) -> Vec<u8> {
+        let stale = self.stale.remove(&p);
+        recycled(self.images.remove(&p).or(stale))
+    }
+
     /// What the request does to the players' images.
     fn after(&mut self, req: &Req) {
         match req {
             Req::Draw(..) => {}
             Req::Size(p, size) => {
                 if self.size.insert(*p, *size) != Some(*size) {
+                    // its bytes are for the old size (a 4K movie resized
+                    // small would keep 33 MB inside a small image): no spare
                     self.images.remove(p);
+                    self.stale.remove(p);
                 }
             }
             Req::Event(p, super::Event::Move { x, y }) => {
                 if self.mouse.insert(*p, (*x, *y)) != Some((*x, *y)) {
-                    self.images.remove(p);
+                    self.drop_image(*p);
                 }
             }
             Req::Create(p, ..) | Req::Destroy(p) => {
                 self.images.remove(p);
+                self.stale.remove(p);
                 self.size.remove(p);
                 self.mouse.remove(p);
             }
             Req::Event(p, _) | Req::Tick(p) | Req::Call(p, ..) => {
-                self.images.remove(p);
+                self.drop_image(*p);
             }
         }
     }
@@ -295,6 +316,23 @@ fn live(
     })
 }
 
+/// Whether `FFX_HOST_SWF_TRACE` is set: a line about the stage's players,
+/// its device's resources and the process's private bytes at each create,
+/// destroy and every 5 seconds of draws (the map-change soak's diagnostic,
+/// `docs/host.md`).
+fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FFX_HOST_SWF_TRACE").is_some())
+}
+
+/// The bytes of an image nobody else holds, to draw the next one into
+/// (cleared by the draw); nothing when the game still holds the image or
+/// there is none.
+fn recycled(old: Option<Image>) -> Vec<u8> {
+    old.and_then(|i| Image::try_unwrap(i).ok())
+        .map_or_else(Vec::new, |(_, _, bytes)| bytes)
+}
+
 /// Every player's Ruffle stage, one request at a time.
 struct Stages {
     gpu: Option<Gpu>,
@@ -313,6 +351,9 @@ impl Stages {
         match req {
             Req::Create(p, swf, size) => {
                 self.create(p, &swf, size);
+                if trace_on() {
+                    self.trace("create");
+                }
                 None
             }
             Req::Destroy(p) => {
@@ -321,6 +362,9 @@ impl Stages {
                     "iggy: stage {p:#x} gone: {} players",
                     self.players.len()
                 ));
+                if trace_on() {
+                    self.trace("destroy");
+                }
                 None
             }
             Req::Size(p, (w, h)) => {
@@ -370,6 +414,20 @@ impl Stages {
                     "swf_capture_us",
                     ffx_swf::stage::CAPTURE_US.swap(0, Relaxed),
                 );
+                if trace_on() {
+                    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+                    let due = LAST.lock().is_ok_and(|mut l| {
+                        let now = std::time::Instant::now();
+                        let due = l.is_none_or(|t| now.duration_since(t).as_secs() >= 5);
+                        if due {
+                            *l = Some(now);
+                        }
+                        due
+                    });
+                    if due {
+                        self.trace("5 s");
+                    }
+                }
                 if took > 20_000 {
                     // the 1st, 2nd, 4th, ... of them
                     static SLOW: std::sync::atomic::AtomicU64 =
@@ -386,6 +444,32 @@ impl Stages {
                 r
             }
         }
+    }
+
+    /// The trace line (`FFX_HOST_SWF_TRACE`): why, the process's private
+    /// MB, each player's display size, kept image and spare bytes (`kept+spare`,
+    /// in K), the device's report.
+    fn trace(&self, why: &str) {
+        let mut players: Vec<_> = self
+            .players
+            .iter()
+            .map(|(p, s)| {
+                let (w, h) = s.size();
+                let kept = self.drawn.images.get(p).map_or(0, |i| i.2.len() >> 10);
+                let spare = self.drawn.stale.get(p).map_or(0, |i| i.2.capacity() >> 10);
+                format!("{p:#x}={w}x{h}/{kept}K+{spare}K")
+            })
+            .collect();
+        players.sort();
+        let gpu = self.gpu.as_ref().map(ffx_swf::stage::Gpu::report);
+        crate::log::note(&format!(
+            "iggy-trace: {why}: private {} MB, {} players [{}], kept {}, ruffle {}",
+            crate::perf::private_mb(),
+            self.players.len(),
+            players.join(" "),
+            self.drawn.images.len(),
+            gpu.unwrap_or_default(),
+        ));
     }
 
     fn draw(&mut self, p: u32, out: Option<std::path::PathBuf>) -> Option<Image> {
@@ -405,7 +489,14 @@ impl Stages {
                 Err(e) => crate::log::note(&format!("iggy: no image of {p:#x}: {e}")),
             }
         }
-        match s.capture_premultiplied() {
+        // the player's last image, if nobody else holds it, gives its bytes
+        // to this one (a full-screen image is 33 MB at 4K, and a new vector
+        // that size costs 3 ms of page faults a draw)
+        let spare = self.drawn.take_spare(p);
+        if spare.capacity() > 0 {
+            crate::perf::tally("swf_draw_recycled", 1);
+        }
+        match s.capture_premultiplied_into(spare) {
             Ok(img) => {
                 let image = Image::new(img);
                 self.drawn.images.insert(p, Image::clone(&image));
@@ -551,7 +642,7 @@ fn vector_aa_on() -> bool {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{Drawn, Image, Req, render_for, vector_aa_on_in};
+    use super::{Drawn, Image, Req, recycled, render_for, vector_aa_on_in};
 
     #[test]
     fn a_players_image_is_kept_until_a_request_changes_the_player() {
@@ -595,6 +686,55 @@ mod tests {
         assert_eq!(d.size.get(&7), Some(&(2, 2)));
         d.after(&Req::Destroy(7));
         assert!(!d.size.contains_key(&7) && !d.mouse.contains_key(&7));
+    }
+
+    #[test]
+    fn an_image_nobody_holds_gives_its_bytes_to_the_next_draw() {
+        let held = Image::new((2, 2, vec![7; 16]));
+        let spare = recycled(Some(Image::clone(&held)));
+        // the game still holds it: a new vector
+        assert_eq!(spare.capacity(), 0);
+        let alone = Image::new((2, 2, vec![7; 16]));
+        let spare = recycled(Some(alone));
+        assert!(spare.capacity() >= 16);
+        assert_eq!(recycled(None).capacity(), 0);
+    }
+
+    #[test]
+    fn a_tick_then_a_draw_draws_into_the_dropped_images_bytes() {
+        let mut d = Drawn::default();
+        let bytes = vec![7u8; 4096];
+        let ptr = bytes.as_ptr();
+        d.images.insert(7, Image::new((32, 32, bytes)));
+        d.images.insert(8, Image::new((1, 1, vec![1; 4])));
+        // the game's request sequence: a tick drops the image, a draw follows
+        d.after(&Req::Tick(7));
+        assert!(!d.images.contains_key(&7));
+        let spare = d.take_spare(7);
+        assert_eq!(spare.as_ptr(), ptr, "the same allocation");
+        assert!(spare.capacity() >= 4096);
+        // the other player's image is not touched, and a spare is used once
+        assert!(d.images.contains_key(&8));
+        assert_eq!(d.take_spare(7).capacity(), 0);
+        // an image the game still holds gives nothing (a new vector), and a
+        // destroy forgets the spare
+        let held = Image::new((2, 2, vec![7; 16]));
+        d.images.insert(7, Image::clone(&held));
+        d.after(&Req::Call(7, "f".into(), vec![]));
+        assert_eq!(d.take_spare(7).capacity(), 0);
+        d.images.insert(7, Image::new((2, 2, vec![7; 16])));
+        d.after(&Req::Tick(7));
+        d.after(&Req::Destroy(7));
+        assert!(d.stale.is_empty() || !d.stale.contains_key(&7));
+        assert_eq!(d.take_spare(7).capacity(), 0);
+        // a new display size gives up the spare: its bytes are for the old one
+        d.after(&Req::Size(7, (32, 32)));
+        d.images.insert(7, Image::new((32, 32, vec![7; 4096])));
+        d.after(&Req::Tick(7));
+        assert!(d.stale.contains_key(&7));
+        d.after(&Req::Size(7, (8, 8)));
+        assert!(!d.stale.contains_key(&7));
+        assert_eq!(d.take_spare(7).capacity(), 0);
     }
 
     #[test]

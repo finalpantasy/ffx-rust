@@ -1729,6 +1729,47 @@ of it). A `create` in a steady frame costs the render thread the worker's
 whole backlog, so Iggy's composite keeps a texture for each image size
 instead of making one again at each draw.
 
+An `Update` of 1 MB or more (`BIG`; a 4K Flash image is 33 MB) goes in a
+slab of its own (`Msg::Big`), taken from a pool of big slabs the worker
+gives back (`async_big_updates` counts them). Only the slabs sent that way
+return to the pool; every other slab keeps the small spares' rule (kept up
+to 8 MB). The pool is emptied after 120 presents without a big update.
+Before, the `Update` grew the current slab to 33 MB, which the worker then
+dropped (slabs over 8 MB were not kept), so every new 4K image cost the
+render thread a new 33 MB vector and its page faults, besides the copy.
+What the pool holds: up to 2 or 3 slabs of 33 MB (the one being recorded,
+the one the worker runs, one coming back) for those 120 presents after the
+last 4K image.
+
+Why the worker was slower than the synchronous layer in a 4K menu, as far
+as it is measured (Esc menu of save 29, Vulkan, `--quiet`, the FPS unlock
+at 144, GPU under 25 % for 4 readings before each run, 4 s `frametime`
+window; Iggy, "A fixed way into a 4K menu"). Two causes were found by the
+frametime spans (the render thread about 9 ms a frame outside any span with
+the worker 30 % busy): the composite uploaded the kept image at every draw,
+and each new image made a new 33 MB slab. Both fixes are in one build, so
+the share of each is not measured. The build before the fixes
+(b69ea0c2e), worker on, 2 quiet runs: 83.7 and 77.8 fps (p99 19.1 and
+22.4 ms). The committed build, 2 quiet pairs, order alternated:
+
+| Run | order | sync fps (p99 ms) | worker fps (p99 ms) | worker's read-backs in 4 s |
+|---|---|---|---|---|
+| r2-1 | sync, then worker | 144.0 (17.2) | 144.1 (17.9) | 460 ms |
+| r2-2 | worker, then sync | 144.0 (16.1) | 144.0 (17.3) | 515 ms |
+
+Both reach the cap, so they show no headroom over the synchronous layer. An
+earlier build of the same code (before two lint-only edits) ran 4 pairs,
+sync first in pairs 1 to 3 and worker first in pair 4: 144.0 against 144.0,
+144.0, 105.9 and 85.1 fps (worker p99 18.9, 20.3, 81.6 and 77.4 ms; its
+read-backs 513, 578, 906 and 1635 ms in 4 s against 469 to 516 ms with the
+synchronous layer). In pairs 3 and 4 the GPU waits grew on both devices at
+once: a read-back 11 to 20 ms (Ruffle's device) and the worker's present up
+to 64 ms (the game's), 2 to 4 ms on average. The 2 later pairs did not show
+it. Whether that was the worker's present overlapping the stage's
+read-back (the synchronous layer never overlaps them) or another load on
+the GPU (another game, `smrpg.exe`, was on the machine for these runs) is
+not known, so the worker stays opt-in.
+
 Off unless `FFX_HOST_ASYNC_BACKEND=1` (opt-in, whatever the run). Never with another back end than wgpu, a gate capture
 (`FFX_HOST_GFX_CAPTURE`), a trace on file, a run that stops after some
 presents (the replays' and gates' way) or VR. The harness's lockstep keeps
@@ -2095,7 +2136,19 @@ thread):
   and those change nothing). In the soaks about half of the draws were
   kept (the h1 soak: 6631 kept, 5503 drawn; `swf_draw_kept` of the
   `frametime` tallies). `FFX_HOST_IGGY_OUT` draws
-  anew every time.
+  anew every time. The composite does not upload a kept image again: each
+  texture slot keeps a `Weak` of the image it holds (`gfx/composite.rs`,
+  `Objects::holds`; the `Weak` keeps the allocation, so no other image can
+  have its address), and a draw of the same image only draws the quad
+  (`composite_kept`). Before, every frame uploaded the image: at 4K a
+  33 MB `Update`, and with the render worker a 33 MB record copied into a
+  new slab on the render thread. The stage keeps one dropped image per
+  player (`Drawn::stale`) until that player's next draw or destroy, so its
+  bytes serve the next image: a 4K movie holds 33 MB past each tick, and a
+  player that is not drawn again holds them until it is destroyed. A new
+  display size gives the spare up (its bytes are for the old size, so a
+  movie resized small does not keep 33 MB inside a small image). The trace
+  line shows them as `kept+spare` in K.
 - **Where the time goes** (`frametime stop`): the asking thread's wait for
   the stage thread is a `wait` line per request kind (`swf_draw`,
   `swf_tick`, `swf_call`, `swf_event`, `swf_size`), and the stage's draws
@@ -2103,6 +2156,47 @@ thread):
   read-back, which waits for Ruffle's device: about 1 ms with the GPU free,
   30 to 110 ms when another process keeps it busy, the same with and
   without the render worker).
+- **A full-screen movie costs a 4K stage** (2026-12-03, the map-change
+  soak's collapse). The game sets each player's display size to the
+  window's: a menu movie (the save screen, the main menu) is a Ruffle stage
+  of 3840x2160 at 4K, against 150x150 for the compass. A frame of it is a
+  33 MB read-back and a 33 MB copy (`stage-bench saveload_jp 3840 2160 120`,
+  no game: tick 0.6 ms, render 0.2 ms, read-back 5.3 ms of which 3.6 ms the
+  copy into a fresh vector, whose 8,000 pages the OS zeroes on first
+  touch), and a menu with filters or masks holds about 640 MB of pooled
+  4K textures on Ruffle's device (the trace line, below: `used 95 MB`
+  with the title movie, 735 MB with the save screen). Both come and go with
+  the stage: 6 create, draw and drop cycles of one 4K stage leave the
+  device at 97 MB and the time per frame unchanged, and a run that never
+  opens a menu holds its private bytes within 1 % for the last 360 s of
+  an 8 minute soak. A menu's frame rate is the game's own 30 ticks a
+  second (the FPS unlock has nothing to redraw between ticks there) plus
+  repeated frames. The read-back draws into the previous image's bytes
+  when the game no longer holds it (`Stage::capture_premultiplied_into`;
+  `Drawn::take_spare` hands over the bytes of the image the last request
+  dropped, `swf_draw_recycled` counts the draws that got them): 5.5 to
+  3.4 ms a 4K frame in `stage-bench --reuse`, which bypasses the host. In
+  the host (the Esc menu, below; sync, `--quiet`, one run each) the stage's
+  read-backs took 876 ms of a 4 s window before (2fe8a24ba) and 479 ms
+  after (120 of 120 draws recycled), and the menu ran at 108.8 fps against
+  144.0 (the FPS unlock's cap).
+- **A fixed way into a 4K menu** (`tools/async-soak/run.sh TAG vulkan 0|1
+  PHASES 29`, the phases below): save 29 loaded from the title, settled,
+  then `key 01 4 10` (Esc: the PC menu, player
+  `0x13e15c50`, a 3840x2160 stage at 4K) and the windows `pace:10`,
+  `ft:4`, then Esc again and `pace:6` in the field: `--phases
+  cmd:key_01_4_10,cmd:wait_60,pace:10,ft:4,cmd:key_01_4_10,cmd:wait_60,pace:6`.
+  The menu's movie ticks 30 times a second and draws at every frame, so
+  about one draw in five is a new 4K image (120 of 576 in 4 s).
+- `FFX_HOST_SWF_TRACE=1` (with `FFX_HOST_NOTES=1`; feature `swf`): at each
+  stage create and destroy, and every 5 s of draws, a line
+  `iggy-trace: ... private N MB, K players [id=WxH/kept image K+spare K ...],
+  ruffle textures T views V buffers B ... used U MB reserved R MB [the six
+  biggest allocations]` (the stage device's resources and memory), and
+  every 5 s of presents `gfx-trace: private N MB, wgpu used U MB reserved R
+  MB` for the game's device. The counts and the allocator say whether a
+  stage leaks (they fell back to 3 textures and 18 MB at every destroy in
+  the soaks).
 - `FFX_HOST_IGGY_OUT=DIR` (passed through by `tools/run-game.sh --rust`)
   writes every 30th image of each player as a straight-alpha PNG.
 
