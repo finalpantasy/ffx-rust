@@ -475,7 +475,7 @@ fn link_shaders(
     };
     let g0 = group_layout(device, &vs, w::ShaderStages::VERTEX, dynamic);
     let g1 = group_layout(
-        &device,
+        device,
         ps.as_ref().unwrap_or(&empty),
         w::ShaderStages::FRAGMENT,
         dynamic,
@@ -5817,7 +5817,7 @@ mod tests {
         drop(g);
         if !has {
             eprintln!("SKIPPED (the adapter has no pipeline cache): no driver file expected");
-            assert!(files(&dir, "driver-").is_empty());
+            assert_eq!(files(&dir, "driver-").len(), 0);
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
@@ -5846,7 +5846,7 @@ mod tests {
         g.op(&Op::Draw(DrawKind::Plain, [4, 0, 0, 0, 0]));
         g.flush();
         // no 3 s have passed: nothing is on disk until the device goes
-        assert!(files(&dir, "warmup-").is_empty());
+        assert_eq!(files(&dir, "warmup-").len(), 0);
         let info = g.dev.as_ref().unwrap().adapter.get_info();
         g.open_caches(&info);
         assert_eq!(files(&dir, "warmup-").len(), 1, "saved before replacing");
@@ -5868,7 +5868,7 @@ mod tests {
         g.flush();
         drop(g);
         let all = files(&dir, "");
-        assert!(all.first().is_some(), "cache files written");
+        assert!(!all.is_empty(), "cache files written");
         for path in &all {
             let mut bytes = std::fs::read(path).unwrap();
             let n = bytes.len();

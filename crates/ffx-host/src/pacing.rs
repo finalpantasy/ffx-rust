@@ -62,7 +62,8 @@ impl Pacing {
         if let Some((path, timeline)) = timeline
             && let Err(e) = std::fs::write(path, timeline)
         {
-            report.push_str(&format!(" dump_failed {path}: {e}"));
+            use std::fmt::Write as _;
+            let _ = write!(report, " dump_failed {path}: {e}");
         }
         Ok(report)
     }
