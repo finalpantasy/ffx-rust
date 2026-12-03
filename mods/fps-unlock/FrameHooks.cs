@@ -271,6 +271,14 @@ internal sealed unsafe partial class FrameHooks {
                     ClearSnaps();
                 }
             }
+            // The morph manager's slots the mod wrote get their own bits back, and the tracks go.
+            try {
+                ReleaseUv();
+            }
+            catch {
+                _uvSaved.Clear();
+                _uvTracks.Clear();
+            }
             call.Next();
             return;
         }
@@ -312,13 +320,16 @@ internal sealed unsafe partial class FrameHooks {
             Fail("the map objects (put back)", ex);
         }
         if (_frame.Kind == FrameKind.Tick) _uvTick++;
+        _uvMulti = _frame.Kind == FrameKind.Tick && _frame.Plan.Ticks > 1;
         _inFrame = true;
+        if (_smoothSide is not null) SmoothTables("start");
         long start = Stopwatch.GetTimestamp();
         try {
             call.Next();
         }
         finally {
             try {
+                if (_smoothSide is not null && !Failed) SmoothTables("end");
                 if (!Failed) PlaceObjects(s);
                 if (!Failed) PlaceUv(s);
             }

@@ -856,6 +856,12 @@ impl FrameHash {
     #[must_use]
     pub fn from_env() -> Option<Self> {
         let path = std::env::var_os("FFX_HOST_GFX_FRAMEHASH").filter(|v| !v.is_empty())?;
+        Self::create(Path::new(&path))
+    }
+
+    /// A hash file at `path`.
+    #[must_use]
+    pub fn create(path: &Path) -> Option<Self> {
         let mut out = BufWriter::new(std::fs::File::create(path).ok()?);
         writeln!(out, "present	ms	hash	diff_pixels").ok()?;
         Some(Self {
@@ -876,11 +882,9 @@ impl FrameHash {
             hash ^= hash >> 29;
         }
         let diff = if self.prev.len() == bgra.len() {
-            self.prev
-                .chunks_exact(4)
-                .zip(bgra.chunks_exact(4))
-                .filter(|(a, b)| a != b)
-                .count()
+            let (old, _) = self.prev.as_chunks::<4>();
+            let (new, _) = bgra.as_chunks::<4>();
+            old.iter().zip(new).filter(|(a, b)| a != b).count()
         } else {
             bgra.len() / 4
         };
@@ -1100,6 +1104,37 @@ mod tests {
         .unwrap();
         assert_eq!(replayed.0, direct.0);
         assert_eq!(r.presents, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_hash_counts_the_pixels_that_changed() {
+        let dir = std::env::temp_dir().join(format!("ffx-framehash-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frames.tsv");
+        let mut h = FrameHash::create(&path).unwrap();
+        let mut a = vec![0u8; 4 * 100];
+        h.record(&a);
+        h.record(&a);
+        a[4 * 7] = 9;
+        a[4 * 8 + 3] = 1;
+        h.record(&a);
+        // a picture of another size counts every pixel
+        h.record(&a[..4 * 50]);
+        drop(h);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<Vec<&str>> = text
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect())
+            .collect();
+        assert_eq!(rows.len(), 4);
+        let diff: Vec<&str> = rows.iter().map(|r| r[3]).collect();
+        assert_eq!(diff, ["100", "0", "2", "50"]);
+        // the same picture hashes the same, a changed one does not
+        assert_eq!(rows[0][2], rows[1][2]);
+        assert_ne!(rows[1][2], rows[2][2]);
+        assert_eq!(rows[3][0], "4");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

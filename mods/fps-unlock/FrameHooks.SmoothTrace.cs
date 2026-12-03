@@ -58,6 +58,34 @@ internal sealed unsafe partial class FrameHooks {
         }
     }
 
+    /// <summary>
+    ///     The morph manager's slots as the game left them (<c>phase</c> "start": after the mod put its own writes back, before the
+    ///     game's update; "end": after the update, before the mod's placing): a hash of every weight and UV slot's bits and their
+    ///     count, written to the side file on tick frames. The game's own state is the same in two runs when these lines are.
+    /// </summary>
+    private void SmoothTables(string phase) {
+        if (_smoothSide is null || _smoothFrames >= 6000 || !OnGameThread || !_inFrame || _frame.Kind != FrameKind.Tick) return;
+        uint mm = Game.Read<uint>(MorphManagerGlobal);
+        if (mm == 0) return;
+        ulong h = 0xcbf29ce484222325;
+        int slots = 0;
+        for (uint table = 0; table < 4; table++) {
+            uint head = mm + table * 8, stride = table == 3 ? 16u : 8u;
+            uint count = Game.Read<uint>(head) & 0x7fffffff;
+            if (count > 1_000_000) continue;
+            for (uint i = 0; i < count; i++) {
+                uint entry = Game.Read<uint>(head + 4) + stride * i;
+                if (Game.Read<uint>(entry) == 0) continue;
+                for (uint k = 4; k < stride && k < 12; k += 4) {
+                    h = (h ^ Game.Read<uint>(entry + k)) * 0x100000001b3;
+                    h ^= h >> 29;
+                    slots++;
+                }
+            }
+        }
+        _smoothSide.WriteLine(FormattableString.Invariant($"{_smoothFrames}	{_frame.Kind}	tab	{phase}	{h:x16}	{slots}"));
+    }
+
     private static StreamWriter? OpenSmooth() {
         string? path = Environment.GetEnvironmentVariable("YUTA_FPS_UNLOCK_SMOOTH_TRACE");
         if (string.IsNullOrEmpty(path)) return null;
@@ -91,7 +119,35 @@ internal sealed unsafe partial class FrameHooks {
         }
     }
 
+    /// <summary>
+    ///     What the game's morph update is about to read, on every drawn frame (after the mod's placing): the sum of the weights
+    ///     (<c>slots</c> line, <c>a</c>) and of the UV scrolls' x and y (<c>b</c>, as x + 3 y). A surface the manager has no entry
+    ///     for shows nothing of the game's <c>graphicSetMaterialUV</c> calls.
+    /// </summary>
+    private void SmoothSlots() {
+        if (_smoothSide is null || _smoothFrames >= 6000) return;
+        uint mm = Game.Read<uint>(MorphManagerGlobal);
+        double weights = 0, scrolls = 0;
+        int entries = 0;
+        if (mm != 0) {
+            for (uint table = 0; table < 4; table++) {
+                uint head = mm + table * 8, stride = table == 3 ? 16u : 8u;
+                uint count = Game.Read<uint>(head) & 0x7fffffff;
+                if (count > 1_000_000) continue;
+                for (uint i = 0; i < count; i++) {
+                    uint entry = Game.Read<uint>(head + 4) + stride * i;
+                    if (Game.Read<uint>(entry) == 0) continue;
+                    entries++;
+                    if (table == 3) scrolls += Game.Read<float>(entry + 4) + 3.0 * Game.Read<float>(entry + 8);
+                    else weights += Game.Read<float>(entry + 4);
+                }
+            }
+        }
+        _smoothSide.WriteLine(FormattableString.Invariant($"{_smoothFrames}	{_frame.Kind}	slots	{entries}	{weights:0.000000}	{scrolls:0.000000}"));
+    }
+
     private void SmoothLine() {
+        SmoothSlots();
         var sb = new StringBuilder();
         CultureInfo c = CultureInfo.InvariantCulture;
         System.Numerics.Matrix4x4 cam = Ffx.CameraMatrix;

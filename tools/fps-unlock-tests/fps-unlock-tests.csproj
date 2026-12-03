@@ -17,5 +17,6 @@
     <Compile Include="../../mods/fps-unlock/TickPlan.cs" Link="TickPlan.cs" />
     <Compile Include="../../mods/fps-unlock/SceneClock.cs" Link="SceneClock.cs" />
     <Compile Include="../../mods/fps-unlock/EffectReplay.cs" Link="EffectReplay.cs" />
+    <Compile Include="../../mods/fps-unlock/UvSlide.cs" Link="UvSlide.cs" />
   </ItemGroup>
 </Project>

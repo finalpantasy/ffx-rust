@@ -47,6 +47,7 @@ def windows_iter(wins):
 
 
 MORPH = {}
+SLOTS = {}  # frame -> (entries, weight sum, UV scroll sum) of the morph manager's tables as the update will read them
 
 
 def load_morph(path):
@@ -57,6 +58,8 @@ def load_morph(path):
         c = line.split("	")
         if len(c) > 4 and c[2] == "morph":
             MORPH[int(c[0])] = MORPH.get(int(c[0]), 0.0) + float(c[4])
+        elif len(c) > 5 and c[2] == "slots":
+            SLOTS[int(c[0])] = (int(c[3]), float(c[4]), float(c[5]))
 
 
 def table(rows, name):
@@ -74,6 +77,10 @@ def table(rows, name):
     streams = {"camera": [f(r, 9, 10, 11, 12, 13) for r in rows], "uv.drawn": [f(r, 17) for r in rows]}
     if MORPH and all(int(r[0]) in MORPH or int(r[0]) < 6000 for r in rows) and int(rows[-1][0]) < 6000:
         streams["morph.sum"] = [(MORPH.get(int(r[0]), 0.0),) for r in rows]
+    if SLOTS and all(int(r[0]) in SLOTS for r in rows):
+        streams["slots.weights"] = [(SLOTS[int(r[0])][1],) for r in rows]
+        streams["slots.uvscroll"] = [(SLOTS[int(r[0])][2],) for r in rows]
+        out.append(f"  morph manager entries in the tables: {max(SLOTS[int(r[0])][0] for r in rows)}")
     nchr = max((int(r[18]) for r in rows), default=0)
     for k in range(min(nchr, 8)):
         base = 19 + 7 * k
@@ -81,7 +88,7 @@ def table(rows, name):
             streams[f"chr{k}.root"] = [f(r, base + 1, base + 2, base + 3, base + 4) for r in rows]
             streams[f"chr{k}.bones"] = [f(r, base + 5, base + 6) for r in rows]
     for s, v in streams.items():
-        fr, a = advance(v, wins, 1e-6 if s in ("uv.drawn", "morph.sum") else EPS)
+        fr, a = advance(v, wins, 1e-6 if s in ("uv.drawn", "morph.sum", "slots.weights", "slots.uvscroll") else EPS)
         if fr:
             out.append(f"  {s:12s} moving frames {fr:6d}  advanced {a:6d}  {100 * a / fr:5.1f}%")
     return chr(10).join(out)
