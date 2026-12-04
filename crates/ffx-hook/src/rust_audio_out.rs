@@ -165,6 +165,28 @@ fn run() -> Result<(), String> {
     // A full mixer queue cannot cover a missed WASAPI wake. Give this thread
     // the Windows audio scheduling class so it can refill the device on time.
     let _scheduling = AudioScheduling::register();
+    // Prime the negotiated WASAPI buffer before Start. These silent frames
+    // do not consume the game's queue or count as mixed audio/underruns.
+    let preroll_frames = size as usize;
+    let preroll_bytes = preroll_frames
+        .checked_mul(format.get_blockalign() as usize)
+        .filter(|&bytes| bytes != 0)
+        .ok_or("audio preroll: invalid buffer size")?;
+    let mut preroll = Vec::new();
+    preroll
+        .try_reserve_exact(preroll_bytes)
+        .map_err(|e| format!("audio preroll: cannot allocate buffer: {e}"))?;
+    preroll.resize(preroll_bytes, 0u8);
+    render
+        .write_to_device(
+            preroll_frames,
+            &preroll,
+            Some(wasapi::BufferFlags {
+                silent: true,
+                ..wasapi::BufferFlags::none()
+            }),
+        )
+        .map_err(e)?;
     client.start_stream().map_err(e)?;
     let mut playing = false;
     let mut report = Instant::now();
