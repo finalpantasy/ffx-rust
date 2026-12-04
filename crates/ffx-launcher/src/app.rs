@@ -596,23 +596,144 @@ impl Launcher {
     }
 
     fn input(&mut self, ctx: &egui::Context) {
-        let (pos, clicked) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_click()));
-        let mut entered = false;
-        for (i, e) in self.layout.entries.iter().enumerate() {
-            let inside = pos.is_some_and(|p| to_rect(e.rect).contains(p));
-            if inside && !self.hovered[i] {
-                entered = true;
-            }
-            self.hovered[i] = inside;
-        }
+        let (entered, action) = menu_pointer(ctx, &self.layout.entries, &mut self.hovered);
         if entered {
             self.play(|s| s.moved.clone());
         }
-        if clicked && let Some(i) = self.hovered.iter().position(|&h| h) {
+        if let Some(action) = action {
             self.play(|s| s.confirm.clone());
-            let action = self.layout.entries[i].action;
             self.act(action, ctx);
         }
+    }
+}
+
+fn menu_pointer(
+    ctx: &egui::Context,
+    entries: &[menu::Entry],
+    hovered: &mut [bool],
+) -> (bool, Option<Action>) {
+    let (hover_pos, click_pos) = ctx.input(|i| {
+        let mut releases = i.events.iter().filter_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                ..
+            } if i.pointer.button_clicked(*button) => Some(*pos),
+            _ => None,
+        });
+        // A button can have more than one release in a frame. In that case
+        // egui only tells us that at least one of them was a click.
+        let click_pos = releases.next().filter(|_| releases.next().is_none());
+        (i.pointer.hover_pos(), click_pos)
+    });
+    let mut entered = false;
+    for (i, entry) in entries.iter().enumerate() {
+        let inside = hover_pos.is_some_and(|p| to_rect(entry.rect).contains(p));
+        entered |= inside && !hovered[i];
+        hovered[i] = inside;
+    }
+    let action = click_pos.and_then(|pos| {
+        entries
+            .iter()
+            .find(|entry| to_rect(entry.rect).contains(pos))
+            .map(|entry| entry.action)
+    });
+    (entered, action)
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn play_dispatches_on_release_when_pointer_gone() {
+        let layout = fallback_layout();
+        let ctx = egui::Context::default();
+        let mut hovered = vec![false; layout.entries.len()];
+        let mut dispatch = |events, time| {
+            let mut result = (false, None);
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| result = menu_pointer(ui.ctx(), &layout.entries, &mut hovered),
+            );
+            result
+        };
+        let play = to_rect(layout.entries[0].rect).center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Hovering alone is not an activation.
+        assert_eq!(
+            dispatch(vec![egui::Event::PointerMoved(play)], 0.0),
+            (true, None)
+        );
+        assert_eq!(dispatch(vec![button(play, true)], 0.02), (false, None));
+        assert_eq!(
+            dispatch(vec![button(play, false), egui::Event::PointerGone], 0.04),
+            (false, Some(Action::Ffx))
+        );
+        assert_eq!(dispatch(vec![], 0.06), (false, None));
+
+        let outside = Pos2::new(580.0, 350.0);
+        assert_eq!(
+            dispatch(
+                vec![egui::Event::PointerMoved(outside), button(outside, true)],
+                0.08
+            ),
+            (false, None)
+        );
+        assert_eq!(dispatch(vec![button(outside, false)], 0.1), (false, None));
+
+        // Real Windows delivery can batch all five events in one frame.
+        let start = play - egui::vec2(1.0, 0.0);
+        assert_eq!(
+            dispatch(
+                vec![
+                    egui::Event::PointerMoved(start),
+                    button(start, true),
+                    egui::Event::PointerMoved(play),
+                    button(play, false),
+                    egui::Event::PointerGone,
+                ],
+                0.12
+            ),
+            (false, Some(Action::Ffx))
+        );
+        // A later move into Play cannot turn an outside release into Play.
+        assert_eq!(
+            dispatch(
+                vec![
+                    egui::Event::PointerMoved(outside),
+                    button(outside, true),
+                    button(outside, false),
+                    egui::Event::PointerMoved(play),
+                    egui::Event::PointerGone,
+                ],
+                0.14
+            ),
+            (false, None)
+        );
+        // Losing the pointer during a press cannot activate Play.
+        assert_eq!(
+            dispatch(
+                vec![
+                    egui::Event::PointerMoved(play),
+                    button(play, true),
+                    egui::Event::PointerGone,
+                ],
+                0.16
+            ),
+            (false, None)
+        );
     }
 }
 
