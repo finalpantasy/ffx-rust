@@ -305,6 +305,13 @@ impl Mem<'_> {
     }
 }
 
+/// Only the map and the state of play ([`World`]): a few reads, cheap
+/// enough for every update (the host's play log, `ffx-host`'s `playlog`).
+#[must_use]
+pub fn read_world(mem: &dyn Reader) -> World {
+    world(&Mem(mem))
+}
+
 /// The snapshot now: `update` and `game_time` are the host's (the clock's
 /// updates run and its time), the rest is read from the game.
 #[must_use]

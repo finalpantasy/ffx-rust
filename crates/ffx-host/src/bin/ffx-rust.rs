@@ -306,6 +306,8 @@ fn run() -> ExitCode {
         private.extend(opts.documents.clone().map(|d| (d, "<documents>")));
         ffx_host::hardstop::arm(&dirs, &private);
     }
+    // the play log's header (build, system, game files): a tester's log
+    ffx_host::playlog::header(&game, &std::env::args().skip(1).collect::<Vec<_>>());
     // the game fixes (docs/fixes.md): on in a player's run whatever mods
     // run; off in the harness and replays unless FFX_FIXES says
     ffx_host::fixes::load(&mod_roots, settings.as_deref(), player_run);

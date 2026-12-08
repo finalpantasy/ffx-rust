@@ -74,6 +74,7 @@ mod pacing;
 pub mod perf;
 pub mod platform;
 pub mod player;
+pub mod playlog;
 pub mod ports;
 pub mod replay;
 pub mod report;

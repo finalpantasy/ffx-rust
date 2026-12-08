@@ -19,7 +19,7 @@
 mod read;
 pub mod schema;
 
-pub use read::{LANGUAGE_UNKNOWN, Reader, read};
+pub use read::{LANGUAGE_UNKNOWN, Reader, read, read_world};
 pub use schema::{ApiStruct, ApiType, Field, StructSchema, Ty};
 
 /// The API's version: a frontend checks it before it decodes a snapshot.
