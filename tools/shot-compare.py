@@ -77,6 +77,10 @@ MASKS = {
     "event-agency-4.bmp": [(1200, 640, 1280, 720)],
     "event-agency-5.bmp": [(1200, 640, 1280, 720)],
     "event-agency-6.bmp": [(1200, 640, 1280, 720)],
+    # and on the blitzball pitch at the Blitzoff (minigame-blitzball 3: 342
+    # pixels in x 1228..1262, y 663..701 against ffx-rust on 2026-12-08, the
+    # two original runs the same that time)
+    "minigame-blitzball-3.bmp": [(1200, 640, 1280, 720)],
     "event-agency-7.bmp": [(1200, 640, 1280, 720)],
     # and on Besaid beach (903 pixels, its other running frame, in a Rust
     # run; the two recordings agreed) and in the agency (49 pixels between
