@@ -3021,7 +3021,11 @@ battle's end and its rewards.
 | `cheat kill [enemies\|party\|<actor>]` | in battle: HP 0, then `MsDamageCheckDeath(i, j, 0, 0)` (`0x0078c740`) with the first living actor of the other side as `i` |
 | `cheat onehit` | in battle: every living monster (`0x14..0x1c`) at 1 HP |
 | `cheat hp <enemies\|party\|actor> <n\|full>` | in battle the actors' `+0x5d0`; out of battle (party only) the records' HP in `g_SaveData` (`+0x55cc + 0x94 k + 0x1c`) |
-| `cheat status` | map, entrance, battle phase, the two cheat words, battlers' HP |
+| `cheat pos <x> <y> <z>` | the player's worker there: `AtelSetPos3d(w, x, y, z, 1)` (`0x00870b20`), `w` = `AtelGetBasicWork(ctrl work 0 +0xa)`, ctrl work 0 current for the calls; refused in battle |
+| `cheat give items\|gil\|members\|aeons\|abilities\|stats` | the developers' own fills, still in FFX.exe: `MsDebugFullItem` (every item 99), `MsDebugFullGill`, `MsDebugFullMember`, `MsDebugFullSummon`, `MsDebugFullCommand` (the booster's all abilities), `0x00784b00` (every record 99999 HP, 9999 MP) |
+| `cheat gil <n>` | `MsSetGIL(n)` (`0x00785c20`) |
+| `cheat apx100\|gilx100 [on\|off]` | the battle's debug bytes `0x0112a912` / `0x0112a913`: `MsGetItem` multiplies a monster's AP / gil by 100 |
+| `cheat status` | map, entrance, position, gil, battle phase, the two cheat words, battlers' HP |
 
 `kill` runs at a frame boundary, outside any action; a monster killed while
 its own action plays may leave that action's motion running. Proof:
@@ -3071,7 +3075,11 @@ only developer save 51.
 - GAP blitzball: devsave 24 (map 72, story 427, pre-match cutscene) and
   devsave 28 (map 72, story 518, locker room) reach the building, not the
   match; one original survey stayed in the locker room through 48 Circle
-  presses. No replay.
+  presses. No replay. Shortcut: `cheat warp 347 0` (map 347 is
+  `bltz0200`, the blitzball pitch) loads the match map in the next update;
+  Remiem's save sphere jumps there too (lmyt0000 worker 27, "Play
+  blitzball"). Headless proof 12-07: `TK:Init Scene:347`, then
+  `event/obj/bl/bltz0200/bltz0200.ebp`; the match's menus not yet driven.
 - GAP Remiem race: developer save 84 starts in Remiem Temple (map 290,
   scenario 2400) beside the blue orb, on foot; in two Rust probes Circle
   beside the orb changed nothing on the shots. No replay.

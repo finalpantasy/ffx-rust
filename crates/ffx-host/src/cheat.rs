@@ -16,6 +16,10 @@
 //! | `cheat kill enemies\|party\|<actor>` | in battle: HP 0, then the game's `MsDamageCheckDeath(i, j, 0, 0)` (`0x0078c740`): the KO, kill counts, drops and the battle's end as for a hit |
 //! | `cheat onehit` | in battle: every monster's HP to 1 |
 //! | `cheat hp enemies\|party\|<actor> <n\|full>` | in battle the actors' HP; out of battle (`party` only) the party records' HP in `g_SaveData` |
+//! | `cheat pos <x> <y> <z>` | the player's worker to that point (`AtelSetPos3d(w, x, y, z, 1)`, `0x00870b20`, the worker `AtelGetBasicWork(ctrl 0 +0xa)`), control taken as for a warp |
+//! | `cheat give items\|gil\|members\|aeons\|abilities\|stats` | the developers' own fills: `MsDebugFullItem` (every item, 99), `MsDebugFullGill`, `MsDebugFullMember`, `MsDebugFullSummon`, `MsDebugFullCommand` (the PC booster's all abilities), `0x00784b00` (every record 99999 HP, 9999 MP) |
+//! | `cheat gil <n>` | `MsSetGIL(n)` (`0x00785c20`) |
+//! | `cheat apx100 on\|off`, `cheat gilx100 on\|off` | the battle's debug bytes `g_BtlDebugApX100` / `g_BtlDebugGilX100`: a monster's AP or gil times 100 |
 //! | `cheat status` | the map, the battle phase, the cheats' words and the battlers' HP |
 //!
 //! [`Cheat::parse`] is pure and tested; [`run`] is the impure edge, called
@@ -50,6 +54,27 @@ const A_HP: u32 = 0x5d0;
 const A_MAX_HP: u32 = 0x594;
 const A_IN_BATTLE: u32 = 0xdc8;
 const A_DEAD: u32 = 0xdcc;
+/// `g_SaveData_PlayerPos`: the player's position, copied every update.
+const PLAYER_POS: u32 = 0x00cc_b9a8;
+/// `g_ScriptContext` and ctrl work 0 (`+0xa` the player's worker).
+const SCRIPT_CONTEXT: u32 = 0x0132_6b28;
+const CTRL_WORK0: u32 = 0x0132_5ba0;
+const ATEL_GET_BASIC_WORK: u32 = 0x0086_a830;
+const ATEL_SET_POS_3D: u32 = 0x0087_0b20;
+/// The developers' fills (cdecl, no arguments).
+const DEBUG_FULL_ITEM: u32 = 0x0078_49d0;
+const DEBUG_FULL_GILL: u32 = 0x0078_49c0;
+const DEBUG_FULL_MEMBER: u32 = 0x0078_4ac0;
+const DEBUG_FULL_SUMMON: u32 = 0x0078_4b60;
+const DEBUG_FULL_COMMAND: u32 = 0x0078_48b0;
+const DEBUG_FULL_STATS: u32 = 0x0078_4b00;
+/// `MsSetGIL(n)`.
+const MS_SET_GIL: u32 = 0x0078_5c20;
+/// `g_SaveGil`.
+const SAVE_GIL: u32 = SAVE_DATA + 0x3d48;
+/// `g_BtlDebugApX100`, `g_BtlDebugGilX100` (`u8`).
+const DEBUG_AP_X100: u32 = 0x0112_a912;
+const DEBUG_GIL_X100: u32 = 0x0112_a913;
 /// `MsDamageCheckDeath(i, j, no_reward, flags)`.
 const DAMAGE_CHECK_DEATH: u32 = 0x0078_c740;
 
@@ -92,8 +117,48 @@ pub enum Hp {
     Value(u32),
 }
 
+/// What `cheat give` fills, and the developers' function that does it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Give {
+    Items,
+    Gil,
+    Members,
+    Aeons,
+    Abilities,
+    Stats,
+}
+
+impl Give {
+    fn parse(w: &str) -> Result<Self, String> {
+        Ok(match w {
+            "items" => Self::Items,
+            "gil" => Self::Gil,
+            "members" | "party" => Self::Members,
+            "aeons" | "summons" => Self::Aeons,
+            "abilities" | "commands" => Self::Abilities,
+            "stats" => Self::Stats,
+            w => {
+                return Err(format!(
+                    "give {w}: items, gil, members, aeons, abilities or stats"
+                ));
+            }
+        })
+    }
+
+    fn address(self) -> u32 {
+        match self {
+            Self::Items => DEBUG_FULL_ITEM,
+            Self::Gil => DEBUG_FULL_GILL,
+            Self::Members => DEBUG_FULL_MEMBER,
+            Self::Aeons => DEBUG_FULL_SUMMON,
+            Self::Abilities => DEBUG_FULL_COMMAND,
+            Self::Stats => DEBUG_FULL_STATS,
+        }
+    }
+}
+
 /// One parsed `cheat` command.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cheat {
     Warp {
         map: u16,
@@ -109,6 +174,11 @@ pub enum Cheat {
     Kill(Side),
     OneHit,
     SetHp(Side, Hp),
+    Pos([f32; 3]),
+    Give(Give),
+    Gil(u32),
+    ApX100(bool),
+    GilX100(bool),
     Status,
 }
 
@@ -170,9 +240,20 @@ impl Cheat {
                 };
                 Ok(Self::SetHp(side, hp))
             }
+            Some("pos") => {
+                let f = |i: usize| -> Result<f32, String> {
+                    let w = arg(i)?;
+                    w.parse::<f32>().map_err(|e| format!("{w}: {e}"))
+                };
+                Ok(Self::Pos([f(1)?, f(2)?, f(3)?]))
+            }
+            Some("give") => Give::parse(arg(1)?).map(Self::Give),
+            Some("gil") => Ok(Self::Gil(parse_num(arg(1)?)?)),
+            Some("apx100") => on_off(words.get(1)).map(Self::ApX100),
+            Some("gilx100") => on_off(words.get(1)).map(Self::GilX100),
             Some("status") | None => Ok(Self::Status),
             Some(w) => Err(format!(
-                "cheat {w}: warp, battle, encounters, god, kill, onehit, hp or status"
+                "cheat {w}: warp, pos, battle, encounters, god, kill, onehit, hp, give, gil, apx100, gilx100 or status"
             )),
         }
     }
@@ -211,6 +292,7 @@ fn need_battle(e: &Exec, what: &str) -> Result<Vec<(u8, u32)>, String> {
 /// # Errors
 /// When the cheat does not apply now (a warp in battle, a kill outside
 /// one), or a call into the game fails.
+#[allow(clippy::too_many_lines)] // one arm per cheat
 pub fn run(e: &mut Exec, cheat: &Cheat) -> Result<String, String> {
     match *cheat {
         Cheat::Warp { map, entrance } => {
@@ -303,6 +385,49 @@ pub fn run(e: &mut Exec, cheat: &Cheat) -> Result<String, String> {
             }
             Ok(format!("hp (records): {set:?}"))
         }
+        Cheat::Pos(at) => {
+            crate::harness::refuse_in_battle(e)?;
+            let top: u16 = e.mem().read(CTRL_WORK0 + 0xa);
+            if top == 0xffff {
+                return Err("pos: no player worker".into());
+            }
+            // as a warp: ctrl work 0 current, holding the control
+            let old: u32 = e.mem().read(SCRIPT_CONTEXT);
+            e.mem().write(SCRIPT_CONTEXT, CTRL_WORK0);
+            let called = e
+                .call_cdecl(ATEL_GET_BASIC_WORK, &[u32::from(top)])
+                .and_then(|w| {
+                    e.call_cdecl(
+                        ATEL_SET_POS_3D,
+                        &[w, at[0].to_bits(), at[1].to_bits(), at[2].to_bits(), 1],
+                    )
+                    .map(|_| w)
+                });
+            e.mem().write(SCRIPT_CONTEXT, old);
+            let w = called.map_err(|err| err.to_string())?;
+            Ok(format!("pos: worker {top} ({w:#x}) to {at:?}"))
+        }
+        Cheat::Give(g) => {
+            e.call_cdecl(g.address(), &[])
+                .map_err(|err| err.to_string())?;
+            Ok(format!(
+                "give {g:?}: gil now {}",
+                e.mem().read::<u32>(SAVE_GIL)
+            ))
+        }
+        Cheat::Gil(n) => {
+            e.call_cdecl(MS_SET_GIL, &[n])
+                .map_err(|err| err.to_string())?;
+            Ok(format!("gil {}", e.mem().read::<u32>(SAVE_GIL)))
+        }
+        Cheat::ApX100(on) => {
+            e.mem().write(DEBUG_AP_X100, u8::from(on));
+            Ok(format!("apx100 {on}"))
+        }
+        Cheat::GilX100(on) => {
+            e.mem().write(DEBUG_GIL_X100, u8::from(on));
+            Ok(format!("gilx100 {on}"))
+        }
         Cheat::Status => {
             let mem = e.mem();
             let hps: Vec<(u8, i32)> = battlers(e)
@@ -310,9 +435,13 @@ pub fn run(e: &mut Exec, cheat: &Cheat) -> Result<String, String> {
                 .map(|(i, a)| (i, mem.read::<i32>(a + A_HP)))
                 .collect();
             Ok(format!(
-                "map {} entrance {} battle {} encounters {} god {} battlers {hps:?}",
+                "map {} entrance {} pos ({:.1}, {:.1}, {:.1}) gil {} battle {} encounters {} god {} battlers {hps:?}",
                 mem.read::<u16>(SAVE_DATA),
                 mem.read::<u8>(SAVE_DATA + 0xc),
+                mem.read::<f32>(PLAYER_POS),
+                mem.read::<f32>(PLAYER_POS + 4),
+                mem.read::<f32>(PLAYER_POS + 8),
+                mem.read::<u32>(SAVE_GIL),
                 mem.read::<i8>(BTL_STATUS),
                 mem.read::<u32>(ENCOUNT_MODE),
                 mem.read::<u32>(CHEAT_POWERUP),
@@ -367,6 +496,15 @@ mod tests {
             Ok(Cheat::SetHp(Side::Enemies, Hp::Value(1)))
         );
         assert_eq!(p("status"), Ok(Cheat::Status));
+        assert_eq!(
+            p("pos 493.2 -31.6 333.9"),
+            Ok(Cheat::Pos([493.2, -31.6, 333.9]))
+        );
+        assert_eq!(p("give items"), Ok(Cheat::Give(Give::Items)));
+        assert_eq!(p("give summons"), Ok(Cheat::Give(Give::Aeons)));
+        assert_eq!(p("gil 0x100"), Ok(Cheat::Gil(256)));
+        assert_eq!(p("apx100"), Ok(Cheat::ApX100(true)));
+        assert_eq!(p("gilx100 off"), Ok(Cheat::GilX100(false)));
         assert_eq!(p(""), Ok(Cheat::Status));
     }
 
@@ -378,6 +516,8 @@ mod tests {
         assert!(p("kill 0x1f").is_err());
         assert!(p("hp party").is_err());
         assert!(p("fly").is_err());
+        assert!(p("pos 1 2").is_err());
+        assert!(p("give love").is_err());
     }
 
     #[test]
