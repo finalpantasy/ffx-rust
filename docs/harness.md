@@ -3077,14 +3077,28 @@ only developer save 51.
   Rikku's active ones can take a Power Sphere), not a port bug. Loading
   slot 88 directly (`load direct 88`) did not boot the original in three
   earlier tries; the cause was not established.
-- GAP blitzball: devsave 24 (map 72, story 427, pre-match cutscene) and
-  devsave 28 (map 72, story 518, locker room) reach the building, not the
-  match; one original survey stayed in the locker room through 48 Circle
-  presses. No replay. Shortcut: `cheat warp 347 0` (map 347 is
-  `bltz0200`, the blitzball pitch) loads the match map in the next update;
-  Remiem's save sphere jumps there too (lmyt0000 worker 27, "Play
-  blitzball"). Headless proof 12-07: `TK:Init Scene:347`, then
-  `event/obj/bl/bltz0200/bltz0200.ebp`; the match's menus not yet driven.
+- `tools/replays/minigame-blitzball.txt`: a league match against the
+  Guado Glories on save slot 29 (Mi'ihen Highroad; on the extra list only
+  where `FFX_SAVES_FROM` holds `ffx_029`). The story path does not reach
+  a match: devsave 24 (map 72, story 427, pre-match cutscene) and devsave
+  28 (map 72, story 518, locker room) stop in the building, and one
+  original survey stayed in the locker room through 48 Circle presses. So
+  the replay jumps with `cheat warp 347 0` (map 347 is `bltz0200`, the
+  pitch; Remiem's save sphere jumps there too, lmyt0000 worker 27, "Play
+  blitzball"). The menu path, found by screenshot probes on the original:
+  ten Circles (League, the round-1 match, Assign Positions for six
+  players, "Proceed? Yes"); Set Techs opens with the cursor on Tidus, and
+  Up wraps it to Done; Set Mark the same way (Up, Circle); one Circle
+  answers the Positions "Proceed?"; the Blitzoff follows. The first half
+  then runs by itself until the clock stops at 00:47 on a Breakthrough
+  menu (Botta holds the ball); the replay answers No Break. Result
+  (2026-12-08, two originals and ffx-rust): trace events the same (3
+  ranges), 5 of 5 shots 0 pixels apart. The chocobo icon at the bottom
+  right of the Blitzoff shot (3) is masked as on event-agency's maps
+  (342 pixels against ffx-rust before the mask, the two originals the
+  same). ffx-rust's shots keep the back buffer's alpha (the original
+  writes 255); `tools/shot-compare.py` compares RGB only, so a viewer
+  that shows alpha paints ffx-rust's shots washed out.
 - GAP Remiem race: developer save 84 starts in Remiem Temple (map 290,
   scenario 2400) beside the blue orb, on foot; in two Rust probes Circle
   beside the orb changed nothing on the shots. No replay.

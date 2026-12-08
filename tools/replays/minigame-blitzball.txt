@@ -1,0 +1,61 @@
+# Blitzball, league round 1 against the Guado Glories, on save slot 29
+# (Mi'ihen Highroad, map 18) through the developer warp: `cheat warp 347 0`
+# (map 347 is bltz0200, the pitch; docs/harness.md, "Developer cheats").
+# Menu path found by screenshot probes on the original (12-07): ten Circles
+# go League -> the round-1 match -> Assign Positions (six players) and
+# answer the "Proceed?" prompt with Yes; Set Techs follows with the cursor
+# on Tidus, Up wraps it to Done; Circle opens Set Mark, Up -> Done and
+# Circle leave it; the Positions "Proceed? Yes" prompt takes one Circle,
+# then the Blitzoff. The first half runs by itself until the game stops
+# the clock at 00:47 on a Breakthrough menu (Botta holds the ball,
+# "No Break" under the cursor); the replay answers No Break once.
+# Traced: the map words, ctrl work 0, the battle word 0x0112a8e0.
+# Shots minigame-blitzball-<n>.bmp: 1 Set Techs with the cursor on Done,
+# 2 the Positions "Proceed?" prompt, 3 the Blitzoff, 4 the Breakthrough
+# menu, 5 300 frames after No Break.
+load direct 29 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+trace 0x0112ca90:16 0x01325d94:4 0x0112a8e0:4
+cheat warp 347 0
+waitfor 0x0112ca90:2 5b01 ffff 600
+wait 240
+press circle 4 60
+wait 60
+press circle 4 60
+wait 60
+press circle 4 60
+wait 60
+press circle 4 60
+wait 60
+press circle 4 60
+wait 60
+press circle 4 60
+wait 60
+press circle 4 60
+wait 60
+press circle 4 60
+wait 60
+press circle 4 60
+wait 60
+press circle 4 60
+wait 120
+press up 4 30
+wait 30
+shot $OUT\minigame-blitzball-1.bmp
+press circle 4 60
+wait 120
+press up 4 30
+wait 30
+press circle 4 60
+wait 120
+shot $OUT\minigame-blitzball-2.bmp
+press circle 4 60
+wait 240
+shot $OUT\minigame-blitzball-3.bmp
+wait 2400
+shot $OUT\minigame-blitzball-4.bmp
+press circle 4 60
+wait 300
+shot $OUT\minigame-blitzball-5.bmp

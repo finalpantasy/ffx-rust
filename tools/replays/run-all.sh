@@ -153,6 +153,9 @@ if [ -n "$extra" ]; then
     # is on the list only where FFX_SAVES_FROM holds that copy (the save is never committed)
     replays+=(minigame-lightning)
     [ -f "${FFX_SAVES_FROM:-/nonexistent}/FINAL FANTASY X/ffx_005" ] && replays+=(sphere-grid-save88)
+    # blitzball through the developer warp on save slot 29 (Mi'ihen Highroad), on the list
+    # only where FFX_SAVES_FROM holds that slot (docs/harness.md, "Minigame coverage")
+    [ -f "${FFX_SAVES_FROM:-/nonexistent}/FINAL FANTASY X/ffx_029" ] && replays+=(minigame-blitzball)
     eye=(iggy-menus iggy-hud iggy-lang-kr iggy-lang-ch)  # Flash fades follow the wall clock: 21,746 px in one of three original runs
     # Tidus's idle pose in the battle started from inside Luca's cut scene: 1,090 px
     # in one of three original runs (docs/harness.md, devsave-22-luca)
