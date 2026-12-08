@@ -615,7 +615,7 @@ fn block_imports_and_direct_calls_together_match_the_generic_path() {
         sum(&Args {
             ecx: 0,
             edx: 0,
-            stack: words.to_vec(),
+            stack: words.to_vec().into(),
             slots: 0,
         })
         .eax

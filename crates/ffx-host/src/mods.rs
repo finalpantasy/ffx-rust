@@ -662,7 +662,7 @@ fn cd_file_size(e: &mut Exec, args: &Args, next: Next) -> Ret {
     let number = args.stack.first().copied().unwrap_or(0);
     let size = FILES.get().filter(|i| !i.is_empty()).and_then(|index| {
         let name_args = Args {
-            stack: vec![number],
+            stack: vec![number].into(),
             ..Args::default()
         };
         let name = e.call(CD_FILE_NAME, Conv::Cdecl, &name_args).ok()?.eax;

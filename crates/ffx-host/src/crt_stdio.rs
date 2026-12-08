@@ -498,7 +498,7 @@ fn freopen(e: &mut Exec, args: &Args) -> Ret {
     let fresh = open(
         e,
         &Args {
-            stack: vec![a(args, 0), a(args, 1)],
+            stack: vec![a(args, 0), a(args, 1)].into(),
             ..args.clone()
         },
         false,

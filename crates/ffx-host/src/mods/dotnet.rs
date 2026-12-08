@@ -308,7 +308,7 @@ extern "C" fn api_next(frame: *mut CallFrame) {
     let args = Args {
         ecx: f.ecx,
         edx: f.edx,
-        stack,
+        stack: stack.into(),
         slots: 0,
     };
     // SAFETY: the executor `run_hook` was called with, suspended in the
@@ -600,7 +600,7 @@ pub fn run_hook(e: &mut Exec, id: u32, args: &Args, next: Next) -> Ret {
         .table
         .get(next.addr(e))
         .map_or(Conv::Cdecl, |entry| entry.conv);
-    let mut stack = args.stack.clone();
+    let mut stack = args.stack.to_vec();
     let words = u32::try_from(stack.len()).unwrap_or(u32::MAX);
     let addr = next.addr(e);
     let exec: *mut Exec = e;

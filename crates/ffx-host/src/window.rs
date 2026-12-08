@@ -265,7 +265,7 @@ fn call_game(e: &mut Exec, proc_: u32, mut m: [u32; 4]) -> u32 {
         m[3] = (height << 16) | width;
     }
     let args = Args {
-        stack: m.to_vec(),
+        stack: m.to_vec().into(),
         ..Args::default()
     };
     e.call(proc_, Conv::Stdcall, &args).map_or(0, |r| r.eax)

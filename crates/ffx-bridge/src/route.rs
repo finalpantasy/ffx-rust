@@ -18,7 +18,7 @@
 
 #[cfg(not(target_pointer_width = "32"))]
 use crate::Value;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicU64;
 #[cfg(not(target_pointer_width = "32"))]
@@ -81,11 +81,156 @@ pub struct Args {
     /// `edx`.
     pub edx: u32,
     /// The stack words, lowest address first.
-    pub stack: Vec<u32>,
+    pub stack: Words,
     /// The game address of the first stack word (a port whose original
     /// writes its own argument slots writes them there); 0 when the
     /// caller is Rust.
     pub slots: u32,
+}
+
+/// The stack words of an [`Args`]: a slice that reads as `[u32]`, either
+/// owned (from a `Vec`) or lent by the caller of a call ([`Words::lent`]),
+/// which is every call a port makes into the router: the words stay where
+/// the caller has them (a copy into a pooled `Vec` at every call was a
+/// `memcpy` and two thread-local borrows).
+pub struct Words {
+    ptr: *const u32,
+    len: usize,
+    /// The words' storage when they are owned (empty when lent).
+    // (the storage: `ptr` points into it)
+    owned: Vec<u32>,
+}
+
+// SAFETY: a `Words` is a shared slice of `u32` (read-only); lending is
+// `Words::lent`'s promise.
+unsafe impl Send for Words {}
+// SAFETY: as `Send`.
+unsafe impl Sync for Words {}
+
+impl Words {
+    /// `words` as they are, without a copy.
+    ///
+    /// # Safety
+    /// `words` outlives every use of the result and of the [`Args`] that
+    /// holds it. The caller keeps the `Args` itself (it is lent to the
+    /// callee as `&Args`, which cannot move it out); a `clone` is an owned
+    /// copy, and so safe to keep.
+    #[must_use]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // two stores
+    pub unsafe fn lent(words: &[u32]) -> Self {
+        Self {
+            ptr: words.as_ptr(),
+            len: words.len(),
+            owned: Vec::new(),
+        }
+    }
+}
+
+impl Default for Words {
+    /// No words (an empty slice still has a non-null pointer).
+    #[inline]
+    fn default() -> Self {
+        Vec::new().into()
+    }
+}
+
+impl From<Vec<u32>> for Words {
+    #[inline]
+    fn from(owned: Vec<u32>) -> Self {
+        Self {
+            ptr: owned.as_ptr(),
+            len: owned.len(),
+            owned,
+        }
+    }
+}
+
+impl FromIterator<u32> for Words {
+    fn from_iter<I: IntoIterator<Item = u32>>(words: I) -> Self {
+        words.into_iter().collect::<Vec<u32>>().into()
+    }
+}
+
+impl From<&[u32]> for Words {
+    fn from(words: &[u32]) -> Self {
+        words.to_vec().into()
+    }
+}
+
+impl<const N: usize> From<[u32; N]> for Words {
+    fn from(words: [u32; N]) -> Self {
+        Vec::from(words).into()
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a pointer and a length
+    fn deref(&self) -> &[u32] {
+        // SAFETY: `ptr` and `len` are a slice that is alive: the owned
+        // storage (its heap block does not move with `self`) or the
+        // caller's, by `Words::lent`'s promise.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for Words {
+    /// Writing to lent words copies them first: the lender's slice is never
+    /// written.
+    fn deref_mut(&mut self) -> &mut [u32] {
+        if !std::ptr::eq(self.ptr, self.owned.as_ptr()) || self.len != self.owned.len() {
+            *self = self.to_vec().into();
+        }
+        self.ptr = self.owned.as_mut_ptr();
+        &mut self.owned
+    }
+}
+
+impl Clone for Words {
+    /// An owned copy, also of lent words.
+    fn clone(&self) -> Self {
+        self.to_vec().into()
+    }
+}
+
+impl std::fmt::Debug for Words {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl PartialEq for Words {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialEq<Vec<u32>> for Words {
+    fn eq(&self, other: &Vec<u32>) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialEq<[u32]> for Words {
+    fn eq(&self, other: &[u32]) -> bool {
+        **self == *other
+    }
+}
+
+impl<const N: usize> PartialEq<[u32; N]> for Words {
+    fn eq(&self, other: &[u32; N]) -> bool {
+        **self == *other
+    }
+}
+
+impl<'a> IntoIterator for &'a Words {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 impl Args {
@@ -536,42 +681,21 @@ pub fn call(addr: u32, conv: Conv, ecx: u32, edx: u32, stack: &[u32], float: Flo
     if let Some(raw) = unsafe { &mut *p.as_ptr() }.call_direct(addr, conv, ecx, edx, stack, float) {
         return raw;
     }
-    // (the words in a buffer kept from an earlier call: the `to_vec` here
-    // was an allocation and a release at every call a port makes)
-    let mut words = WORDS
-        .try_with(|w| w.borrow_mut().pop())
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    words.clear();
-    words.extend_from_slice(stack);
+    // (the words stay where the caller has them: a copy into a kept buffer
+    // here was a `memcpy` and two thread-local borrows at every call a port
+    // makes, and an allocation and a release before that)
     let args = Args {
         ecx,
         edx,
-        stack: words,
+        // SAFETY: `stack` outlives `args`, which lives in this frame and is
+        // only lent down as `&Args`.
+        stack: unsafe { Words::lent(stack) },
         slots: 0,
     };
     // SAFETY: as [`with`]: valid and unaliased while set, and this borrow
     // ends before the router's own frame resumes.
-    let raw = unsafe { &mut *p.as_ptr() }.call(addr, conv, &args, float);
-    let _ = WORDS.try_with(|w| {
-        let mut w = w.borrow_mut();
-        if w.len() < WORDS_KEPT {
-            w.push(args.stack);
-        }
-    });
-    raw
+    unsafe { &mut *p.as_ptr() }.call(addr, conv, &args, float)
 }
-
-thread_local! {
-    /// The word buffers [`call`] builds its [`Args`] in, kept between
-    /// calls: one for each nesting level that was in use (a call that
-    /// unwinds drops its own).
-    static WORDS: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// How many buffers [`WORDS`] keeps.
-const WORDS_KEPT: usize = 32;
 
 /// Calls the CRT intrinsic behind the import thunk at `addr` (`_CIsin`,
 /// `_CIpow`, ...) with `st` loaded on the x87 stack in order (`fld`, the
@@ -918,5 +1042,31 @@ mod tests {
             (0x30, Conv::Fastcall, 4, 9)
         );
         assert_eq!(args.stack, [1, 1]);
+    }
+
+    /// Lent words read as the slice they lend, a clone owns its own copy that
+    /// outlives the original, and owned words survive a move of the `Words`.
+    #[test]
+    fn lent_words_read_as_the_slice() {
+        let src = [7u32, 8, 9];
+        let kept;
+        {
+            let lent = unsafe { Words::lent(&src) };
+            assert_eq!(lent, src);
+            assert_eq!(lent.len(), 3);
+            assert_eq!(lent.first(), Some(&7));
+            kept = lent.clone();
+        }
+        assert_eq!(kept, [7, 8, 9]);
+        assert!(!std::ptr::eq(kept.as_ptr(), src.as_ptr()));
+        let moved = Box::new(Words::from(vec![1, 2, 3, 4]));
+        let again = *moved;
+        assert_eq!(again, vec![1, 2, 3, 4]);
+        assert!(Words::default().is_empty());
+        let src = [1u32, 2];
+        let mut written = unsafe { Words::lent(&src) };
+        written[0] = 9;
+        assert_eq!((written, src), (Words::from(vec![9, 2]), [1, 2]));
+        assert!(unsafe { Words::lent(&[]) }.is_empty());
     }
 }

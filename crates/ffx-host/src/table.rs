@@ -90,22 +90,58 @@ impl Hasher for AddrHasher {
 /// A map keyed by game address with [`AddrHasher`].
 pub type AddrMap<V> = HashMap<u32, V, BuildHasherDefault<AddrHasher>>;
 
-/// An entry of [`Table::index`]: the port and the dense number the
-/// address got when it was first registered (the executor's call
-/// counters are an array by it, [`PortHits`]).
+/// One slot of [`Table::hot`], the open-addressed index of the ports by
+/// address: 16 bytes, so a lookup reads one cache line, and a plain
+/// `ported!` port's function comes with it (the executor's common call
+/// needs nothing else of the entry).
 #[derive(Debug, Clone, Copy)]
-struct Slot {
-    entry: Entry,
+pub struct Hot {
+    addr: u32,
+    /// The address's dense number ([`PortHits`]); [`Hot::EMPTY`] for a free slot.
     id: u32,
+    /// The function, when the entry is a [`Port::Routed`] one.
+    routed: Option<fn(&Args) -> Ret>,
+}
+
+impl Hot {
+    const EMPTY: u32 = u32::MAX;
+    const FREE: Self = Self {
+        addr: 0,
+        id: Self::EMPTY,
+        routed: None,
+    };
+
+    /// The dense number of the address.
+    #[must_use]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The function, when the entry is a [`Port::Routed`] one.
+    #[must_use]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a field
+    pub fn routed(&self) -> Option<fn(&Args) -> Ret> {
+        self.routed
+    }
 }
 
 /// Every port by original address.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Table {
     entries: BTreeMap<u32, Entry>,
-    /// The same entries for [`Table::get`] (every call looks one up).
-    index: AddrMap<Slot>,
-    /// Every registered address by its dense number ([`Slot::id`]).
+    /// The entries by dense number (the number the address got when it
+    /// was first registered; the executor's call counters are an array by
+    /// it, [`PortHits`]), as [`Table::get`] answers them.
+    by_id: Vec<Entry>,
+    /// The index of [`Table::by_id`] by address, linear probing, at most
+    /// half full, a power of two long (every call looks one up; this
+    /// replaced a hash map whose 64-byte buckets held whole entries, 2 MB
+    /// for the 15,000 ports: past L2).
+    hot: Vec<Hot>,
+    /// Every registered address by its dense number.
     addrs: Vec<u32>,
     /// Ports that wrap their original: address → the original's first
     /// instructions (whole ones, position-independent), which the executor
@@ -133,14 +169,103 @@ impl Table {
     /// `entry` in the index at `addr`, under the number the address has
     /// (a new one on its first entry).
     fn set_slot(&mut self, addr: u32, entry: Entry) {
-        let next = u32::try_from(self.addrs.len()).unwrap_or(u32::MAX);
-        match self.index.entry(addr) {
-            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().entry = entry,
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(Slot { entry, id: next });
-                self.addrs.push(addr);
-            }
+        let routed = match entry.port {
+            Port::Routed(f) => Some(f),
+            _ => None,
+        };
+        if let Some(h) = self.find_mut(addr) {
+            h.routed = routed;
+            let id = h.id as usize;
+            self.by_id[id] = entry;
+            return;
         }
+        // (at most half full)
+        if (self.by_id.len() + 1) * 2 > self.hot.len() {
+            self.grow();
+        }
+        let id = u32::try_from(self.addrs.len()).unwrap_or(u32::MAX - 1);
+        let mask = self.hot.len() - 1;
+        let mut i = Self::home(addr, mask);
+        while self.hot[i].id != Hot::EMPTY {
+            i = (i + 1) & mask;
+        }
+        self.hot[i] = Hot { addr, id, routed };
+        self.by_id.push(entry);
+        self.addrs.push(addr);
+    }
+
+    /// Where `addr`'s probe starts: a multiplicative hash, whose high bits
+    /// spread the 16-byte-aligned addresses of functions.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // a multiply and a shift
+    fn home(addr: u32, mask: usize) -> usize {
+        {
+            let h = addr.wrapping_mul(0x9e37_79b1);
+            ((h ^ (h >> 15)) as usize) & mask
+        }
+    }
+
+    /// The slot of `addr`, when it has one.
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the lookup of every call
+    fn find(&self, addr: u32) -> Option<&Hot> {
+        let mask = self.hot.len().checked_sub(1)?;
+        let mut i = Self::home(addr, mask);
+        loop {
+            let h = &self.hot[i];
+            if h.id == Hot::EMPTY {
+                return None;
+            }
+            if h.addr == addr {
+                return Some(h);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn find_mut(&mut self, addr: u32) -> Option<&mut Hot> {
+        let mask = self.hot.len().checked_sub(1)?;
+        let mut i = Self::home(addr, mask);
+        loop {
+            let id = self.hot[i].id;
+            if id == Hot::EMPTY {
+                return None;
+            }
+            if self.hot[i].addr == addr {
+                return Some(&mut self.hot[i]);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// The index twice as long (at least 64 slots), every address placed again.
+    fn grow(&mut self) {
+        let len = (self.hot.len() * 2).max(64);
+        let mask = len - 1;
+        let mut hot = vec![Hot::FREE; len];
+        for h in self.hot.iter().filter(|h| h.id != Hot::EMPTY) {
+            let mut i = Self::home(h.addr, mask);
+            while hot[i].id != Hot::EMPTY {
+                i = (i + 1) & mask;
+            }
+            hot[i] = *h;
+        }
+        self.hot = hot;
+    }
+
+    /// The index slot of `addr`: its dense number and, for a plain
+    /// `ported!` port, its function. One 16-byte read.
+    #[must_use]
+    #[inline(always)]
+    #[allow(clippy::inline_always)] // the lookup of every call
+    pub fn hot(&self, addr: u32) -> Option<&Hot> {
+        self.find(addr)
+    }
+
+    /// The entry with dense number `id`.
+    #[must_use]
+    pub fn by_id(&self, id: u32) -> Option<&Entry> {
+        self.by_id.get(id as usize)
     }
 
     /// Registers `entry` at `addr` as a wrapper of the original there,
@@ -208,7 +333,7 @@ impl Table {
     #[must_use]
     #[inline]
     pub fn get(&self, addr: u32) -> Option<&Entry> {
-        self.index.get(&addr).map(|s| &s.entry)
+        self.find(addr).and_then(|h| self.by_id.get(h.id as usize))
     }
 
     /// The port at `addr` and the dense number of the address
@@ -216,7 +341,8 @@ impl Table {
     #[must_use]
     #[inline]
     pub fn get_numbered(&self, addr: u32) -> Option<(&Entry, u32)> {
-        self.index.get(&addr).map(|s| (&s.entry, s.id))
+        self.find(addr)
+            .and_then(|h| self.by_id.get(h.id as usize).map(|e| (e, h.id)))
     }
 
     /// The addresses by their dense numbers, for [`PortHits`].
@@ -469,6 +595,15 @@ mod tests {
             assert_eq!(t.get(addr).map(|e| (e.name, e.words)), want, "{addr:#x}");
             let numbered = t.get_numbered(addr);
             assert_eq!(numbered.map(|(e, _)| (e.name, e.words)), want, "{addr:#x}");
+            // the compact index agrees: the number, and the function only for a plain port
+            assert_eq!(
+                t.hot(addr).map(Hot::id),
+                numbered.map(|(_, id)| id),
+                "{addr:#x}"
+            );
+            if let (Some(h), Some((e, _))) = (t.hot(addr), numbered) {
+                assert_eq!(h.routed().is_some(), matches!(e.port, Port::Routed(_)));
+            }
             if let Some((_, id)) = numbered {
                 assert_eq!(ids.addrs[id as usize], addr);
                 assert_eq!(ids.ids.get(&addr), Some(&id));
@@ -477,6 +612,39 @@ mod tests {
         }
         assert_eq!(seen.len(), model.len());
         assert_eq!(ids.addrs.len(), model.len());
+    }
+
+    /// The index through several growths (15,000 ports, as the game's table),
+    /// addresses of both 16-byte and odd alignment, and addresses it lacks.
+    #[test]
+    fn the_hot_index_holds_a_full_table() {
+        let mut next = rng(0xdead_beef);
+        let mut t = Table::new();
+        let mut want = BTreeMap::new();
+        for _ in 0..15_000 {
+            let mut addr = 0x0040_1000 + (next() % 0x0050_0000);
+            if next() % 4 != 0 {
+                addr &= !0xf;
+            }
+            if want.contains_key(&addr) {
+                continue;
+            }
+            want.insert(addr, u32::try_from(want.len()).unwrap());
+            t.register(addr, entry("p", 1));
+        }
+        for (&addr, &id) in &want {
+            let h = t.hot(addr).expect("registered");
+            assert_eq!(h.id(), id);
+            assert!(h.routed().is_some());
+            assert_eq!(t.by_id(id).map(|e| e.words), Some(1));
+        }
+        for _ in 0..50_000 {
+            let addr = 0x0040_1000 + (next() % 0x0050_0000);
+            assert_eq!(t.hot(addr).map(Hot::id), want.get(&addr).copied());
+        }
+        // at most half full, so a probe ends
+        assert!(t.hot.len() >= want.len() * 2);
+        assert!(Table::new().hot(0x0040_1000).is_none());
     }
 
     /// The counts against the hash map they replaced: hits through the

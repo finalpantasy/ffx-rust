@@ -295,7 +295,7 @@ pub(crate) fn dll_export_words(
     words: Vec<u32>,
 ) -> Ret {
     let a = Args {
-        stack: words,
+        stack: words.into(),
         ..args.clone()
     };
     dll_export(e, dll, name, Conv::Cdecl, &a)
@@ -357,7 +357,7 @@ const QSORT_CUTOFF: u32 = 8;
 /// `comp(a, b)` (cdecl, game code): its `int` result.
 fn qsort_cmp(e: &mut Exec, comp: u32, x: u32, y: u32) -> Option<i32> {
     let args = Args {
-        stack: vec![x, y],
+        stack: vec![x, y].into(),
         ..Args::default()
     };
     e.call(comp, Conv::Cdecl, &args)

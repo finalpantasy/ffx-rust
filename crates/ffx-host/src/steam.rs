@@ -903,7 +903,7 @@ fn run_callbacks(e: &mut Exec, _: &Args) -> Ret {
         e.mem().write_bytes(buf, &d.data);
         let args = Args {
             ecx: d.object,
-            stack: vec![buf],
+            stack: vec![buf].into(),
             ..Args::default()
         };
         let r = e.call(d.run, Conv::Thiscall, &args);
@@ -1119,7 +1119,7 @@ mod tests {
     fn args(words: &[u32]) -> Args {
         Args {
             ecx: 0x5000,
-            stack: words.to_vec(),
+            stack: words.to_vec().into(),
             ..Args::default()
         }
     }

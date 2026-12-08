@@ -64,7 +64,7 @@ fn getline_on_a_stream_at_its_end_matches_the_dll() {
             e.mem().write_bytes(buffer, &[0x55; 100]);
             let args = ffx_host::table::Args {
                 ecx: cin,
-                stack: vec![buffer, 99, 0],
+                stack: vec![buffer, 99, 0].into(),
                 ..Default::default()
             };
             let r = e.call(at, ffx_host::table::Conv::Thiscall, &args).unwrap();
@@ -1109,7 +1109,7 @@ fn crt_str_numbers_and_classes_match_the_dll() {
                 f,
                 ffx_host::table::Conv::Cdecl,
                 &ffx_host::table::Args {
-                    stack: vec![n.cast_unsigned(), d.cast_unsigned()],
+                    stack: vec![n.cast_unsigned(), d.cast_unsigned()].into(),
                     ..Default::default()
                 },
                 ffx_bridge::route::Float::None,
@@ -1220,7 +1220,7 @@ fn crt_str_doubles_match_the_dll() {
             f,
             ffx_host::table::Conv::Cdecl,
             &ffx_host::table::Args {
-                stack: words,
+                stack: words.into(),
                 ..Default::default()
             },
             float,
@@ -1487,7 +1487,7 @@ fn crt_os_matches_the_dll() {
                 f,
                 ffx_host::table::Conv::Cdecl,
                 &ffx_host::table::Args {
-                    stack: vec![tm],
+                    stack: vec![tm].into(),
                     ..Default::default()
                 },
                 ffx_bridge::route::Float::None,
@@ -1602,7 +1602,7 @@ fn crt_cpp_accessors_match_the_dll() {
                 e.mem().write_bytes(buf, b"abcdefghijklmnop");
                 let args = ffx_host::table::Args {
                     ecx: sb,
-                    stack: words.clone(),
+                    stack: words.clone().into(),
                     ..Default::default()
                 };
                 let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1663,7 +1663,7 @@ fn crt_cpp_accessors_match_the_dll() {
                     ffx_host::table::Conv::Thiscall,
                     &ffx_host::table::Args {
                         ecx: ios,
-                        stack: words.clone(),
+                        stack: words.clone().into(),
                         ..Default::default()
                     },
                     ffx_bridge::route::Float::None,
@@ -1724,7 +1724,7 @@ fn cin_getline_without_the_dlls_matches_the_dll() {
             e.mem().write_bytes(buffer, &[0x55; 100]);
             let args = ffx_host::table::Args {
                 ecx: cin,
-                stack: vec![buffer, 99, 0],
+                stack: vec![buffer, 99, 0].into(),
                 ..Default::default()
             };
             let r = e.call(at, ffx_host::table::Conv::Thiscall, &args).unwrap();
@@ -1878,7 +1878,7 @@ fn strtod_and_atof_match_the_dll() {
                     f,
                     ffx_host::table::Conv::Cdecl,
                     &ffx_host::table::Args {
-                        stack: words,
+                        stack: words.into(),
                         ..Default::default()
                     },
                     Float::F64,

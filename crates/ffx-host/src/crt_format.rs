@@ -373,7 +373,7 @@ fn hand_on(e: &mut Exec, name: &str, args: &Args, approx: ImportFn) -> Ret {
         return approx(e, args);
     }
     let words: Vec<u32> = if args.slots == 0 {
-        args.stack.clone()
+        args.stack.to_vec()
     } else {
         let mem = e.mem();
         (0..32u32)

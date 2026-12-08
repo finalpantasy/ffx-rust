@@ -363,7 +363,7 @@ mod bench {
         let args = Args {
             ecx: 0,
             edx: 0,
-            stack: vec![1, 2],
+            stack: vec![1, 2].into(),
             slots: 0,
         };
         let v = best(&mut || {
@@ -583,7 +583,7 @@ mod diff {
             id,
             ecx: a.ecx,
             edx: a.edx,
-            stack: a.stack.clone(),
+            stack: a.stack.to_vec(),
         });
         sum(a) ^ id
     }
@@ -700,7 +700,7 @@ mod diff {
         }
         r ^= route::cdecl::<u32>(SLOTS, &[r, 2, 3]);
         r ^= route::cdecl::<u32>(PLAIN, &[r, 1]);
-        let kept = before == a.stack && read(a) == before;
+        let kept = a.stack == before && read(a) == before;
         log(Seen::Hook(SLOTS_NEST, u32::from(kept)));
         Ret::eax(r)
     }
@@ -757,7 +757,9 @@ mod diff {
     fn wrapper(e: &mut Exec, a: &Args) -> Ret {
         log(Seen::Hook(WRAPPED, a.slots.min(1)));
         let mut b = a.clone();
-        b.stack.push(0x77);
+        let mut words = b.stack.to_vec();
+        words.push(0x77);
+        b.stack = words.into();
         b.slots = 0;
         e.call_original(WRAPPED, Conv::Cdecl, &b)
             .unwrap_or(Ret::eax(0xbad))
@@ -1103,7 +1105,7 @@ mod diff {
         Args {
             ecx,
             edx,
-            stack,
+            stack: stack.into(),
             slots: 0,
         }
     }
@@ -1277,19 +1279,6 @@ mod diff {
             assert_eq!(kept, vec![1; depth as usize + 1], "depth {depth}");
             assert_eq!(state.esp, esp, "depth {depth}");
             assert_eq!(pair[0].esp().unwrap(), esp);
-            // the kept buffers: no more than the limit, and each its own
-            let spare = &pair[0].spare_words;
-            assert!(spare.len() <= super::super::SPARE_WORDS);
-            let mut at: Vec<*const u32> = spare
-                .iter()
-                .filter(|v| v.capacity() > 0)
-                .map(|v| v.as_ptr())
-                .collect();
-            let n = at.len();
-            at.sort_unstable();
-            at.dedup();
-            assert_eq!(at.len(), n, "depth {depth}: a buffer kept twice");
-            assert!(n > 0);
         }
         assert!(pair.iter().all(|e| e.stopped().is_none()));
     }
@@ -1346,7 +1335,6 @@ mod diff {
         let _ = same(&mut pair, "nested", |e| {
             e.call_cdecl(EXEC_PORT, &[3, 4]).map(Ret::eax)
         });
-        assert!(pair[0].spare_words.len() <= super::super::SPARE_WORDS);
         assert!(pair.iter().all(|e| e.stopped().is_none()));
     }
 
@@ -1407,7 +1395,7 @@ mod diff {
                 let a = Args {
                     ecx: 1,
                     edx: 2,
-                    stack: w.to_vec(),
+                    stack: w.to_vec().into(),
                     slots: at,
                 };
                 e.call(addr, Conv::Cdecl, &a)

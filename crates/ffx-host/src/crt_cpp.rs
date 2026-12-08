@@ -515,7 +515,7 @@ fn virtual_call(e: &mut Exec, this: u32, slot: u32, words: Vec<u32>) -> Ret {
     };
     let a = Args {
         ecx: this,
-        stack: words,
+        stack: words.into(),
         ..Args::default()
     };
     e.call(f, Conv::Thiscall, &a).unwrap_or(Ret::VOID)
@@ -700,7 +700,7 @@ fn xsputn(e: &mut Exec, args: &Args) -> Ret {
             e,
             &Args {
                 ecx: args.ecx,
-                stack: vec![u32::from(b[0])],
+                stack: vec![u32::from(b[0])].into(),
                 ..Args::default()
             },
         );

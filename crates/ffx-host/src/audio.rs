@@ -1753,7 +1753,7 @@ mod tests {
             mem.write(OUT, UNTOUCHED);
         }
         let args = Args {
-            stack: vec![group, NAME, 0, OUT],
+            stack: vec![group, NAME, 0, OUT].into(),
             ..Args::default()
         };
         let r = object_method(e, (KIND_GROUP << 8) | 8, &args);

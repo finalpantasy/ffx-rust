@@ -613,7 +613,7 @@ impl ffx_magic::Game for HostGame<'_> {
         let a = Args {
             ecx,
             edx: 0,
-            stack: args.to_vec(),
+            stack: args.to_vec().into(),
             slots: 0,
         };
         // thiscall sets ecx; a callee that pops nothing returns below the

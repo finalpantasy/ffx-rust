@@ -187,7 +187,7 @@ fn one_instruction_functions_match_unicorn() {
         assert_eq!(leaf::decode(&ported.mem(), addr), Some(want), "{addr:#x}");
         let args = ffx_host::table::Args {
             ecx: this,
-            stack: vec![7],
+            stack: vec![7].into(),
             ..Default::default()
         };
         let conv = ffx_host::table::Conv::Thiscall;
@@ -247,7 +247,7 @@ fn a_store_wrapper_calls_its_target_and_stores() {
     );
     let out = ported.alloc(8);
     let args = ffx_host::table::Args {
-        stack: vec![0x1234, out],
+        stack: vec![0x1234, out].into(),
         ..Default::default()
     };
     let calls = ported.stats.unicorn_calls;
@@ -293,7 +293,7 @@ fn the_64_bit_arithmetic_matches_the_originals() {
     let run = |e: &mut Exec, f: u32, x: u64, y: u64| {
         #[allow(clippy::cast_possible_truncation)]
         let args = Args {
-            stack: vec![x as u32, (x >> 32) as u32, y as u32, (y >> 32) as u32],
+            stack: vec![x as u32, (x >> 32) as u32, y as u32, (y >> 32) as u32].into(),
             ..Args::default()
         };
         let r = e.call(f, Conv::Stdcall, &args).unwrap();

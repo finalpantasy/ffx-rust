@@ -75,7 +75,7 @@ const IMAGE_BASE: u32 = 0x0040_0000;
 fn import(e: &mut Exec, slot: u32, conv: Conv, words: &[u32]) -> Option<Ret> {
     let f: u32 = e.mem().read(slot);
     let args = Args {
-        stack: words.to_vec(),
+        stack: words.to_vec().into(),
         ..Args::default()
     };
     e.call(f, conv, &args).ok()
@@ -188,7 +188,7 @@ fn run(e: &mut Exec, args: &Args) -> Option<Ret> {
     }
     let cmdline = command_line(e)?;
     let args = Args {
-        stack: vec![IMAGE_BASE, 0, cmdline, show],
+        stack: vec![IMAGE_BASE, 0, cmdline, show].into(),
         ..Args::default()
     };
     let r = e.call(GAME_MAIN, Conv::Stdcall, &args).ok()?.eax;
@@ -460,7 +460,7 @@ const NEWMODE: u32 = 0x0193_ed18;
 fn pre_cpp_init(e: &mut Exec, _: &Args) -> Ret {
     (|| {
         let args = Args {
-            stack: vec![RTC_TERMINATE],
+            stack: vec![RTC_TERMINATE].into(),
             ..Args::default()
         };
         e.call(ATEXIT_FN, Conv::Cdecl, &args).ok()?;
@@ -574,7 +574,7 @@ mod gm {
 
 fn cdecl(e: &mut Exec, f: u32, words: &[u32]) -> Option<Ret> {
     let args = Args {
-        stack: words.to_vec(),
+        stack: words.to_vec().into(),
         ..Args::default()
     };
     e.call(f, Conv::Cdecl, &args).ok()
@@ -583,7 +583,7 @@ fn cdecl(e: &mut Exec, f: u32, words: &[u32]) -> Option<Ret> {
 fn this(e: &mut Exec, f: u32, ecx: u32, words: &[u32]) -> Option<Ret> {
     let args = Args {
         ecx,
-        stack: words.to_vec(),
+        stack: words.to_vec().into(),
         ..Args::default()
     };
     e.call(f, Conv::Thiscall, &args).ok()

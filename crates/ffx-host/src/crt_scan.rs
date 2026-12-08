@@ -543,7 +543,7 @@ fn fscanf(e: &mut Exec, args: &Args) -> Ret {
     let format = units(&e.mem(), fmt, false);
     let text = crate::crt_stdio::read_line(e, f, 512);
     let mut probe = args.clone();
-    probe.stack = vec![f, fmt];
+    probe.stack = vec![f, fmt].into();
     let input = Input::Bytes(text.iter().map(|&b| u16::from(b)).collect());
     let n = scan(e, &input, &format, &probe, 2, false, false).unwrap_or(0);
     Ret::eax(n)

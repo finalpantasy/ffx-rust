@@ -858,6 +858,36 @@ wait of the main thread by what the other threads were doing meanwhile:
   (`swf::event`; the stage runs requests in order, so the movie sees the
   same sequence, and `Drawn::after` already kept the image for it).
 
+**Dispatch path after the compact index (2026-12-08, dispatch).**
+`Table` keeps a 16-byte open-addressed slot per port (`Hot`: address,
+dense number, the plain-routed port's function), so one lookup is one
+cache line instead of a 64-byte `Slot` bucket plus the port's `Entry`
+behind it; `route::call` lends the stack words to `Args` (`Words`, copied
+only if a port writes to them) instead of copying them into a pooled
+`Vec`. The spot sampler, the port counters, `halted`, unwinding and
+`FFX_HOST_WATCH` run as before. Same replay (`probe-sample`, belgemine,
+the field window of 916 updates and the battle window of 826), the old
+and the new release build run at the same time in two rounds (each build
+first once), the machine at 100 % CPU before and after each round, both
+builds BelowNormal. The wall-clock updates a second swung from 5 to 23
+between runs of the same build under that load, so it says nothing; CPU
+per update (main plus render thread) does:
+
+| window | old, two runs | new, two runs |
+|---|---|---|
+| field | 17.1, 16.1 ms | 16.3, 14.9 ms |
+| battle | 19.2, 18.6 ms | 18.2, 17.7 ms |
+
+About 5 % less CPU an update. In the main thread's samples `route::call`
+fell from 5.4-6.9 % to 0.9-2 %, but
+`Router::call` (9 % to 6-12 % of the samples, with the waits varying)
+and the dispatch functions together stayed at 31-36 % of the thread's
+running samples before and 31-34 % after: what is left in `Router::call`
+is the load of the port's slot (a cache miss, 16 bytes each, about 15,000
+ports), the dense counter store and the return from the port. A
+per-thread cache of the last ports hit, or a smaller table of the ports
+that actually run in a frame, is the next step.
+
 **Import counts** (2026-12-02, lane guestrender). `FFX_HOST_IMPORT_PROF=1`
 (or the harness's `importprof on`) counts every import call and, for the
 C runtime's block functions, the bytes they move, by import index

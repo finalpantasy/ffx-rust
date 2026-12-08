@@ -665,7 +665,7 @@ pub(crate) fn limiter(e: &mut Exec, ms: u32) {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // ms / 0.25 fits
         let ms = (f64::from(ms) / clock(e).speed()) as u32;
         let sleep = Args {
-            stack: vec![ms],
+            stack: vec![ms].into(),
             ..Args::default()
         };
         let t = Instant::now();
@@ -718,7 +718,7 @@ fn sleep_ms(e: &mut Exec, args: &Args) -> Ret {
         return Ret::eax(0);
     }
     let sleep = Args {
-        stack: vec![ms],
+        stack: vec![ms].into(),
         ..Args::default()
     };
     let t = Instant::now();

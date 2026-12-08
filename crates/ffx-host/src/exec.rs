@@ -1643,10 +1643,6 @@ pub struct Exec {
     /// shim's words on the game stack (the shim did not run): the error of
     /// the call that entered it ([`Exec::run_port_from_rust`]).
     slots_error: Option<Error>,
-    /// Word buffers kept from earlier [`Exec::on_game_stack`] calls, for
-    /// the copy of the arguments that carries `slots` (no allocation per
-    /// call).
-    spare_words: Vec<Vec<u32>>,
     /// Where the calls to addresses behind thunks went, once resolved
     /// ([`Exec::call_in`]): the same answer every time, as the table,
     /// the thunks and the import stubs are fixed once the run starts.
@@ -1766,7 +1762,6 @@ impl Exec {
             scratch: [0; 4],
             frames: Vec::new(),
             slots_error: None,
-            spare_words: Vec::new(),
             resolved: crate::table::AddrMap::default(),
             #[cfg(test)]
             reference: false,
@@ -2283,7 +2278,7 @@ impl Exec {
             let a = args.stack.first().copied().unwrap_or(0);
             let out = args.stack.get(1).copied().unwrap_or(0);
             let inner = Args {
-                stack: vec![a],
+                stack: vec![a].into(),
                 ..Args::default()
             };
             self.call(target, Conv::Cdecl, &inner).map(|r| {
@@ -2334,11 +2329,8 @@ impl Exec {
         if args.slots != 0 || !watch_list().is_empty() {
             return None;
         }
-        let (entry, id) = self.shared.table.get_numbered(addr)?;
-        let (port, name) = (entry.port, entry.name);
-        let Port::Routed(f) = port else {
-            return None;
-        };
+        let hot = self.shared.table.hot(addr)?;
+        let (f, id) = (hot.routed()?, hot.id());
         if self.halted() {
             return None;
         }
@@ -2350,7 +2342,7 @@ impl Exec {
         let frames = self.frames.len();
         let ret = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(args))) {
             Ok(ret) => ret,
-            Err(p) => self.routed_unwound(name, &*p, esp),
+            Err(p) => self.routed_unwound(self.port_name_by_id(id), &*p, esp),
         };
         if self.frames.len() > frames {
             self.frames.truncate(frames);
@@ -2369,6 +2361,13 @@ impl Exec {
             halted()
         }
         Some(ret)
+    }
+
+    /// The name of the port with dense number `id` (for a panic's report).
+    #[cold]
+    #[inline(never)]
+    fn port_name_by_id(&self, id: u32) -> &'static str {
+        self.shared.table.by_id(id).map_or("?", |e| e.name)
     }
 
     /// Where a call to `addr` (no port's address) goes: the address after
@@ -2545,23 +2544,15 @@ impl Exec {
         #[cfg(test)]
         if self.reference {
             return Args {
-                stack: words.to_vec(),
+                stack: words.to_vec().into(),
                 ..Args::default()
             };
         }
-        let mut stack = self.spare_words.pop().unwrap_or_default();
-        stack.clear();
-        stack.extend_from_slice(words);
         Args {
-            stack,
+            // SAFETY: `words` outlives the `Args`, which its callers only
+            // lend down as `&Args` and drop before they return.
+            stack: unsafe { ffx_bridge::route::Words::lent(words) },
             ..Args::default()
-        }
-    }
-
-    /// Keeps `args`' buffer for [`Exec::word_args`].
-    fn keep_words(&mut self, args: Args) {
-        if self.spare_words.len() < SPARE_WORDS {
-            self.spare_words.push(args.stack);
         }
     }
 
@@ -2573,7 +2564,6 @@ impl Exec {
     pub fn call_cdecl(&mut self, addr: u32, words: &[u32]) -> Result<u32> {
         let args = self.word_args(words);
         let ret = self.call(addr, Conv::Cdecl, &args);
-        self.keep_words(args);
         Ok(ret?.eax)
     }
 
@@ -2585,7 +2575,6 @@ impl Exec {
     pub fn call_stdcall(&mut self, addr: u32, words: &[u32]) -> Result<u32> {
         let args = self.word_args(words);
         let ret = self.call(addr, Conv::Stdcall, &args);
-        self.keep_words(args);
         Ok(ret?.eax)
     }
 
@@ -3095,19 +3084,14 @@ impl Exec {
         self.uc.reg_write(RegisterX86::ESP, u64::from(base - 4))?;
         // the arguments with `slots`, their words in a kept buffer (a
         // clone here was an allocation and a release at every call)
-        let mut stack = self.spare_words.pop().unwrap_or_default();
-        stack.clear();
-        stack.extend_from_slice(&args.stack);
         let on_stack = Args {
             ecx: args.ecx,
             edx: args.edx,
-            stack,
+            // SAFETY: `args` outlives `on_stack`, which only `run` borrows.
+            stack: unsafe { ffx_bridge::route::Words::lent(&args.stack) },
             slots: base,
         };
         let ret = run(self, &on_stack);
-        if self.spare_words.len() < SPARE_WORDS {
-            self.spare_words.push(on_stack.stack);
-        }
         self.uc.reg_write(RegisterX86::ESP, u64::from(esp))?;
         Ok(ret)
     }
@@ -4121,9 +4105,6 @@ fn waits_for_resume(threads: &[ThreadInfo], handle: u32) -> bool {
 /// Zeros for a frame to be cleared from ([`ffx_bridge::route::Router::frame_alloc`]).
 static ZEROS: [u8; 4096] = [0; 4096];
 
-/// How many word buffers an executor keeps ([`Exec::on_game_stack`]).
-const SPARE_WORDS: usize = 32;
-
 /// Which counter a call to a port of this kind adds to.
 const fn port_count(port: Port) -> spot::Count {
     match port {
@@ -4422,11 +4403,8 @@ impl Exec {
         if !self.shared.direct_calls.load(Ordering::Relaxed) {
             return None;
         }
-        let (entry, id) = self.shared.table.get_numbered(addr)?;
-        let (port, name) = (entry.port, entry.name);
-        let Port::Routed(f) = port else {
-            return None;
-        };
+        let hot = self.shared.table.hot(addr)?;
+        let (f, id) = (hot.routed()?, hot.id());
         if !watch_list().is_empty() {
             return None;
         }
@@ -4440,23 +4418,18 @@ impl Exec {
         self.stats.ports.hit(id, addr);
         let esp = self.reg(RegisterX86::ESP).ok();
         self.spot.enter(spot::Kind::Port, addr, esp.unwrap_or(0));
-        let mut words = self.spare_words.pop().unwrap_or_default();
-        words.clear();
-        words.extend_from_slice(stack);
         let args = Args {
             ecx,
             edx,
-            stack: words,
+            // SAFETY: `stack` outlives `args`, which is only lent down as `&Args`.
+            stack: unsafe { ffx_bridge::route::Words::lent(stack) },
             slots: 0,
         };
         let frames = self.frames.len();
         let ret = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&args))) {
             Ok(ret) => ret,
-            Err(p) => self.routed_unwound(name, &*p, esp),
+            Err(p) => self.routed_unwound(self.port_name_by_id(id), &*p, esp),
         };
-        if self.spare_words.len() < SPARE_WORDS {
-            self.spare_words.push(args.stack);
-        }
         if self.frames.len() > frames {
             self.frames.truncate(frames);
             if let Some(esp) = esp {
