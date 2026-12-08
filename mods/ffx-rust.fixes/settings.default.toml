@@ -54,3 +54,7 @@ rng-seed-entropy = true
 # @label Auto items skip a KO'd wearer
 # @restart
 auto-item-ko-wearer = true
+# A window wider than 16:9 (21:9, 32:9) shows more of the 3D world to the sides instead of black bars; the menus and HUD stay 16:9 in the middle, movies and 2D screens keep 16:9 with bars. A player's option, off unless you turn it on.
+# @label Ultrawide view
+# @restart
+ultrawide = false

@@ -3003,6 +3003,31 @@ any entry Circle did nothing on this turn, and takes the first entry left
 tools/replays/battlekit-encounter.txt` walks into the battle at update 2146
 and wins it in 4 turns, back on the field.
 
+## Developer cheats
+
+Harness commands (and in-process replay lines) that skip what a test
+would otherwise play through: walking to a place, grinding a fight,
+dying on purpose. `crates/ffx-host/src/cheat.rs`, ffx-rust only (the
+hook does not serve them). Each goes through the game's own state or
+code, so what follows is the game's: the map's load, the KO, the
+battle's end and its rewards.
+
+| Command | Does |
+|---|---|
+| `cheat warp <map> [entrance]` | `AtelSetEventJump2(map, entrance, 1)` with the control taken (`devsave::jump`); refused in battle |
+| `cheat battle <field> <group> <formation>` | the battle now (`requests::ask_battle`, as the `battle` line) |
+| `cheat encounters off\|on\|x10` | `g_EncountMode` `0x00c421d8`: 0, 1, 2 (ten times the steps) |
+| `cheat god [on\|off]` | the PC booster `g_BtlCheatPowerup` `0x012fb7cc`: party HP, MP and overdrive full at each turn |
+| `cheat kill [enemies\|party\|<actor>]` | in battle: HP 0, then `MsDamageCheckDeath(i, j, 0, 0)` (`0x0078c740`) with the first living actor of the other side as `i` |
+| `cheat onehit` | in battle: every living monster (`0x14..0x1c`) at 1 HP |
+| `cheat hp <enemies\|party\|actor> <n\|full>` | in battle the actors' `+0x5d0`; out of battle (party only) the records' HP in `g_SaveData` (`+0x55cc + 0x94 k + 0x1c`) |
+| `cheat status` | map, entrance, battle phase, the two cheat words, battlers' HP |
+
+`kill` runs at a frame boundary, outside any action; a monster killed while
+its own action plays may leave that action's motion running. Proof:
+`tools/battlekit/run.py --save 29 --replay tools/replays/cheat-proof.txt`
+(headless, `--gfx-null`, a copy of the save).
+
 ## Minigame coverage
 
 Status of the minigame replays (lane `minigames`, 2026-12-03). Both

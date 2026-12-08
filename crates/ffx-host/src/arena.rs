@@ -153,10 +153,7 @@ impl Arena {
             return Err(Error::Map(start, size, format!("overlaps {}", r.name)));
         }
         sys::commit(self.base, start, size)?;
-        let last = u32::try_from((end - 1) >> PAGE_SHIFT).unwrap_or(u32::MAX);
-        for page in start / PAGE..=last {
-            self.pages[(page / 64) as usize].fetch_or(1 << (page % 64), Ordering::Release);
-        }
+        self.set_pages(start, size, true);
         regions.push(Region {
             start,
             size,
@@ -165,6 +162,70 @@ impl Arena {
         regions.sort_by_key(|r| r.start);
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    /// Sets or clears the page bits of `start..start + size` (whole pages,
+    /// below 4 GB).
+    fn set_pages(&self, start: u32, size: u32, on: bool) {
+        let end = u64::from(start) + u64::from(size);
+        let last = u32::try_from((end - 1) >> PAGE_SHIFT).unwrap_or(u32::MAX);
+        for page in start / PAGE..=last {
+            let (word, bit) = (&self.pages[(page / 64) as usize], 1 << (page % 64));
+            if on {
+                word.fetch_or(bit, Ordering::Release);
+            } else {
+                word.fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
+
+    /// Logically unmaps the region that starts at `start` if it is named
+    /// `name`: its addresses can be mapped again and remapping reads zeroes.
+    /// Physical pages stay reserved because safe slices and other threads'
+    /// emulators can still reference them until a cross-thread unmapping
+    /// barrier exists.
+    pub fn unmap(&self, start: u32, name: &str) -> Option<u32> {
+        let mut regions = self.regions.lock().ok()?;
+        let i = regions
+            .iter()
+            .position(|r| r.start == start && r.name == name)?;
+        let size = regions[i].size;
+        // SAFETY: the region is still committed and remains so for the
+        // arena's lifetime; only its logical mapping is removed.
+        unsafe { std::ptr::write_bytes(self.base.add(start as usize), 0, size as usize) };
+        self.set_pages(start, size, false);
+        regions.remove(i);
+        self.generation.fetch_add(1, Ordering::Release);
+        Some(size)
+    }
+
+    /// Size of the region starting at `start` if it is named `name`.
+    pub fn region_size(&self, start: u32, name: &str) -> Option<u32> {
+        self.regions
+            .lock()
+            .ok()?
+            .iter()
+            .find(|r| r.start == start && r.name == name)
+            .map(|r| r.size)
+    }
+
+    /// Zeroes every page touched by `addr..addr + len`, as a later commit
+    /// of decommitted pages reads on Windows. Physical pages stay committed
+    /// for the same lifetime reason as `unmap`; returns the bytes zeroed, or
+    /// 0 when the range is not all mapped.
+    pub fn discard(&self, addr: u32, len: u32) -> u32 {
+        let lo = addr & !(PAGE - 1);
+        let end = u64::from(addr) + u64::from(len);
+        let hi = end.saturating_add(u64::from(PAGE - 1)) & !u64::from(PAGE - 1);
+        if hi > 1 << 32 || hi <= u64::from(lo) {
+            return 0;
+        }
+        let len = u32::try_from(hi - u64::from(lo)).unwrap_or(u32::MAX);
+        if !self.is_mapped(lo, len as usize) {
+            return 0;
+        }
+        self.fill_bytes(lo, 0, len);
+        len
     }
 
     /// Maps `size` bytes in the first free gap at or above `from`, 64 KB

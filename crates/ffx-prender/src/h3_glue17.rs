@@ -499,6 +499,26 @@ pub mod bridge {
         let w: u32 = h.read(app + 0x26c);
         let app = h.call_sym(GET_APPLICATION, Conv::Cdecl, &[]);
         let ht: u32 = h.read(app + 0x270);
+        // the ultrawide option (docs/ultrawide.md): the picture fills the
+        // window, or sits 16:9 in the middle of it when the frame is boxed;
+        // the Iggy menus are always 16:9 in the middle
+        if ffx_bridge::wide::window_aspect(w, ht).is_some() {
+            #[allow(clippy::cast_possible_truncation)] // below the window's width
+            let fw = (u64::from(ht) * 16 / 9) as u32;
+            let x = (w - fw) / 2;
+            let (vx, vw) = if ffx_bridge::wide::boxed() {
+                (x, fw)
+            } else {
+                (0, w)
+            };
+            h.call_sym(SET_VIEWPORT, Conv::Thiscall(renderer), &[vx, 0, vw, ht]);
+            let iggy = IGGY_MENU_MANAGER.get(h);
+            return h.call_sym(
+                IGGY_SET_VIEWPORT_RECT,
+                Conv::Thiscall(iggy),
+                &[x, 0, fw, ht, w, ht],
+            );
+        }
         // fild, plus 2^32 for a "negative" (unsigned) size, fstp dword
         let fix = TWO_POW_32.get(h);
         let to_f32 = |v: u32| -> u32 {

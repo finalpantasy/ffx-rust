@@ -781,7 +781,18 @@ pub mod bridge {
     pub fn scene_set_camera_aspect_ratio(h: &mut impl Host, scene: u32, aspect: u32) -> u32 {
         const ASPECT: u32 = 0x150;
         // the double at 0xb43d68
-        let k169 = f64::from_bits(0x3ffc_71c7_2000_0000);
+        let mut k169 = f64::from_bits(0x3ffc_71c7_2000_0000);
+        // the ultrawide option: a wider window's 3D picture takes its shape
+        // (the vertical field of view stays; docs/ultrawide.md)
+        if ffx_bridge::wide::on() {
+            let app = APPLICATION.get(h);
+            let (w, ht) = (h.read::<u32>(app + 0x26c), h.read::<u32>(app + 0x270));
+            if let Some(wide) = ffx_bridge::wide::window_aspect(w, ht)
+                && !ffx_bridge::wide::boxed()
+            {
+                k169 = f64::from(wide);
+            }
+        }
         let a = x87::load(aspect);
         let v = if crate::scene::bridge::IS_3D.get(h) == 0 {
             camera_set(h, scene, 0xdc, ASPECT, aspect);

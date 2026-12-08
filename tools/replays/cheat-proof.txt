@@ -1,0 +1,42 @@
+# Developer cheats proof (docs/harness.md, "Developer cheats"); run headless with
+# tools/battlekit/run.py --save 29 --replay tools/replays/cheat-proof.txt.
+# Slot 29 is Mi'ihen Highroad (map 18).
+loadsave {SAVE} 6000
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+waitstate field 600
+cheat status
+cheat encounters off
+cheat god on
+# a battle on demand; one hit, then the game's own KO for every monster
+cheat battle 10 0 8
+waitstate battle 900
+wait 240
+cheat status
+cheat onehit
+cheat kill enemies
+cheat status
+# the win goes through the game's end and results; the kit presses through them
+autobattle turns=4 start=600 frames=2500
+waitstate field 900
+cheat hp party 1
+cheat hp party full
+# warp to Remiem Temple, no walking
+cheat warp 290 0
+# the map loads inside this update (TK:Init Scene:290)
+waitstate map=290 1800
+waitstate field 1800
+cheat status
+# a battle there, and the party's own KO: the game over screen
+cheat battle 10 0 8
+waitstate battle 900
+wait 240
+cheat kill party
+# the Game Over screen (graphicSetGameOverNotify) waits for a confirm
+wait 300
+press circle 4 60
+press circle 4 60
+press circle 4 60
+# after the confirms the game leaves for map 349 (the end kind is decided before this wait
+# could watch it, so `waitstate gameover` misses it)
+waitstate map=349 1800
+cheat status

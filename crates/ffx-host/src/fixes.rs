@@ -234,6 +234,9 @@ mod tests {
     use super::*;
 
     const ALL: u64 = (1 << Fix::ALL.len()) - 1;
+    /// The shipped defaults: every fix but the player's options, which
+    /// are off until turned on.
+    const SHIPPED: u64 = ALL & !Fix::Ultrawide.bit();
 
     fn file(body: &str) -> String {
         format!("[fixes]\n{body}\n")
@@ -263,7 +266,11 @@ mod tests {
         for k in keys {
             let f = Fix::from_id(k).unwrap_or_else(|| panic!("{k} is no Fix"));
             assert_eq!(f.id(), k);
-            assert_eq!(values[&(TABLE.to_owned(), k.to_owned())], Value::Bool(true));
+            // on by default but the player's options (`ultrawide`)
+            assert_eq!(
+                values[&(TABLE.to_owned(), k.to_owned())],
+                Value::Bool(f != Fix::Ultrawide)
+            );
         }
         for f in Fix::ALL {
             assert!(values.contains_key(&(TABLE.to_owned(), f.id().to_owned())));
@@ -278,14 +285,14 @@ mod tests {
     #[test]
     fn player_run_has_the_defaults_on() {
         let r = resolve(true, None, None);
-        assert_eq!(r.bits, ALL);
+        assert_eq!(r.bits, SHIPPED);
         assert!(r.warnings.is_empty());
     }
 
     #[test]
     fn the_file_turns_one_off() {
         let r = resolve(true, Some(&file("dpi-aware = false")), None);
-        assert_eq!(r.bits, ALL & !Fix::DpiAware.bit());
+        assert_eq!(r.bits, SHIPPED & !Fix::DpiAware.bit());
     }
 
     #[test]
@@ -314,17 +321,17 @@ mod tests {
         let off = Fix::DpiAware.bit() | Fix::RumbleGraded.bit();
         assert_eq!(
             resolve(true, None, Some("-dpi-aware, -rumble-graded")).bits,
-            ALL & !off
+            SHIPPED & !off
         );
         // the player's file counts in a player's run, not in the harness
         let t = file("farplane-video = false");
         assert_eq!(
             resolve(true, Some(&t), Some("-dpi-aware")).bits,
-            ALL & !Fix::FarplaneVideo.bit() & !Fix::DpiAware.bit()
+            SHIPPED & !Fix::FarplaneVideo.bit() & !Fix::DpiAware.bit()
         );
         assert_eq!(
             resolve(false, Some(&t), Some("-dpi-aware")).bits,
-            ALL & !Fix::DpiAware.bit()
+            SHIPPED & !Fix::DpiAware.bit()
         );
         // in order: all, then one off; a plain id first starts from none
         assert_eq!(
@@ -354,7 +361,7 @@ mod tests {
     fn a_non_boolean_value_is_the_default_with_a_warning() {
         let t = file("dpi-aware = \"no\"\nrumble-graded = 0\nfarplane-video = false\nstray = true");
         let r = resolve(true, Some(&t), None);
-        assert_eq!(r.bits, ALL & !Fix::FarplaneVideo.bit());
+        assert_eq!(r.bits, SHIPPED & !Fix::FarplaneVideo.bit());
         assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
     }
 
@@ -363,10 +370,10 @@ mod tests {
         let t = format!("\u{feff}{}", file("dpi-aware = false"));
         assert_eq!(
             resolve(true, Some(&t), None).bits,
-            ALL & !Fix::DpiAware.bit()
+            SHIPPED & !Fix::DpiAware.bit()
         );
         let junk = "[fixes\n= = =\ndpi-aware = false = true\n\u{0}\u{1}[[";
-        assert_eq!(resolve(true, Some(junk), None).bits, ALL);
+        assert_eq!(resolve(true, Some(junk), None).bits, SHIPPED);
         assert_eq!(resolve(true, None, Some("-all")).bits, 0);
     }
 
@@ -404,14 +411,14 @@ mod tests {
             file("keep-display-awake = false"),
         )
         .unwrap();
-        let want = ALL & !Fix::KeepDisplayAwake.bit();
+        let want = SHIPPED & !Fix::KeepDisplayAwake.bit();
         assert_eq!(resolve_from(Some(&dir), true, true, None).bits, want);
         assert_eq!(resolve_from(Some(&dir), false, true, None).bits, 0);
         assert_eq!(
             resolve_from(Some(&dir.join("none")), true, true, None).bits,
-            ALL
+            SHIPPED
         );
-        assert_eq!(resolve_from(None, true, true, None).bits, ALL);
+        assert_eq!(resolve_from(None, true, true, None).bits, SHIPPED);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -453,7 +460,7 @@ mod tests {
         let off = d.write("off.txt", "-dpi-aware\n");
         assert_eq!(
             resolve(true, None, Some(&format!("@{off}"))).bits,
-            ALL & !Fix::DpiAware.bit()
+            SHIPPED & !Fix::DpiAware.bit()
         );
     }
 
@@ -464,7 +471,7 @@ mod tests {
         let env = format!("@{}", gone.display());
         // a player's run: the defaults stay on (not a silent all-off)
         let r = resolve(true, None, Some(&env));
-        assert_eq!(r.bits, ALL);
+        assert_eq!(r.bits, SHIPPED);
         assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
         assert!(
             r.warnings[0].starts_with("FFX_FIXES: cannot read "),
@@ -476,7 +483,7 @@ mod tests {
         let t = file("dpi-aware = false");
         assert_eq!(
             resolve(true, Some(&t), Some(&env)).bits,
-            ALL & !Fix::DpiAware.bit()
+            SHIPPED & !Fix::DpiAware.bit()
         );
         // the harness stays the original's behavior
         let r = resolve(false, None, Some(&env));
@@ -489,11 +496,11 @@ mod tests {
         let d = Scratch::new("empty");
         let f = d.write("empty.txt", "\n  \r\n");
         let r = resolve(true, None, Some(&format!("@{f}")));
-        assert_eq!(r.bits, ALL);
+        assert_eq!(r.bits, SHIPPED);
         assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
         assert!(r.warnings[0].contains("lists no fix"), "{:?}", r.warnings);
         let r = resolve(true, None, Some("@"));
-        assert_eq!(r.bits, ALL);
+        assert_eq!(r.bits, SHIPPED);
         assert!(r.warnings[0].contains("no path"), "{:?}", r.warnings);
         // an empty value is the same as unset, with no warning
         assert_eq!(resolve(true, None, Some("")).warnings, Vec::<String>::new());
@@ -514,7 +521,7 @@ mod tests {
         // a list of only `-id` entries removes from what the run has: nothing
         assert_eq!(resolve_with(true, false, None, Some("-dpi-aware")).bits, 0);
         // on, it is the player's run as before
-        assert_eq!(resolve_with(true, true, None, None).bits, ALL);
+        assert_eq!(resolve_with(true, true, None, None).bits, SHIPPED);
     }
 
     #[test]
@@ -526,7 +533,7 @@ mod tests {
         );
         assert_eq!(
             resolve_from(Some(&d.0), true, true, None).bits,
-            ALL & !Fix::DpiAware.bit()
+            SHIPPED & !Fix::DpiAware.bit()
         );
         assert_eq!(resolve_from(Some(&d.0), true, false, None).bits, 0);
     }

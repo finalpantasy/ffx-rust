@@ -750,4 +750,115 @@ mod window_tests {
     fn the_window_shows_frames_on_vulkan() {
         the_window_shows_frames(w::Backends::VULKAN, b"ffx-rust-test-present-vulkan\0");
     }
+    /// Research probe (results/29-hdr.md): what a back end says about HDR on
+    /// this PC's display: the surface's formats and color spaces, the
+    /// display's HDR figures, and whether configuring each HDR pair works.
+    /// Prints; asserts nothing about the display (run with `--ignored
+    /// --nocapture`).
+    fn hdr_probe(api: w::Backends, class_name: &'static [u8]) {
+        let window = win::hidden_window(class_name, 640, 360);
+        let handle: Arc<dyn GfxWindow> = Arc::new(Win32Window::new(hwnd(window)));
+        let desc = w::InstanceDescriptor {
+            backends: api,
+            ..w::InstanceDescriptor::new_without_display_handle()
+        }
+        .with_display_handle(Box::new(Handle(handle.clone())));
+        let instance = w::Instance::new(desc);
+        let Ok(surface) = create_surface(&instance, &handle) else {
+            eprintln!("{api:?}: no surface");
+            return;
+        };
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        })) else {
+            eprintln!("{api:?}: no adapter");
+            return;
+        };
+        eprintln!("{api:?}: {:?}", adapter.get_info());
+        let caps = surface.get_capabilities(&adapter);
+        eprintln!("  formats (Auto): {:?}", caps.formats);
+        for fc in &caps.format_capabilities {
+            eprintln!("  {:?}: {:?}", fc.format, fc.color_spaces);
+        }
+        eprintln!(
+            "  present modes {:?}, alpha {:?}",
+            caps.present_modes, caps.alpha_modes
+        );
+        eprintln!("  display: {:?}", surface.display_hdr_info(&adapter));
+        let Ok((device, _queue)) =
+            pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+                label: Some("hdr probe"),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+        else {
+            eprintln!("  no device");
+            return;
+        };
+        for (format, space) in [
+            (w::TextureFormat::Bgra8Unorm, w::SurfaceColorSpace::Srgb),
+            (
+                w::TextureFormat::Rgba16Float,
+                w::SurfaceColorSpace::ExtendedSrgbLinear,
+            ),
+            (
+                w::TextureFormat::Rgb10a2Unorm,
+                w::SurfaceColorSpace::Bt2100Pq,
+            ),
+            (
+                w::TextureFormat::Rgb10a2Unorm,
+                w::SurfaceColorSpace::Bt2100Hlg,
+            ),
+            (
+                w::TextureFormat::Rgba16Float,
+                w::SurfaceColorSpace::ExtendedSrgb,
+            ),
+        ] {
+            let listed = space
+                .to_color_spaces()
+                .is_some_and(|b| caps.color_spaces(format).contains(b));
+            if !listed {
+                eprintln!("  {format:?} + {space:?}: not listed");
+                continue;
+            }
+            let scope = device.push_error_scope(w::ErrorFilter::Validation);
+            surface.configure(
+                &device,
+                &w::SurfaceConfiguration {
+                    usage: w::TextureUsages::RENDER_ATTACHMENT,
+                    format,
+                    color_space: space,
+                    width: 640,
+                    height: 360,
+                    present_mode: w::PresentMode::Fifo,
+                    desired_maximum_frame_latency: 2,
+                    alpha_mode: caps
+                        .alpha_modes
+                        .first()
+                        .copied()
+                        .unwrap_or(w::CompositeAlphaMode::Auto),
+                    view_formats: vec![],
+                },
+            );
+            let error = pollster::block_on(scope.pop());
+            eprintln!("  {format:?} + {space:?}: listed, configure -> {error:?}");
+        }
+        // SAFETY: the test's window, never shown.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd(window)) };
+    }
+
+    #[test]
+    #[ignore = "research probe: prints what the display and back ends say about HDR"]
+    fn hdr_probe_direct3d_12() {
+        hdr_probe(w::Backends::DX12, b"ffx-rust-test-hdr-dx12\0");
+    }
+
+    #[test]
+    #[ignore = "research probe: prints what the display and back ends say about HDR"]
+    fn hdr_probe_vulkan() {
+        hdr_probe(w::Backends::VULKAN, b"ffx-rust-test-hdr-vulkan\0");
+    }
 }

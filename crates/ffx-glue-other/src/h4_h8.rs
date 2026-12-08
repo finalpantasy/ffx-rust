@@ -149,6 +149,10 @@ pub fn loading_screen_render(h: &mut impl Host, frame: u32, this: u32, renderer:
     }
     h.call_sym(SET_COLOR_TARGET, Conv::Thiscall(renderer), &[0, 0]);
     h.call_sym(SET_DEPTH_TARGET, Conv::Thiscall(renderer), &[0]);
+    // the ultrawide option: a loading screen is 16:9 with bars
+    if ffx_bridge::wide::on() {
+        ffx_bridge::wide::set_boxed(true);
+    }
     let manager = h.call_sym(POST_PROCESS_MANAGER, Conv::Cdecl, &[]);
     h.call_sym(SET_VIEWPORT, Conv::Thiscall(manager), &[renderer, 0]);
     let manager = h.call_sym(POST_PROCESS_MANAGER, Conv::Cdecl, &[]);

@@ -1618,7 +1618,7 @@ pub struct Exec {
     #[cfg(feature = "dev-unicorn")]
     generation: u64,
     #[cfg(feature = "dev-unicorn")]
-    mapped: BTreeSet<u32>,
+    mapped: std::collections::BTreeMap<u32, u32>,
     stopped: Option<Stop>,
     /// The counters.
     pub stats: Stats,
@@ -1752,7 +1752,7 @@ impl Exec {
             #[cfg(feature = "dev-unicorn")]
             generation: u64::MAX,
             #[cfg(feature = "dev-unicorn")]
-            mapped: BTreeSet::new(),
+            mapped: std::collections::BTreeMap::new(),
             stopped: None,
             stats: Stats {
                 ports: crate::table::PortHits::new(port_ids),
@@ -2820,8 +2820,25 @@ impl Exec {
         if g == self.generation {
             return Ok(());
         }
-        for r in self.shared.arena.regions() {
-            if self.mapped.contains(&r.start) {
+        let regions = self.shared.arena.regions();
+        // regions released since (`VirtualFree`): their range may be
+        // mapped again, at another size
+        let gone: Vec<(u32, u32)> = self
+            .mapped
+            .iter()
+            .filter(|&(&start, &size)| {
+                regions
+                    .binary_search_by_key(&start, |r| r.start)
+                    .map_or(true, |i| regions[i].size != size)
+            })
+            .map(|(&start, &size)| (start, size))
+            .collect();
+        for (start, size) in gone {
+            self.uc.mem_unmap(u64::from(start), u64::from(size))?;
+            self.mapped.remove(&start);
+        }
+        for r in regions {
+            if self.mapped.contains_key(&r.start) {
                 continue;
             }
             // SAFETY: the region is committed host memory owned by the
@@ -2835,7 +2852,7 @@ impl Exec {
                     self.shared.arena.ptr(r.start).cast(),
                 )?;
             }
-            self.mapped.insert(r.start);
+            self.mapped.insert(r.start, r.size);
         }
         self.generation = g;
         Ok(())

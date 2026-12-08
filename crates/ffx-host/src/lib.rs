@@ -28,6 +28,7 @@ compile_error!(
 pub mod arena;
 pub mod audio;
 pub mod battlekit;
+pub mod cheat;
 pub mod clock;
 pub mod cloth;
 pub mod com;
@@ -53,8 +54,8 @@ pub mod exec;
 pub mod files;
 pub mod fixes;
 pub mod gfx;
-pub mod hardstop;
 pub mod graphics_api;
+pub mod hardstop;
 pub mod harness;
 pub mod hitch;
 pub mod hook_hits;
