@@ -3137,11 +3137,12 @@ only developer save 51.
   Summon (Valefor, Ifrit, Ixion). These battles allow Summon only.
   Open: the confirm on the aeon list is not taken on either side (two
   presses 30 frames apart). Probes on ffx-rust (2026-12-08) show the
-  list takes no input at all: a 120-frame wait first, a 10-frame
-  circle hold, a wait for `0x023cc08c` = 2, and cross (cancel) all
-  leave it open with Valefor highlighted. Press timing is not the
-  cause; finding the lock needs a memory diff of this state against
-  the command menu. The shatter into the battle is not shot:
+  list refuses confirm and cancel but not the cursor: a 120-frame
+  wait first, a 10-frame circle hold, a wait for `0x023cc08c` = 2,
+  cross and square all leave it open, while down moves the cursor to
+  Ifrit (the help line and the aeon panel follow). Press timing is
+  not the cause; the confirm handler itself waits on something (an
+  aeon load is the first guess, unchecked). The shatter into the battle is not shot:
   that frame differed by 425,459 pixels between two originals (wall
   clock). Result (2026-12-08, two originals and ffx-rust): trace events
   the same (2 ranges), 4 of 4 shots 0 pixels apart.
