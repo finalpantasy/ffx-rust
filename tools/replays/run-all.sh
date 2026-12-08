@@ -158,7 +158,7 @@ if [ -n "$extra" ]; then
     [ -f "${FFX_SAVES_FROM:-/nonexistent}/FINAL FANTASY X/ffx_029" ] && replays+=(minigame-blitzball)
     # the Remiem race finish through a script request on developer save 84
     # (docs/harness.md, "Minigame coverage")
-    replays+=(minigame-remiem-finish)
+    replays+=(minigame-remiem-finish minigame-remiem-race)
     eye=(iggy-menus iggy-hud iggy-lang-kr iggy-lang-ch)  # Flash fades follow the wall clock: 21,746 px in one of three original runs
     # Tidus's idle pose in the battle started from inside Luca's cut scene: 1,090 px
     # in one of three original runs (docs/harness.md, devsave-22-luca)

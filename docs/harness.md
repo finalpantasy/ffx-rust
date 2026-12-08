@@ -3028,7 +3028,8 @@ battle's end and its rewards.
 | `cheat hp <enemies\|party\|actor> <n\|full>` | in battle the actors' `+0x5d0`; out of battle (party only) the records' HP in `g_SaveData` (`+0x55cc + 0x94 k + 0x1c`) |
 | `cheat pos <x> <y> <z>` | the player's worker there: `AtelSetPos3d(w, x, y, z, 1)` (`0x00870b20`), `w` = `AtelGetBasicWork(ctrl work 0 +0xa)`, ctrl work 0 current for the calls; refused in battle |
 | `cheat req <worker> <entry> [level]` | queues a request for that entry of that worker in the current map's event script, as the script's `req` opcode does: `AtelRegistSignal(0xffff, worker, 0, level, entry)` (`0x0086e990`; level 1 when left out, at most 7), ctrl work 0 current for the call; runs a scripted event (a trigger's talk entry, a switch that enables a trigger) without walking to it; refused in battle |
-| `cheat worker <n>` | a readout of that worker of the current map's script, ctrl work 0 current (`AtelGetBasicWork`, `0x0086a830`): its type (the header's first byte), flags `+0x34` and `+0x36`, level `+0x32`, entry `+0x2c` and request queue (`+0x80`: sender, level, state, kind per node); ffx-rust only until the next hook build |
+| `cheat var <worker> <var> [index] [value]` | reads, and with `value` stores, element `index` of that worker's script variable, resolved as `AtelGetRealVarAdrs` and `AtelGetValueAdrs` do (`docs/formats/script.md`, "Variables": the descriptor at the block plus header `+0x14`, storage bits 25-27, type 28-31, offset 0-23; the index clamped to the length) |
+| `cheat worker <n>` | a readout of that worker of the current map's script, ctrl work 0 current (`AtelGetBasicWork`, `0x0086a830`): its type (the header's first byte), flags `+0x34` and `+0x36`, level `+0x32`, entry `+0x2c` and request queue (`+0x80`: sender, level, state, kind per node) |
 | `cheat give items\|gil\|members\|aeons\|abilities\|stats` | the developers' own fills, still in FFX.exe: `MsDebugFullItem` (every item 99), `MsDebugFullGill`, `MsDebugFullMember`, `MsDebugFullSummon`, `MsDebugFullCommand` (the booster's all abilities), `0x00784b00` (every record 99999 HP, 9999 MP) |
 | `cheat gil <n>` | `MsSetGIL(n)` (`0x00785c20`) |
 | `cheat apx100\|gilx100 [on\|off]` | the battle's debug bytes `0x0112a912` / `0x0112a913`: `MsGetItem` multiplies a monster's AP / gil by 100 |
@@ -3109,19 +3110,24 @@ only developer save 51.
   re-arms the start (worker 41 entry 16 requests worker 70 entry 9).
   Result (2026-12-08, two originals and ffx-rust): trace events the same
   (2 ranges), 4 of 4 shots 0 pixels apart.
-- GAP Remiem race start: worker 70 is the talk trigger at (792.4, -31.56,
-  48.9) (box 20, 20, 5); its entry 2 asks for the race (bit 0 of its
-  variable 8 set) or starts it directly (clear). On save 84 Circle in eight
-  directions inside the box did nothing, and `cheat req 70 9` then
-  `cheat req 70 2 3` changed nothing either, on the original and on
-  ffx-rust alike (before and after the finish above), so the start does
-  not take a request in this state. Workers 42-61 are the checkpoints.
-  `cheat worker 70` on ffx-rust (after the walk into its box) shows why:
-  flags `0x0dde`, a request at level 3 running entry 5 (an `end`) that
-  never returns, above the usual level 0 one, while workers 3, 41, 63 and
-  102 hold only the level 0 one (flags `0x049e`); `req 70 9` queues at
-  level 1 behind it and `req 70 2 3` does not start. Not yet run on the
-  original (its hook has `cheat req`, not `cheat worker`).
+- `tools/replays/minigame-remiem-race.txt`: the Remiem race itself, on
+  the same save. Worker 70 is the start's talk trigger at (792.4, -31.56,
+  48.9) (box 20, 20, 5). Walking into its box queues its touch entry (5)
+  at level 3, which holds that level while the player stands there (a
+  type 3 trigger talks at entry 2, level 7, and touches at entry 5, level
+  3: `docs/formats/script.md`, "Trigger entries"), so requests at level 3
+  or below wait behind it; that is why Circle, `cheat req 70 9` and
+  `cheat req 70 2 3` did nothing on either side (`cheat worker 70` on ffx-rust: flags
+  `0x0dde`, level 3 running entry 5). The replay activates it
+  (`cheat req 70 9 4`) and asks for the talk at its own level
+  (`cheat req 70 2 7`). Bit 0 of its byte variable 8 (save data
+  `0x0112d717`) picks the branch: clear, a close-up of the gate; set, the
+  "Ride! / Don't ride. / How do I race?" prompt. The replay sets it
+  (`cheat var 70 8 0 1`), answers Ride!, and leaves the pad alone: the
+  start scene, the race with its timer, its end by itself and the field
+  again. Workers 42-61 are the checkpoints. Result (2026-12-08, two
+  originals and ffx-rust): trace events the same (3 ranges), 7 of 7 shots
+  0 pixels apart.
 - GAP chocobo training: developer saves 82 and 85 start at the Calm Lands
   agency (map 223, entrance 4, scenario 2400); the trainer was not
   reached. Developer save 80 is Macalania Woods (map 183, `mcfr1100`);
