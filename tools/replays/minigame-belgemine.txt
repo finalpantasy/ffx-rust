@@ -1,0 +1,43 @@
+# Remiem Temple, Belgemine's aeon battle (developer save 84): `cheat warp
+# 308 0` into the temple hall (lmyt0100), then `cheat req 16 2 7` queues
+# worker 16 entry 2 at the talk level, as speaking to Belgemine would. The
+# script plays her lines, swaps the party out for Yuna alone and starts
+# the battle; the replay waits for command input (0x023cc08c = 2) and
+# opens Summon (these battles allow Summon only). The two confirm presses
+# on the aeon list are not taken on either side yet (docs/harness.md,
+# "Minigame coverage"). Lockstep from the load, pinned. Traced: the map
+# words, ctrl work 0's first word.
+# Shots minigame-belgemine-<n>.bmp: 1 her line in the hall, 2 the command
+# menu, 3 the aeon list, 4 the aeon list 630 frames later.
+load devsave 84 lmyt0000 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+trace 0x0112ca90:16 0x01325ba0:4
+wait 60
+cheat warp 308 0
+wait 400
+shot $OUT\minigame-belgemine-1.bmp
+cheat req 16 2 7
+wait 150
+press circle 4 30
+wait 150
+press circle 4 30
+wait 150
+press circle 4 30
+wait 150
+press circle 4 30
+wait 150
+waitfor 0x023cc08c:4 02000000 ffffffff 3000
+wait 30
+shot $OUT\minigame-belgemine-2.bmp
+press down 4 30
+press circle 4 30
+wait 60
+shot $OUT\minigame-belgemine-3.bmp
+press circle 4 30
+wait 30
+press circle 4 30
+wait 600
+shot $OUT\minigame-belgemine-4.bmp
+wait 60

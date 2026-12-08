@@ -3128,6 +3128,18 @@ only developer save 51.
   again. Workers 42-61 are the checkpoints. Result (2026-12-08, two
   originals and ffx-rust): trace events the same (3 ranges), 7 of 7 shots
   0 pixels apart.
+- `tools/replays/minigame-belgemine.txt`: Belgemine's aeon battle in the
+  Remiem Temple hall, on the same save. `cheat warp 308 0` enters the hall
+  (`lmyt0100`); worker 16 is Belgemine, and `cheat req 16 2 7` asks for
+  her talk entry: her lines, the party swapped out for Yuna alone
+  (`SetBattleEndStatus` 769, `BtlLabelExe` `0x1be0000`) and the battle.
+  The replay waits for command input (`0x023cc08c` = 2), then opens
+  Summon (Valefor, Ifrit, Ixion). These battles allow Summon only.
+  Open: the confirm on the aeon list is not taken on either side (two
+  presses 30 frames apart). The shatter into the battle is not shot:
+  that frame differed by 425,459 pixels between two originals (wall
+  clock). Result (2026-12-08, two originals and ffx-rust): trace events
+  the same (2 ranges), 4 of 4 shots 0 pixels apart.
 - GAP chocobo training: developer saves 82 and 85 start at the Calm Lands
   agency (map 223, entrance 4, scenario 2400); the trainer was not
   reached. Developer save 80 is Macalania Woods (map 183, `mcfr1100`);
