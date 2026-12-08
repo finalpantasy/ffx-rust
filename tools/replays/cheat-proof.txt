@@ -26,6 +26,20 @@ cheat warp 290 0
 waitstate map=290 1800
 waitstate field 1800
 cheat status
+# beside the blue orb (docs/harness.md, "Minigame coverage"), no walking
+cheat pos 493.2 -31.6 333.9
+wait 30
+cheat status
+cheat give items
+cheat give gil
+cheat give members
+cheat give aeons
+cheat give abilities
+cheat give stats
+cheat gil 123456
+cheat apx100 on
+cheat gilx100 on
+cheat status
 # a battle there, and the party's own KO: the game over screen
 cheat battle 10 0 8
 waitstate battle 900
