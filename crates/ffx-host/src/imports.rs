@@ -615,17 +615,13 @@ const MEM_RELEASE: u32 = 0x8000;
 pub(crate) static FREED: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// `VirtualFree(addr, size, type)`. `MEM_RELEASE` of a region
-/// `VirtualAlloc` mapped unmaps it ([`Arena::unmap`]: its memory goes back
-/// to the OS, its addresses can be handed out again); `MEM_DECOMMIT` of
-/// mapped pages zeroes them and gives their memory back
-/// ([`Arena::discard`]). The page manager frees both ways
-/// (`VirtualFree_Release` 0x00943940, `VirtualFree_Decommit` 0x009438e0,
-/// from `PageHash_clear` 0x00944f00, `BigAlloc_free` 0x00944f80 and
-/// `FixedAlloc_removeChunk` 0x00944660); until now the stand-in answered 1
-/// and kept everything, so what the game freed stayed committed for the
-/// rest of the run. Anything else (an address no `VirtualAlloc` region
-/// starts at, memory from the image) still answers 1 and keeps its bytes.
+/// `VirtualFree(addr, size, type)`. `MEM_RELEASE` logically unmaps a
+/// `VirtualAlloc` region so its addresses can be handed out again;
+/// `MEM_DECOMMIT` zeroes every touched page. Physical pages remain committed
+/// until the arena can synchronize safe slices and every emulator. The page
+/// manager frees both ways (`VirtualFree_Release` 0x00943940,
+/// `VirtualFree_Decommit` 0x009438e0); until now the stand-in answered 1 and
+/// retained both the bytes and address range for the rest of the run.
 /// `FFX_HOST_VIRTUALFREE=keep` brings the old behavior back.
 fn virtual_free(e: &mut Exec, args: &Args) -> Ret {
     use std::sync::atomic::Ordering::Relaxed;
@@ -634,24 +630,38 @@ fn virtual_free(e: &mut Exec, args: &Args) -> Ret {
         return Ret::eax(1);
     }
     let (addr, size, kind) = (a(args, 0), a(args, 1), a(args, 2));
-    if kind & MEM_RELEASE != 0 {
-        if let Some(n) = (size == 0)
-            .then(|| e.arena().unmap(addr, "VirtualAlloc"))
-            .flatten()
-        {
-            let regions = FREED[0].fetch_add(1, Relaxed) + 1;
-            let bytes = FREED[1].fetch_add(u64::from(n), Relaxed) + u64::from(n);
-            // the first ones, then one line per 64
-            if regions <= 16 || regions.is_multiple_of(64) {
-                crate::log::note(&format!(
-                    "VirtualFree: released {addr:#x} ({n} bytes): {regions} regions, {} KB so far",
-                    bytes >> 10
-                ));
-            }
-            e.sync_regions().ok();
+    if kind == MEM_RELEASE && size == 0 {
+        let Some(n) = e.arena().unmap(addr, "VirtualAlloc") else {
+            return Ret::eax(0);
+        };
+        let regions = FREED[0].fetch_add(1, Relaxed) + 1;
+        let bytes = FREED[1].fetch_add(u64::from(n), Relaxed) + u64::from(n);
+        // the first ones, then one line per 64
+        if regions <= 16 || regions.is_multiple_of(64) {
+            crate::log::note(&format!(
+                "VirtualFree: released {addr:#x} ({n} bytes): {regions} regions, {} KB so far",
+                bytes >> 10
+            ));
         }
-    } else if kind & MEM_DECOMMIT != 0 && size != 0 {
+        if let Err(error) = e.sync_regions() {
+            crate::log::note(&format!(
+                "VirtualFree: emulator sync after release failed: {error}"
+            ));
+        }
+        Ret::eax(1)
+    } else if kind == MEM_DECOMMIT {
+        let size = if size == 0 {
+            let Some(size) = e.arena().region_size(addr, "VirtualAlloc") else {
+                return Ret::eax(0);
+            };
+            size
+        } else {
+            size
+        };
         let n = u64::from(e.arena().discard(addr, size));
+        if n == 0 {
+            return Ret::eax(0);
+        }
         let before = FREED[2].fetch_add(n, Relaxed);
         // a line per 64 MB given back: the page manager decommits often
         if (before + n) >> 26 != before >> 26 {
@@ -660,8 +670,10 @@ fn virtual_free(e: &mut Exec, args: &Args) -> Ret {
                 (before + n) >> 20
             ));
         }
+        Ret::eax(1)
+    } else {
+        Ret::eax(0)
     }
-    Ret::eax(1)
 }
 
 /// `GetSystemInfo(&info)`: one x86 processor, 4 KiB pages.
@@ -1582,23 +1594,29 @@ mod tests {
         assert!(arena.is_mapped(0x0400_0000, 0x2_0000) && arena.is_mapped(at, 0x2_0000));
     }
 
-    /// `VirtualFree(MEM_DECOMMIT)`: the whole pages inside the range read
-    /// zero afterwards and stay mapped; the partial pages at its ends keep
-    /// their bytes.
+    /// `VirtualFree(MEM_DECOMMIT)`: every page the range touches reads zero
+    /// afterwards and stays mapped, including partial pages at its ends.
     #[test]
     fn decommitted_pages_stay_mapped_and_read_zero() {
         let arena = Arena::new().unwrap();
         arena.map(0x0400_0000, 0x4000, "VirtualAlloc").unwrap();
+        assert_eq!(arena.region_size(0x0400_0000, "VirtualAlloc"), Some(0x4000));
+        assert_eq!(arena.region_size(0x0400_0000, "image"), None);
         arena.fill_bytes(0x0400_0000, 0x55, 0x4000);
-        assert_eq!(arena.discard(0x0400_0800, 0x2000), 0x1000);
+        assert_eq!(arena.discard(0x0400_0800, 0x2000), 0x3000);
         let mut b = vec![0u8; 0x4000];
         arena.read_bytes(0x0400_0000, &mut b);
-        assert!(b[..0x1000].iter().all(|&x| x == 0x55));
-        assert!(b[0x1000..0x2000].iter().all(|&x| x == 0));
-        assert!(b[0x2000..].iter().all(|&x| x == 0x55));
+        assert!(b[..0x3000].iter().all(|&x| x == 0));
+        assert!(b[0x3000..].iter().all(|&x| x == 0x55));
         assert!(arena.is_mapped(0x0400_0000, 0x4000));
         assert_eq!(arena.discard(0x0400_0000, 0x4000), 0x4000);
         // not mapped: nothing
         assert_eq!(arena.discard(0x0500_0000, 0x4000), 0);
+        arena.map(0xffff_f000, 0x1000, "VirtualAlloc").unwrap();
+        arena.fill_bytes(0xffff_f000, 0x55, 0x1000);
+        assert_eq!(arena.discard(0xffff_ffff, 1), 0x1000);
+        let mut last = [1];
+        arena.read_bytes(0xffff_ffff, &mut last);
+        assert_eq!(last, [0]);
     }
 }

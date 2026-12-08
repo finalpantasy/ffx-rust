@@ -1129,11 +1129,16 @@ and 19 grown ones (38 MB) between 130 s and 445 s. It cannot tell the guest
 arena from the host's own allocations. At the time the arena had no unmap
 and `VirtualFree` answered 1 without freeing anything, so guest
 `VirtualAlloc` regions were a suspect. Now `VirtualFree(addr, 0,
-MEM_RELEASE)` of a `VirtualAlloc` region unmaps it (`Arena::unmap`: the
-pages are decommitted, the range can be mapped again, each thread's
-emulator drops it at its next `sync_regions`), and `MEM_DECOMMIT` zeroes
-the whole pages of the range and gives their memory back
-(`Arena::discard`); both are counted in the log (`VirtualFree: released`,
+MEM_RELEASE)` of a `VirtualAlloc` region logically unmaps it
+(`Arena::unmap`: the bytes are zeroed, the range can be mapped again, each
+thread's emulator drops it at its next `sync_regions`), and `MEM_DECOMMIT`
+zeroes every page the range touches (`Arena::discard`). Physical pages stay
+committed for now: safe Rust slices and other threads' emulators can still
+reference them, so returning them to the OS needs a cross-thread unmapping
+barrier first. A 60-second no-Unicorn Windows run on 2026-12-07 (null
+renderer, 640 x 360, isolated documents) reached 1,738 updates and 1,746
+flips with 14 `VirtualFree` calls, no unported stop, no `FFX.exe` blocks and
+no bad accesses. Both operations are counted in the log (`VirtualFree: released`,
 `VirtualFree: N MB decommitted`), and `FFX_HOST_VIRTUALFREE=keep` brings
 the old behavior back for an A/B. The page manager is what frees this way
 (`VirtualFree_Release` 0x00943940 and `VirtualFree_Decommit` 0x009438e0);
