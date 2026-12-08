@@ -33,8 +33,6 @@ const SAVE_DATA: u32 = 0x0112_ca90;
 /// `TkDebugLoadViewerSave`'s last loaded save.
 const VIEWER_SAVE_LAST: u32 = 0x00c5_a038;
 const TITLE_MAP: u16 = 0x17;
-/// `AtelSetEventJump2(map, entrance, 1)`: the map change `Native_MapChange` makes.
-const MAP_CHANGE: u32 = 0x0086_ff40;
 
 const DEBUG_LOAD_FOR_VIEWER: u32 = 0x0064_9040;
 const TK_DEBUG_LOAD_VIEWER_SAVE: u32 = 0x008b_55e0;
@@ -224,33 +222,7 @@ pub fn load(e: &mut Exec, n: i32) -> Result<String, String> {
 /// # Errors
 /// When no event runs yet, or a call fails.
 pub fn jump(e: &mut Exec, map: u16, entrance: u8) -> Result<String, String> {
-    if e.mem().read::<u32>(SCRIPT_CONTEXT) == 0 {
-        return Err("no event runs yet".into());
-    }
-    let title = e.mem().read::<u16>(SAVE_DATA) == TITLE_MAP;
-    if title {
-        crate::harness::leave_title(e)?;
-    }
-    let (old, forced) = {
-        let mut mem = e.mem();
-        let old: u32 = mem.read(SCRIPT_CONTEXT);
-        mem.write(SCRIPT_CONTEXT, CTRL_WORKS);
-        let flags: u8 = mem.read(CTRL_WORKS);
-        mem.write(CTRL_WORKS, flags | 0x80);
-        (old, flags & 0x80 == 0)
-    };
-    let r = e.call_cdecl(MAP_CHANGE, &[u32::from(map), u32::from(entrance), 1]);
-    e.mem().write(SCRIPT_CONTEXT, old);
-    r.map_err(|err| err.to_string())?;
-    let mem = e.mem();
-    Ok(format!(
-        "map jump {map} entrance {entrance}: map words {} {} {} context {old:#x}{}{}",
-        mem.read::<u16>(SAVE_DATA),
-        mem.read::<u16>(SAVE_DATA + 2),
-        mem.read::<u8>(SAVE_DATA + 0xc),
-        if title { " (from the title)" } else { "" },
-        if forced { " (control taken)" } else { "" }
-    ))
+    ffx_cheat::jump(&mut crate::cheat::HostGame(e), map, entrance)
 }
 
 #[cfg(test)]

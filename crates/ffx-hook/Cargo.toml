@@ -11,6 +11,7 @@ publish = false
 ffx-auto.workspace = true
 ffx-battle.workspace = true
 ffx-bridge.workspace = true
+ffx-cheat.workspace = true
 ffx-chara.workspace = true
 ffx-core.workspace = true
 ffx-draw = { path = "../ffx-draw" }

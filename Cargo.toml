@@ -14,6 +14,7 @@ ffx-audio-census = { path = "crates/ffx-audio-census" }
 ffx-auto = { path = "crates/ffx-auto" }
 ffx-battle = { path = "crates/ffx-battle" }
 ffx-bridge = { path = "crates/ffx-bridge" }
+ffx-cheat = { path = "crates/ffx-cheat" }
 ffx-chara = { path = "crates/ffx-chara" }
 ffx-core = { path = "crates/ffx-core" }
 ffx-dxbc = { path = "crates/ffx-dxbc" }
