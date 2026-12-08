@@ -1979,7 +1979,14 @@ emulator's) speed:
   a `Sleep`. That is where the hook's 100 ms stall rule frees it in the
   original, where an update only stalls while it waits; emulated work
   frees nothing however long it takes (2026-11-01, host-b9, "The update
-  phase"). A guard frees it after 600 s of one update, with a note.
+  phase"). Since 2026-12-08 the host keeps the hook's 100 ms as well: the
+  loader goes on once it has waited that long in such an update, and
+  stays free until the update ends. Freed at once, it loaded during
+  every read loop, short ones too, as far as host time allowed, so a map
+  load's length in updates varied (story tour part d: save 86's load
+  took 173 to 176 updates against the original's 177, and the grass and
+  the save sphere stood at another phase). A guard frees it after 600 s
+  of one update, with a note.
 - **FMOD's turn.** `FmodManager_tick` (`0x006fa700`, wrapped) runs once per
   boundary from the first one on, when the main thread gives the turn and
   waits for it; in between it serves the synchronous command the main

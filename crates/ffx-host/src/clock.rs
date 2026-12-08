@@ -29,9 +29,11 @@
 //!   take of the lock waits meanwhile. While an update runs the loader
 //!   waits, unless the main thread waits for it there: inside
 //!   `CdReadSync_0076c490`'s blocking read loop (the map loads, the game
-//!   over's title load) or in a `Sleep`. That is where the hook's 100 ms
-//!   stall rule frees it in the original (a native update stalls only
-//!   while it waits); emulated work, however long, frees nothing. A guard
+//!   over's title load) or in a `Sleep`, and the loader has waited 100 ms
+//!   in that update; then it stays free until the update ends. That is the
+//!   hook's stall rule, which frees it there in the original (a native
+//!   update stalls only while it waits); emulated work, however long,
+//!   frees nothing. A guard
 //!   ([`STALL`]) frees it after that much host time of one update, with a
 //!   note, in case the main thread waits for it somewhere else.
 //! - **FMOD's turn**: `FmodManager_tick` (`0x006fa700`) runs once per
@@ -68,6 +70,13 @@ pub const FRAME: f64 = 2.0 * 0.016_683_333_333_333_335;
 /// even when the main thread is not seen waiting (a guard against a wait
 /// the rule doesn't know: noted; the emulated game over takes about 50 s).
 const STALL: Duration = Duration::from_secs(600);
+/// How long the loader waits inside an update in which the main thread
+/// waits for it (a read loop, a `Sleep`) before it goes on: the hook's
+/// stall rule (`loader_turn.rs`, 100 ms). Freeing it at once let it load
+/// in every read loop, short ones too, as far as host time allowed, so a
+/// map load's length in updates varied from run to run and from the
+/// original's (story tour part d, 2026-12-08).
+const MAIN_WAIT_STALL: Duration = Duration::from_millis(100);
 /// `CdReadSync_0076c490` (cdecl(mode)): any mode but 1 runs the read loop
 /// that waits for the reads (`MovieCdReadTaskLoop_0076e660`).
 const CD_READ_SYNC: u32 = 0x0076_c490;
@@ -930,11 +939,14 @@ fn before_take(e: &Exec, this: u32, owner: u32) {
 
 /// The loader before a take of the render lock: waits for its turn,
 /// unless the main thread waits for it inside the update (in
-/// `CdReadSync`'s read loop or a `Sleep`), or the update has run longer
-/// than [`STALL`].
+/// `CdReadSync`'s read loop or a `Sleep`) and the loader has waited
+/// [`MAIN_WAIT_STALL`] in that update, or the update has run longer than
+/// [`STALL`].
 fn loader_wait(e: &Exec) {
     let c = clock(e);
     let mut freed = None;
+    let mut update = c.frame();
+    let mut since = Instant::now();
     c.wait_until(e, Duration::MAX, || {
         if c.turn.load(Ordering::Acquire) {
             return true;
@@ -942,15 +954,26 @@ fn loader_wait(e: &Exec) {
         if c.at_boundary.load(Ordering::Acquire) {
             return false;
         }
+        // the hook's stall rule: the wait counts from the later of this
+        // update's start and the loader's first look in it
+        let now = c.frame();
+        if now != update {
+            update = now;
+            since = Instant::now();
+        }
+        // once freed in an update it stays free for the rest of it (the
+        // hook's `STALL_FREED`): every texture is a take of its own
+        let stalled =
+            since.elapsed() > MAIN_WAIT_STALL || c.freed_noted.load(Ordering::Acquire) == now + 1;
         let long = c
             .update_started
             .lock()
             .ok()
             .and_then(|s| *s)
             .is_some_and(|s| s.elapsed() > stall());
-        freed = if c.main_reading.load(Ordering::Acquire) > 0 {
+        freed = if stalled && c.main_reading.load(Ordering::Acquire) > 0 {
             Some("the main thread waits for a read")
-        } else if c.main_sleeping.load(Ordering::Acquire) {
+        } else if stalled && c.main_sleeping.load(Ordering::Acquire) {
             Some("the main thread sleeps")
         } else if long {
             Some("the update ran past the guard")
