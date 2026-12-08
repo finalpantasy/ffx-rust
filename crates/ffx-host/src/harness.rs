@@ -934,7 +934,12 @@ pub fn keyboard_state(out: &mut [u8]) {
     }
 }
 
-/// A 32-bit bottom-up BMP of `w` x `h` BGRA rows.
+/// A 32-bit bottom-up BMP of `w` x `h` BGRA rows, alpha 255: the window
+/// shows the back buffer opaque (its alpha is whatever the game's blends
+/// left, low under translucent sprites, fog and the minimap), and image
+/// tools read a 32-bit BMP's fourth byte as alpha, so the raw value made
+/// those places white or see-through in a shot. The hook's shots of the
+/// original write 255 too (`ffx-hook` `harness.rs`).
 fn bmp(w: u32, h: u32, bgra: &[u8]) -> Vec<u8> {
     let size = w * h * 4;
     let mut f = Vec::with_capacity(54 + size as usize);
@@ -950,7 +955,14 @@ fn bmp(w: u32, h: u32, bgra: &[u8]) -> Vec<u8> {
     f.extend([0u8; 24]);
     let row = (w * 4) as usize;
     for y in (0..h as usize).rev() {
-        f.extend(bgra.get(y * row..(y + 1) * row).unwrap_or(&[]));
+        for px in bgra
+            .get(y * row..(y + 1) * row)
+            .unwrap_or(&[])
+            .as_chunks::<4>()
+            .0
+        {
+            f.extend([px[0], px[1], px[2], 255]);
+        }
     }
     f
 }
@@ -1979,7 +1991,8 @@ mod tests {
         let b = bmp(1, 2, &px);
         assert_eq!(&b[..2], b"BM");
         assert_eq!(b.len(), 54 + 8);
-        // the last row first
-        assert_eq!(&b[54..58], &[5, 6, 7, 8]);
+        // the last row first, opaque
+        assert_eq!(&b[54..58], &[5, 6, 7, 255]);
+        assert_eq!(&b[58..62], &[1, 2, 3, 255]);
     }
 }

@@ -1,0 +1,10 @@
+# probe: save sphere glow (save 86) straight from the title, with a draw-stream capture
+load devsave 86 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+gfxcapture $OUT\s86 frames 1 now async
+wait 3
+gfxcapture result
+shot $OUT/ps-86.bmp

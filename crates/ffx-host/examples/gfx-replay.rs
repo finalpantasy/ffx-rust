@@ -4,7 +4,7 @@
 //! end"; `tools/m6/host-parity.py`).
 //!
 //! ```text
-//! gfx-replay <trace> <d3d11|wgpu|null> <out dir> [--every N] [--at N,N,...] [--stop N] [--async 1]
+//! gfx-replay <trace> <d3d11|wgpu|null> <out dir> [--every N] [--at N,N,...] [--stop N] [--async 1] [--skip LO-HI]
 //! ```
 //!
 //! `wgpu` takes `FFX_HOST_WGPU_BACKEND` (vulkan, dx12, metal, gl) and
@@ -43,11 +43,12 @@ fn selftest(b: &mut dyn ffx_host::gfx::Backend) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_lines)] // one arm per option
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         eprintln!(
-            "usage: gfx-replay <trace> <d3d11|wgpu|null> <out dir> [--every N] [--at N,N,...] [--stop N] [--async 1]"
+            "usage: gfx-replay <trace> <d3d11|wgpu|null> <out dir> [--every N] [--at N,N,...] [--stop N] [--async 1] [--skip LO-HI]"
         );
         return ExitCode::FAILURE;
     }
@@ -60,6 +61,7 @@ fn main() -> ExitCode {
     let mut at: Vec<u32> = Vec::new();
     let mut stop = None;
     let mut use_async = false;
+    let mut skip: Option<(u32, u32)> = None;
     let mut i = 3;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -67,6 +69,10 @@ fn main() -> ExitCode {
             "--every" => every = v.parse().unwrap_or(0),
             "--at" => at = v.split(',').filter_map(|x| x.parse().ok()).collect(),
             "--stop" => stop = v.parse().ok(),
+            "--skip" => {
+                let (a, b) = v.split_once('-').unwrap_or((&v, &v));
+                skip = Some((a.parse().unwrap_or(0), b.parse().unwrap_or(0)));
+            }
             // the back end on a render worker thread (the game's default,
             // FFX_HOST_ASYNC_BACKEND); off here unless asked
             "--async" => {
@@ -89,6 +95,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some((lo, hi)) = skip {
+        backend = Box::new(Skip {
+            inner: backend,
+            lo,
+            hi,
+            n: 0,
+        });
+    }
     if use_async {
         backend = Box::new(ffx_host::gfx::async_backend::AsyncBackend::detached(
             backend,
@@ -136,5 +150,73 @@ fn main() -> ExitCode {
             eprintln!("gfx-replay: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Leaves out the draws numbered `lo..hi` (counted from 0 after each
+/// `Present`) of every frame: which draw makes a pixel (`--skip LO-HI`).
+struct Skip {
+    inner: Box<dyn ffx_host::gfx::Backend>,
+    lo: u32,
+    hi: u32,
+    n: u32,
+}
+
+impl ffx_host::gfx::Backend for Skip {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn create_device(&mut self, desc: &ffx_host::gfx::SwapChainDesc, flags: u32) -> u32 {
+        self.inner.create_device(desc, flags)
+    }
+    fn back_buffer(&mut self, id: u32) -> u32 {
+        self.inner.back_buffer(id)
+    }
+    fn resize_buffers(&mut self, id: u32, w: u32, h: u32, f: u32) -> Option<(u32, u32)> {
+        self.inner.resize_buffers(id, w, h, f)
+    }
+    fn window_association(&mut self, w: u32, f: u32) -> u32 {
+        self.inner.window_association(w, f)
+    }
+    fn create(&mut self, id: u32, what: &ffx_host::gfx::Create<'_>) -> u32 {
+        self.inner.create(id, what)
+    }
+    fn release(&mut self, id: u32) {
+        self.inner.release(id);
+    }
+    fn op(&mut self, op: &ffx_host::gfx::Op<'_>) {
+        if let ffx_host::gfx::Op::Draw(..) = op {
+            let n = self.n;
+            self.n += 1;
+            if (self.lo..self.hi).contains(&n) {
+                return;
+            }
+        }
+        self.inner.op(op);
+    }
+    fn read(&mut self, id: u32, sub: u32, row: u32, out: &mut [u8]) -> bool {
+        self.inner.read(id, sub, row, out)
+    }
+    fn query_data(&mut self, id: u32, out: &mut [u8]) -> u32 {
+        self.inner.query_data(id, out)
+    }
+    fn present(&mut self, sync: u32, flags: u32) -> u32 {
+        self.n = 0;
+        self.inner.present(sync, flags)
+    }
+    fn back_buffer_size(&self) -> Option<(u32, u32)> {
+        self.inner.back_buffer_size()
+    }
+    fn preserves_present_aspect(&self) -> bool {
+        self.inner.preserves_present_aspect()
+    }
+    fn back_buffer_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.inner.back_buffer_image()
+    }
+    fn read_texture(&mut self, id: u32, desc: &[u32; 11]) -> Option<Vec<ffx_gfx::Subresource>> {
+        self.inner.read_texture(id, desc)
+    }
+    fn object(&self, id: u32) -> Option<usize> {
+        self.inner.object(id)
     }
 }

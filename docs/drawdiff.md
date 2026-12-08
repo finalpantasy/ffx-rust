@@ -35,6 +35,11 @@ a capture's items with their keys, or every field and constant of item `n`.
 <n> [slot]` prints the bytes item `n` reads from each ring (the window
 drawdiff hashes, `capture::ring_window`), one record a line, to see what
 a `resource vbN: ring ... | ring ...` difference is made of.
+`cargo run --release -p ffx-drawdiff --example texsubs -- <capture>
+[key-prefix]` prints a hash of every subresource of the textures whose
+key starts with the prefix (a texture's key covers its top mips only; a
+full capture, without `hash`, holds the bytes); with `sh:<prefix>` it
+writes the matching shaders' bytecode to `<key>.<stage>s.dxbc` instead.
 
 ## Design
 

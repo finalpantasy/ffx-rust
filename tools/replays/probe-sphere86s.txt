@@ -1,0 +1,7 @@
+# probe: save sphere glow (save 86) straight from the title, one shot
+load devsave 86 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/ps-86.bmp
