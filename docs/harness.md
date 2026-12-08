@@ -3145,11 +3145,27 @@ only developer save 51.
   differed by 425,459 pixels between two originals (wall clock).
   Result (2026-12-08, two originals and ffx-rust): trace events the
   same (2 ranges), 4 of 4 shots 0 pixels apart.
+- `tools/replays/minigame-butterfly.txt`: the butterfly hunt in Macalania
+  Woods from developer save 80 (`mcfr1100`, scenario 2300). `cheat warp
+  241 1` goes to `mcfr0100`, where the hunt is open: walking into the
+  rainbow butterfly (worker 19) starts the timer, with no script request
+  or flag forced (`cheat pos` only shortens the walk). The replay catches
+  two blue butterflies (workers 20 and 23; the map's byte v27 reaches 2),
+  then walks into a red one (at worker 25), which starts a battle, and
+  shoots its command menu. The trace starts after the arrival: the
+  hunt-byte pointer reads unrelated heap on other maps. The shatter into
+  the battle is not shot. Result (2026-12-08, two originals and ffx-rust,
+  two runs in a row): trace events the same (4 ranges), 4 of 4 shots 0
+  pixels apart.
+- Difference found, not fixed: the chocobo icon in the bottom-right
+  corner of `mcfr0100` (shown for about 200 frames after arriving) is
+  drawn sharper by ffx-rust than by either original: 315 pixels in
+  x 1228..1262, y 663..701, the same in four runs, 0 between the
+  originals. Cause not traced. The replay takes shot 1 after the icon
+  has gone.
 - GAP chocobo training: developer saves 82 and 85 start at the Calm Lands
   agency (map 223, entrance 4, scenario 2400); the trainer was not
-  reached. Developer save 80 is Macalania Woods (map 183, `mcfr1100`);
-  whether the butterfly hunt is open there was not checked. Save 81 is
-  map 329 (scenario 2385). Monster Arena
+  reached. Save 81 is map 329 (scenario 2385). Monster Arena
   (devsave 83, map 307) and cactuar (63, 64): not run.
 
 The Windows-native paths in `ffx-harness` (`launcher_command`,
