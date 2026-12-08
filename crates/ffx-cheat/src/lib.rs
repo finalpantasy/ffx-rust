@@ -17,6 +17,8 @@
 //! | `cheat onehit` | in battle: every monster's HP to 1 |
 //! | `cheat hp enemies\|party\|<actor> <n\|full>` | in battle the actors' HP; out of battle (`party` only) the party records' HP in `g_SaveData` |
 //! | `cheat pos <x> <y> <z>` | the player's worker to that point (`AtelSetPos3d(w, x, y, z, 1)`, `0x00870b20`, the worker `AtelGetBasicWork(ctrl 0 +0xa)`), control taken as for a warp |
+//! | `cheat req <worker> <entry> [level]` | queues a request for that worker's entry in the current map's script, as its `req` opcode does: `AtelRegistSignal(0xffff, worker, 0, level, entry)` (`0x0086e990`, level 1 when left out), ctrl work 0 current; refused in battle |
+//! | `cheat worker <n>` | a readout of that worker of the current map's script (`AtelGetBasicWork`, ctrl work 0 current): its type, flags `+0x34`/`+0x36`, level, entry and request queue |
 //! | `cheat give items\|gil\|members\|aeons\|abilities\|stats` | the developers' own fills: `MsDebugFullItem` (every item, 99), `MsDebugFullGill`, `MsDebugFullMember`, `MsDebugFullSummon`, `MsDebugFullCommand` (the PC booster's all abilities), `0x00784b00` (every record 99999 HP, 9999 MP) |
 //! | `cheat gil <n>` | `MsSetGIL(n)` (`0x00785c20`) |
 //! | `cheat apx100 on\|off`, `cheat gilx100 on\|off` | the battle's debug bytes `g_BtlDebugApX100` / `g_BtlDebugGilX100`: a monster's AP or gil times 100 |
@@ -59,6 +61,9 @@ const SCRIPT_CONTEXT: u32 = 0x0132_6b28;
 const CTRL_WORK0: u32 = 0x0132_5ba0;
 const ATEL_GET_BASIC_WORK: u32 = 0x0086_a830;
 const ATEL_SET_POS_3D: u32 = 0x0087_0b20;
+/// `AtelRegistSignal(from, to, kind, level, entry)`: queues a request on worker
+/// `to` of the current ctrl work (the event script's `req` opcodes).
+const ATEL_REGIST_SIGNAL: u32 = 0x0086_e990;
 /// The developers' fills (cdecl, no arguments).
 const DEBUG_FULL_ITEM: u32 = 0x0078_49d0;
 const DEBUG_FULL_GILL: u32 = 0x0078_49c0;
@@ -183,6 +188,15 @@ pub enum Cheat {
     OneHit,
     SetHp(Side, Hp),
     Pos([f32; 3]),
+    /// A request for `entry` of `worker` at `level` (the script's `req`).
+    Req {
+        worker: u16,
+        entry: u16,
+        level: u8,
+    },
+    /// A readout of one worker of the current map's script: flags, level,
+    /// the request queue.
+    Worker(u16),
     Give(Give),
     Gil(u32),
     ApX100(bool),
@@ -255,13 +269,36 @@ impl Cheat {
                 };
                 Ok(Self::Pos([f(1)?, f(2)?, f(3)?]))
             }
+            Some("req") => {
+                let n = |i: usize, max: u32| -> Result<u32, String> {
+                    let v = parse_num(arg(i)?)?;
+                    if v > max {
+                        return Err(format!("req: {v} out of range (at most {max})"));
+                    }
+                    Ok(v)
+                };
+                let level = if words.len() > 3 { n(3, 7)? } else { 1 };
+                Ok(Self::Req {
+                    worker: u16::try_from(n(1, 0xfffe)?).map_err(|e| e.to_string())?,
+                    entry: u16::try_from(n(2, 0xffff)?).map_err(|e| e.to_string())?,
+                    level: u8::try_from(level).map_err(|e| e.to_string())?,
+                })
+            }
+            Some("worker") => {
+                let v = parse_num(arg(1)?)?;
+                u16::try_from(v)
+                    .ok()
+                    .filter(|&w| w != 0xffff)
+                    .map(Self::Worker)
+                    .ok_or_else(|| format!("worker: {v} out of range"))
+            }
             Some("give") => Give::parse(arg(1)?).map(Self::Give),
             Some("gil") => Ok(Self::Gil(parse_num(arg(1)?)?)),
             Some("apx100") => on_off(words.get(1)).map(Self::ApX100),
             Some("gilx100") => on_off(words.get(1)).map(Self::GilX100),
             Some("status") | None => Ok(Self::Status),
             Some(w) => Err(format!(
-                "cheat {w}: warp, pos, battle, encounters, god, kill, onehit, hp, give, gil, apx100, gilx100 or status"
+                "cheat {w}: warp, pos, req, worker, battle, encounters, god, kill, onehit, hp, give, gil, apx100, gilx100 or status"
             )),
         }
     }
@@ -525,6 +562,70 @@ pub fn run<G: Game + ?Sized>(g: &mut G, cheat: &Cheat) -> Result<String, String>
             let w = called?;
             Ok(format!("pos: worker {top} ({w:#x}) to {at:?}"))
         }
+        Cheat::Worker(id) => {
+            refuse_in_battle(g)?;
+            let total: u16 = rd(g, CTRL_WORK0 + 0x10);
+            if id >= total {
+                return Err(format!("worker: {id} past the map's {total} workers"));
+            }
+            let old: u32 = rd(g, SCRIPT_CONTEXT);
+            let ctrl = g.mem().rebase(CTRL_WORK0);
+            wr(g, SCRIPT_CONTEXT, ctrl);
+            let w = g.call(ATEL_GET_BASIC_WORK, &[u32::from(id)]);
+            wr(g, SCRIPT_CONTEXT, old);
+            let w = w?;
+            let hdr: u32 = rd_at(g, w);
+            let kind: u8 = if hdr == 0 { 0xff } else { rd_at(g, hdr) };
+            let flags: u16 = rd_at(g, w + 0x34);
+            let flags2: u16 = rd_at(g, w + 0x36);
+            let lvl: u8 = rd_at(g, w + 0x32);
+            let entry: u16 = rd_at(g, w + 0x2c);
+            let mut queue = Vec::new();
+            let mut n: u32 = rd_at(g, w + 0x80);
+            while n != 0 && queue.len() < 16 {
+                let from: u16 = rd_at(g, n + 0x0a);
+                let st: u8 = rd_at(g, n + 0x0e);
+                let sk: u8 = rd_at(g, n + 0x0f);
+                queue.push(format!(
+                    "from {from:#x} level {} state {} kind {sk}",
+                    st & 0xf,
+                    (st >> 4) & 7
+                ));
+                n = rd_at(g, n);
+            }
+            Ok(format!(
+                "worker {id} ({w:#x}) type {kind} flags {flags:#06x} flags2 {flags2:#06x} level {lvl} entry {entry} queue {queue:?}"
+            ))
+        }
+        Cheat::Req {
+            worker,
+            entry,
+            level,
+        } => {
+            refuse_in_battle(g)?;
+            let old: u32 = rd(g, SCRIPT_CONTEXT);
+            let ctrl = g.mem().rebase(CTRL_WORK0);
+            wr(g, SCRIPT_CONTEXT, ctrl);
+            let r = g.call(
+                ATEL_REGIST_SIGNAL,
+                &[
+                    0xffff,
+                    u32::from(worker),
+                    0,
+                    u32::from(level),
+                    u32::from(entry),
+                ],
+            );
+            wr(g, SCRIPT_CONTEXT, old);
+            match r? {
+                0 => Err(format!(
+                    "req: worker {worker} entry {entry} not queued (no free request node)"
+                )),
+                _ => Ok(format!(
+                    "req: worker {worker} entry {entry} level {level} queued"
+                )),
+            }
+        }
         Cheat::Give(k) => {
             g.call(k.address(), &[])?;
             Ok(format!("give {k:?}: gil now {}", rd::<_, u32>(g, SAVE_GIL)))
@@ -608,10 +709,31 @@ mod tests {
             Ok(Cheat::SetHp(Side::Enemies, Hp::Value(1)))
         );
         assert_eq!(p("status"), Ok(Cheat::Status));
+        assert_eq!(p("worker 70"), Ok(Cheat::Worker(70)));
+        assert!(p("worker 0xffff").is_err());
+        assert!(p("worker").is_err());
         assert_eq!(
             p("pos 493.2 -31.6 333.9"),
             Ok(Cheat::Pos([493.2, -31.6, 333.9]))
         );
+        assert_eq!(
+            p("req 41 16"),
+            Ok(Cheat::Req {
+                worker: 41,
+                entry: 16,
+                level: 1
+            })
+        );
+        assert_eq!(
+            p("req 70 2 3"),
+            Ok(Cheat::Req {
+                worker: 70,
+                entry: 2,
+                level: 3
+            })
+        );
+        assert!(p("req 70 2 9").is_err());
+        assert!(p("req 70").is_err());
         assert_eq!(p("give items"), Ok(Cheat::Give(Give::Items)));
         assert_eq!(p("give summons"), Ok(Cheat::Give(Give::Aeons)));
         assert_eq!(p("gil 0x100"), Ok(Cheat::Gil(256)));

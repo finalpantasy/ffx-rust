@@ -3027,6 +3027,8 @@ battle's end and its rewards.
 | `cheat onehit` | in battle: every living monster (`0x14..0x1c`) at 1 HP |
 | `cheat hp <enemies\|party\|actor> <n\|full>` | in battle the actors' `+0x5d0`; out of battle (party only) the records' HP in `g_SaveData` (`+0x55cc + 0x94 k + 0x1c`) |
 | `cheat pos <x> <y> <z>` | the player's worker there: `AtelSetPos3d(w, x, y, z, 1)` (`0x00870b20`), `w` = `AtelGetBasicWork(ctrl work 0 +0xa)`, ctrl work 0 current for the calls; refused in battle |
+| `cheat req <worker> <entry> [level]` | queues a request for that entry of that worker in the current map's event script, as the script's `req` opcode does: `AtelRegistSignal(0xffff, worker, 0, level, entry)` (`0x0086e990`; level 1 when left out, at most 7), ctrl work 0 current for the call; runs a scripted event (a trigger's talk entry, a switch that enables a trigger) without walking to it; refused in battle |
+| `cheat worker <n>` | a readout of that worker of the current map's script, ctrl work 0 current (`AtelGetBasicWork`, `0x0086a830`): its type (the header's first byte), flags `+0x34` and `+0x36`, level `+0x32`, entry `+0x2c` and request queue (`+0x80`: sender, level, state, kind per node); ffx-rust only until the next hook build |
 | `cheat give items\|gil\|members\|aeons\|abilities\|stats` | the developers' own fills, still in FFX.exe: `MsDebugFullItem` (every item 99), `MsDebugFullGill`, `MsDebugFullMember`, `MsDebugFullSummon`, `MsDebugFullCommand` (the booster's all abilities), `0x00784b00` (every record 99999 HP, 9999 MP) |
 | `cheat gil <n>` | `MsSetGIL(n)` (`0x00785c20`) |
 | `cheat apx100\|gilx100 [on\|off]` | the battle's debug bytes `0x0112a912` / `0x0112a913`: `MsGetItem` multiplies a monster's AP / gil by 100 |
@@ -3099,9 +3101,27 @@ only developer save 51.
   same). ffx-rust's shots keep the back buffer's alpha (the original
   writes 255); `tools/shot-compare.py` compares RGB only, so a viewer
   that shows alpha paints ffx-rust's shots washed out.
-- GAP Remiem race: developer save 84 starts in Remiem Temple (map 290,
-  scenario 2400) beside the blue orb, on foot; in two Rust probes Circle
-  beside the orb changed nothing on the shots. No replay.
+- `tools/replays/minigame-remiem-finish.txt`: the Remiem Temple chocobo
+  race's finish on developer save 84 (map 290, `lmyt0000`, scenario 2400),
+  through `cheat req 102 2`: worker 102 is the finish line (a line
+  trigger), and its entry 2 plays "YOU WIN!", the prize ("Obtained Cloudy
+  Mirror!" on this save) with its description, gives the control back and
+  re-arms the start (worker 41 entry 16 requests worker 70 entry 9).
+  Result (2026-12-08, two originals and ffx-rust): trace events the same
+  (2 ranges), 4 of 4 shots 0 pixels apart.
+- GAP Remiem race start: worker 70 is the talk trigger at (792.4, -31.56,
+  48.9) (box 20, 20, 5); its entry 2 asks for the race (bit 0 of its
+  variable 8 set) or starts it directly (clear). On save 84 Circle in eight
+  directions inside the box did nothing, and `cheat req 70 9` then
+  `cheat req 70 2 3` changed nothing either, on the original and on
+  ffx-rust alike (before and after the finish above), so the start does
+  not take a request in this state. Workers 42-61 are the checkpoints.
+  `cheat worker 70` on ffx-rust (after the walk into its box) shows why:
+  flags `0x0dde`, a request at level 3 running entry 5 (an `end`) that
+  never returns, above the usual level 0 one, while workers 3, 41, 63 and
+  102 hold only the level 0 one (flags `0x049e`); `req 70 9` queues at
+  level 1 behind it and `req 70 2 3` does not start. Not yet run on the
+  original (its hook has `cheat req`, not `cheat worker`).
 - GAP chocobo training: developer saves 82 and 85 start at the Calm Lands
   agency (map 223, entrance 4, scenario 2400); the trainer was not
   reached. Developer save 80 is Macalania Woods (map 183, `mcfr1100`);
