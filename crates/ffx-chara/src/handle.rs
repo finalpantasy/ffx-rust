@@ -1390,7 +1390,7 @@ pub mod bridge {
         if data == 0 {
             let f = game(mem, DATA_READ);
             call(mem, f, &[key]);
-            crate::sys::bridge::ch_read_sync(mem, call);
+            crate::sys::bridge::ch_read_sync(mem, 0, call);
             data = call(mem, exist, &[1, key]);
             if data == 0 {
                 return 0;
@@ -1398,7 +1398,7 @@ pub mod bridge {
         }
         let f = game(mem, CACHE_CHECK_YET);
         if call(mem, f, &[1, key]) == 1 {
-            crate::sys::bridge::ch_read_sync(mem, call);
+            crate::sys::bridge::ch_read_sync(mem, 0, call);
         }
         let f = game(mem, CACHE_USE);
         call(mem, f, &[1, key]);

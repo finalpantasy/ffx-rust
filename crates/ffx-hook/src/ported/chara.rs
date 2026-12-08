@@ -1449,9 +1449,9 @@ ported! {
 
     // ---- round 7
 
-    /// `Ch_ReadSync()`: through the reader's sync entry.
-    Ch_ReadSync @ 0x0082_a5e0 => extern "C" fn ch_read_sync() -> u32 {
-        sy::ch_read_sync(&mut mem(), &mut |_, f, a| super::call_cdecl(f, a))
+    /// `Ch_ReadSync(mode)`: through the reader's sync entry, `mode` passed on.
+    Ch_ReadSync @ 0x0082_a5e0 => extern "C" fn ch_read_sync(mode: u32) -> u32 {
+        sy::ch_read_sync(&mut mem(), mode, &mut |_, f, a| super::call_cdecl(f, a))
     }
     /// `Chr_TableIndex(id)`.
     Chr_TableIndex @ 0x0082_a640 => extern "C" fn chr_table_index(id: u32) -> i32 {

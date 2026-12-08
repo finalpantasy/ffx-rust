@@ -4710,15 +4710,17 @@ fn round7_on(t: &mut Twin) {
     let mut rng = Xorshift(0x7007_0007);
     let slot = t.alloc(12);
     let call = |m: &mut Oracle, f: u32, a: &[u32]| m.call_cdecl(f, a).unwrap();
-    for (g, n) in [(0x0231_0c48u32, 0), (0x0231_0c50, 1), (0x0231_0cc0, 2)] {
+    for (g, n) in [(0x0231_0c48u32, 1), (0x0231_0c50, 1), (0x0231_0cc0, 2)] {
         let rec = recorder(t, slot, n);
         let at = t.a.rebase(g);
         t.put_u32(at, rec);
     }
     for round in 0..6u32 {
         t.put_u32(slot + 8, rng.next());
-        t.check(&format!("Ch_ReadSync {round}"), 0x0082_a5e0, &[], |m| {
-            Res::Int(sy::ch_read_sync(m, &mut |m, f, a| call(m, f, a)))
+        // the tail jump hands the caller's mode on (1 polls, 0 waits)
+        let mode = [0, 1, rng.next()][round as usize % 3];
+        t.check(&format!("Ch_ReadSync {round}"), 0x0082_a5e0, &[mode], |m| {
+            Res::Int(sy::ch_read_sync(m, mode, &mut |m, f, a| call(m, f, a)))
         });
         let p = rng.next();
         t.check(

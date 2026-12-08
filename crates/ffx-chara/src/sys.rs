@@ -91,14 +91,17 @@ pub mod bridge {
     /// The `i8` index step per table entry.
     pub const KIND_STRIDE: Global<i8> = Global::new(0x00c4_967f);
 
-    /// `Ch_ReadSync()` (`0x0082a5e0`): a tail jump through
-    /// [`CD_LIB_08`]; its result.
+    /// `Ch_ReadSync(mode)` (`0x0082a5e0`): a tail jump through
+    /// [`CD_LIB_08`], so the wait there (`CdReadSync_0076c490`) gets the
+    /// caller's `mode` (1: only ask whether a read is pending; any other:
+    /// run the read loop); its result.
     pub fn ch_read_sync<M: Mem>(
         mem: &mut M,
+        mode: u32,
         call: &mut impl FnMut(&mut M, u32, &[u32]) -> u32,
     ) -> u32 {
         let f = CD_LIB_08.get(mem);
-        call(mem, f, &[])
+        call(mem, f, &[mode])
     }
 
     /// `Ch_RomReadEventMGRPsync(p)` (`0x0082a7f0`): [`CD_LIB_80`]`(12,
