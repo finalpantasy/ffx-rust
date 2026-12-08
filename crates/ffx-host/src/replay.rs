@@ -334,6 +334,10 @@ fn step(e: &mut Exec, frame: u32, line: &str) -> Result<Step, String> {
         }
         "loadsave" | "devsave" => load_step(e, frame, &words),
         "battle" => battle_request(e, &words),
+        "cheat" => {
+            let cheat = crate::cheat::Cheat::parse(&words[1..])?;
+            crate::cheat::run(e, &cheat).map(|s| Step::Next(format!("ok {s}")))
+        }
         w if crate::battlekit::Run::is_command(w) => kit_step(e, frame, line),
         "pin" => Ok(Step::Next(format!("ok {}", pin(e)))),
         "audiomark" => {

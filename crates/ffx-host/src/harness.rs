@@ -121,6 +121,8 @@ enum Job {
     LoadSave(String, bool),
     /// `devsave <n> [lockstep]` ([`crate::devsave`]).
     DevSave(i32, bool),
+    /// `cheat ...` ([`crate::cheat`]).
+    Cheat(crate::cheat::Cheat),
     /// Until the range matches or the limit frame.
     WaitFor(Range, Vec<u8>, Vec<u8>, u32),
     /// As `WaitFor`, then the image of that update; the first boundary it
@@ -605,7 +607,11 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
             while let Some(mut job) = jobs.pop_front() {
                 let ready = match job.0 {
                     Job::WaitUntil(f) | Job::Release(f, _) => frame >= f,
-                    Job::Call(..) | Job::Pin | Job::LoadSave(..) | Job::DevSave(..) => true,
+                    Job::Call(..)
+                    | Job::Pin
+                    | Job::LoadSave(..)
+                    | Job::DevSave(..)
+                    | Job::Cheat(..) => true,
                     Job::WaitFor(r, ref value, ref mask, limit) => {
                         frame >= limit || range_matches(e, r, value, mask)
                     }
@@ -689,6 +695,11 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
                     LOCKSTEP.store(true, Ordering::Release);
                     wake();
                 }
+                let _ = reply.send(r.map_or_else(|e| format!("err {e}"), |s| format!("ok {s}")));
+            }
+            Job::Cheat(cheat) => {
+                let r = crate::cheat::run(e, &cheat);
+                crate::log::note(&format!("harness: cheat {cheat:?} at frame {frame}: {r:?}"));
                 let _ = reply.send(r.map_or_else(|e| format!("err {e}"), |s| format!("ok {s}")));
             }
             Job::Kit(_, _, out) => {
@@ -1547,6 +1558,10 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
                 shared,
                 Job::DevSave(n, words.get(2) == Some(&"lockstep")),
             ))
+        }
+        "cheat" => {
+            let cheat = crate::cheat::Cheat::parse(&words[1..])?;
+            Ok(on_game_thread(shared, Job::Cheat(cheat)))
         }
         "shot" => {
             let path = words[1..].join(" ");
