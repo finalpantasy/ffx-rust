@@ -1,0 +1,52 @@
+# Remiem Temple chocobo race, the start and a race with no input
+# (developer save 84, map 290, lmyt0000), through script cheats
+# (docs/harness.md, "Minigame coverage"). Worker 70 is the start's talk
+# trigger; walking into its box queues its touch entry (5) at level 3,
+# which holds that level while the player stands there, so the replay asks for
+# its talk entry (2) at the talk's own level, 7, after activating it
+# (entry 9 at level 4). Its byte variable 8 (save data 0x0112d717) bit 0
+# picks the branch: clear, the gate close-up; set, the "Ride!" prompt. The
+# replay sets it (`cheat var 70 8 0 1`), answers Ride!, and leaves the pad
+# alone: the race starts, the timer runs, the race ends by itself and the
+# field comes back. `cheat pos` twice with a walk between, as on other
+# maps, so the camera follows the player. Lockstep from the load, pinned.
+# Traced: the map words, ctrl work 0's first word, the byte variable.
+# Shots minigame-remiem-race-<n>.bmp: 1 the prompt, 2 the start, 3-6 the
+# race at about 2, 10, 18 and 26 seconds, 7 the field after it.
+load devsave 84 lmyt0000 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+trace 0x0112ca90:16 0x01325ba0:4 0x0112d717:1
+wait 60
+cheat pos 792.4 -31.6 40.9
+wait 30
+press up 4 30
+wait 30
+cheat pos 792.4 -31.6 40.9
+wait 10
+press down 4 30
+press circle 4 60
+wait 200
+cheat var 70 8 0 1
+cheat req 70 9 4
+wait 10
+cheat req 70 2 7
+wait 180
+press circle 4 30
+wait 150
+shot $OUT\minigame-remiem-race-1.bmp
+press circle 4 30
+wait 150
+shot $OUT\minigame-remiem-race-2.bmp
+wait 150
+shot $OUT\minigame-remiem-race-3.bmp
+wait 300
+shot $OUT\minigame-remiem-race-4.bmp
+wait 300
+shot $OUT\minigame-remiem-race-5.bmp
+wait 300
+shot $OUT\minigame-remiem-race-6.bmp
+wait 450
+shot $OUT\minigame-remiem-race-7.bmp
+wait 60

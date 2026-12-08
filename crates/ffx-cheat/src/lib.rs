@@ -19,6 +19,7 @@
 //! | `cheat pos <x> <y> <z>` | the player's worker to that point (`AtelSetPos3d(w, x, y, z, 1)`, `0x00870b20`, the worker `AtelGetBasicWork(ctrl 0 +0xa)`), control taken as for a warp |
 //! | `cheat req <worker> <entry> [level]` | queues a request for that worker's entry in the current map's script, as its `req` opcode does: `AtelRegistSignal(0xffff, worker, 0, level, entry)` (`0x0086e990`, level 1 when left out), ctrl work 0 current; refused in battle |
 //! | `cheat worker <n>` | a readout of that worker of the current map's script (`AtelGetBasicWork`, ctrl work 0 current): its type, flags `+0x34`/`+0x36`, level, entry and request queue |
+//! | `cheat var <worker> <var> [index] [value]` | reads (with `value`, stores) element `index` of that worker's script variable, resolved as `AtelGetRealVarAdrs` does (descriptor storage, type, offset; the index clamped to the length) |
 //! | `cheat give items\|gil\|members\|aeons\|abilities\|stats` | the developers' own fills: `MsDebugFullItem` (every item, 99), `MsDebugFullGill`, `MsDebugFullMember`, `MsDebugFullSummon`, `MsDebugFullCommand` (the PC booster's all abilities), `0x00784b00` (every record 99999 HP, 9999 MP) |
 //! | `cheat gil <n>` | `MsSetGIL(n)` (`0x00785c20`) |
 //! | `cheat apx100 on\|off`, `cheat gilx100 on\|off` | the battle's debug bytes `g_BtlDebugApX100` / `g_BtlDebugGilX100`: a monster's AP or gil times 100 |
@@ -197,6 +198,14 @@ pub enum Cheat {
     /// A readout of one worker of the current map's script: flags, level,
     /// the request queue.
     Worker(u16),
+    /// A script variable of a worker of the current map: `var` of its
+    /// descriptor table, element `index`; with `value`, stored.
+    Var {
+        worker: u16,
+        var: u16,
+        index: u16,
+        value: Option<u32>,
+    },
     Give(Give),
     Gil(u32),
     ApX100(bool),
@@ -284,6 +293,15 @@ impl Cheat {
                     level: u8::try_from(level).map_err(|e| e.to_string())?,
                 })
             }
+            Some("var") => {
+                let n = |i: usize| narrow::<u16>(arg(i)?);
+                Ok(Self::Var {
+                    worker: n(1)?,
+                    var: n(2)?,
+                    index: if words.len() > 3 { n(3)? } else { 0 },
+                    value: words.get(4).map(|w| parse_num(w)).transpose()?,
+                })
+            }
             Some("worker") => {
                 let v = parse_num(arg(1)?)?;
                 u16::try_from(v)
@@ -298,7 +316,7 @@ impl Cheat {
             Some("gilx100") => on_off(words.get(1)).map(Self::GilX100),
             Some("status") | None => Ok(Self::Status),
             Some(w) => Err(format!(
-                "cheat {w}: warp, pos, req, worker, battle, encounters, god, kill, onehit, hp, give, gil, apx100, gilx100 or status"
+                "cheat {w}: warp, pos, req, worker, var, battle, encounters, god, kill, onehit, hp, give, gil, apx100, gilx100 or status"
             )),
         }
     }
@@ -344,6 +362,70 @@ fn rd_at<G: Game + ?Sized, T: ffx_bridge::Value>(g: &G, at: u32) -> T {
 
 fn wr_at<G: Game + ?Sized, T: ffx_bridge::Value>(g: &G, at: u32, v: T) {
     g.mem().write(at, v);
+}
+
+/// Worker `id` of the current map's script (`AtelGetBasicWork` with ctrl
+/// work 0 current), refused past the map's workers.
+fn script_worker<G: Game + ?Sized>(g: &mut G, id: u16) -> Result<u32, String> {
+    let total: u16 = rd(g, CTRL_WORK0 + 0x10);
+    if id >= total {
+        return Err(format!("worker {id} past the map's {total} workers"));
+    }
+    let old: u32 = rd(g, SCRIPT_CONTEXT);
+    let ctrl = g.mem().rebase(CTRL_WORK0);
+    wr(g, SCRIPT_CONTEXT, ctrl);
+    let w = g.call(ATEL_GET_BASIC_WORK, &[u32::from(id)]);
+    wr(g, SCRIPT_CONTEXT, old);
+    w
+}
+
+/// Where variable `var` of worker `w` keeps element `index`, as
+/// `AtelGetRealVarAdrs` and `AtelGetValueAdrs` resolve it
+/// (docs/formats/script.md, "Variables"): the descriptor at block +
+/// header `+0x14`, storage in bits 25-27, type in 28-31, offset in 0-23;
+/// the index clamped to the length. Gives (address, type, length).
+fn var_address<G: Game + ?Sized>(
+    g: &G,
+    w: u32,
+    var: u16,
+    index: u16,
+) -> Result<(u32, u32, u16), String> {
+    let hdr: u32 = rd_at(g, w);
+    let block: u32 = rd_at(g, w + 4);
+    if hdr == 0 || block == 0 {
+        return Err("var: the worker has no script".into());
+    }
+    let table = block.wrapping_add(rd_at::<_, u32>(g, hdr + 0x14));
+    let d = table + u32::from(var) * 8;
+    let word: u32 = rd_at(g, d);
+    let len: u16 = rd_at(g, d + 4);
+    let ty = word >> 28;
+    let base = match (word >> 25) & 7 {
+        0 => rd_at::<_, u32>(g, g.mem().rebase(CTRL_WORK0) + 0x2c),
+        1 => rd_at::<_, u32>(g, g.mem().rebase(CTRL_WORK0) + 0x30),
+        k @ 2..=4 => block.wrapping_add(rd_at::<_, u32>(g, hdr + 0x28 + (k - 2) * 4)),
+        5 => w + 0x48,
+        6 => block.wrapping_add(rd_at::<_, u32>(g, block + 0x20)),
+        _ => 0,
+    };
+    if base == 0 || ty > 6 {
+        return Err(format!("var: v{var} has no storage (word {word:#010x})"));
+    }
+    let size = match ty {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        _ => 4,
+    };
+    let i = u32::from(index.min(len.max(1) - 1));
+    Ok((base + (word & 0x00ff_ffff) + i * size, ty, len))
+}
+
+fn read_var<G: Game + ?Sized>(g: &G, at: u32, ty: u32) -> u32 {
+    match ty {
+        0 | 1 => u32::from(rd_at::<_, u8>(g, at)),
+        2 | 3 => u32::from(rd_at::<_, u16>(g, at)),
+        _ => rd_at(g, at),
+    }
 }
 
 fn in_battle<G: Game + ?Sized>(g: &G) -> bool {
@@ -562,18 +644,35 @@ pub fn run<G: Game + ?Sized>(g: &mut G, cheat: &Cheat) -> Result<String, String>
             let w = called?;
             Ok(format!("pos: worker {top} ({w:#x}) to {at:?}"))
         }
+        Cheat::Var {
+            worker,
+            var,
+            index,
+            value,
+        } => {
+            refuse_in_battle(g)?;
+            let w = script_worker(g, worker)?;
+            let (at, ty, len) = var_address(g, w, var, index)?;
+            let old = read_var(g, at, ty);
+            if let Some(v) = value {
+                match ty {
+                    0 | 1 => wr_at(g, at, v.to_le_bytes()[0]),
+                    2 | 3 => wr_at(
+                        g,
+                        at,
+                        u16::from_le_bytes([v.to_le_bytes()[0], v.to_le_bytes()[1]]),
+                    ),
+                    _ => wr_at(g, at, v),
+                }
+            }
+            let now = read_var(g, at, ty);
+            Ok(format!(
+                "var: worker {worker} v{var}[{index}] (type {ty}, length {len}, {at:#x}) {old:#x} -> {now:#x}"
+            ))
+        }
         Cheat::Worker(id) => {
             refuse_in_battle(g)?;
-            let total: u16 = rd(g, CTRL_WORK0 + 0x10);
-            if id >= total {
-                return Err(format!("worker: {id} past the map's {total} workers"));
-            }
-            let old: u32 = rd(g, SCRIPT_CONTEXT);
-            let ctrl = g.mem().rebase(CTRL_WORK0);
-            wr(g, SCRIPT_CONTEXT, ctrl);
-            let w = g.call(ATEL_GET_BASIC_WORK, &[u32::from(id)]);
-            wr(g, SCRIPT_CONTEXT, old);
-            let w = w?;
+            let w = script_worker(g, id)?;
             let hdr: u32 = rd_at(g, w);
             let kind: u8 = if hdr == 0 { 0xff } else { rd_at(g, hdr) };
             let flags: u16 = rd_at(g, w + 0x34);
@@ -710,6 +809,25 @@ mod tests {
         );
         assert_eq!(p("status"), Ok(Cheat::Status));
         assert_eq!(p("worker 70"), Ok(Cheat::Worker(70)));
+        assert_eq!(
+            p("var 70 8 1"),
+            Ok(Cheat::Var {
+                worker: 70,
+                var: 8,
+                index: 1,
+                value: None
+            })
+        );
+        assert_eq!(
+            p("var 70 8 1 0x3"),
+            Ok(Cheat::Var {
+                worker: 70,
+                var: 8,
+                index: 1,
+                value: Some(3)
+            })
+        );
+        assert!(p("var 70").is_err());
         assert!(p("worker 0xffff").is_err());
         assert!(p("worker").is_err());
         assert_eq!(

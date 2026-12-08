@@ -5,9 +5,8 @@
 # camera on the finish, the prize ("Obtained Cloudy Mirror!" on this save)
 # and its description, then gives the control back on the race field and
 # re-arms the start (worker 41 entry 16 requests worker 70 entry 9).
-# The start itself (worker 70 entry 2, the talk) takes no request on this
-# save on either side, so the race is not run here (docs/harness.md,
-# "Minigame coverage"). Lockstep from the load, pinned. Traced: the map
+# The race itself is minigame-remiem-race (docs/harness.md, "Minigame
+# coverage"). Lockstep from the load, pinned. Traced: the map
 # words, ctrl work 0's first word.
 # Shots minigame-remiem-finish-<n>.bmp: 1 "YOU WIN!", 2 the prize window,
 # 3 its description, 4 the field after it.
