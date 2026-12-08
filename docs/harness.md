@@ -3202,16 +3202,19 @@ First comparison (2026-12-08; runs r1, o1 and o2 in
   temple, saves 2 and 4), and in part d saves 86, 88, 89, 90, 91, 92, 95,
   96, 97, 98, 102, 103, 104, 105, 107, 108 and 109.
 
-Two kinds of difference so far. First, the fog of Baaj (`bjyt04`, save 2):
-ffx-rust.exe draws it as large opaque white shapes, whether the save is
-loaded from the title (`probe-fog-direct`) or from the field
-(`probe-fog-chain`), and the v0.1.0-test1 release does the same. The
-original with every hook installed (`replay ... ` without `original`) draws
-it right, so the cause is in the host, not in a ported function. A
-draw-stream capture of both (`probe-fog-gate`, drawdiff) shows the same
-draws, states and textures, so the difference is in the data of those
-draws. Second, the airship deck (save 108) misses its dark cloud layer, and
-Zanarkand's pyreflies (save 96) are in other places.
+What differs is what moves over time: the fog of Baaj (`bjyt04`, saves 2
+and 4) is thinner, the airship's clouds (save 108) are lighter, the sky
+scrolls elsewhere (102), and Zanarkand's pyreflies (96) are in other
+places. Save 2 loaded from the title (`probe-fog-direct`) shows it too, so
+it does not come from chaining the saves. ffx-rust.exe's frames equal those
+of the original with every hook installed (`hooks` mode, 0 pixels), and both
+differ from the original without hooks: the cause is a ported function.
+
+An earlier reading of these shots saw opaque white fog, sprites and
+minimaps. That was the shots, not the game: ffx-rust.exe wrote the back
+buffer's alpha byte into its BMPs, which image viewers show as
+transparency. The shot writer now writes alpha 255 (`harness.rs`, `bmp`);
+the comparison never read alpha, so its counts above stand.
 
 ## Tests
 
