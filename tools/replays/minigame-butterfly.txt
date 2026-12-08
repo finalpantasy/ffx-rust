@@ -1,0 +1,60 @@
+# Butterfly hunt in Macalania Woods (developer save 80: map 183, mcfr1100,
+# scenario 2300). mcfr1100 itself has no hunt, so `cheat warp 241 1` goes
+# to mcfr0100, where the rainbow butterfly is out on this save. No script
+# request or flag is forced: `cheat pos` puts Tidus beside a butterfly and
+# the d-pad walks him into it, which starts the hunt (rainbow) or catches
+# it. The wait after the warp lets the old map's ready flag clear first.
+# Positions are the butterflies' own during the hunt (workers 19, 20,
+# 23, 25). Two blue ones count; the red one starts a battle, and the replay
+# waits for command input (0x023cc08c = 2). Lockstep from the load, pinned.
+# Traced from the arrival in mcfr0100 (the pointer below is only meaningful
+# there): the map words, ctrl work 0's first word, the battle word
+# 0x0112a8e0, and the map's shared bytes v26/v27 (hunt on, blue catches):
+# storage 6 offsets 0x41/0x42, event data at script +0x155ec, so
+# g_AtelEventEbpAddr64 + 0x1566d.
+# Shots minigame-butterfly-<n>.bmp: 1 the rainbow butterfly, 2 the hunt's
+# timer after one blue catch, 3 after the second, 4 the battle's command
+# menu. The shatter into the battle is not shot (wall clock).
+load devsave 80 mcfr1100 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+cheat warp 241 1
+wait 10
+waitfor 0x0112ca90:2 f100 ffff 4000
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+pin
+trace 0x0112ca90:16 0x01325ba0:4 0x0112a8e0:4 *0x013270f8+0x1566d:2
+wait 37
+cheat pos -149.6 -36.37 -200.9
+wait 240
+shot $OUT\minigame-butterfly-1.bmp
+press up 10 30
+waitfor *0x013270f8+0x1566d:1 01 ff 600
+wait 90
+cheat pos -58.1 -36.7 -214.1
+wait 20
+press up 10 30
+waitfor *0x013270f8+0x1566e:1 01 ff 300
+wait 30
+shot $OUT\minigame-butterfly-2.bmp
+cheat pos 54.3 16.9 -197.0
+wait 15
+press down 3 10
+press up 3 10
+press left 3 10
+press right 3 10
+waitfor *0x013270f8+0x1566e:1 02 ff 300
+wait 40
+shot $OUT\minigame-butterfly-3.bmp
+cheat pos 186.4 41.4 -154.9
+wait 15
+press down 3 10
+press up 3 10
+press left 3 10
+press right 3 10
+waitfor 0x023cc08c:4 02000000 ffffffff 3000
+wait 30
+shot $OUT\minigame-butterfly-4.bmp
+wait 60
