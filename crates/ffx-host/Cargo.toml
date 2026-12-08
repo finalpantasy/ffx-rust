@@ -78,6 +78,7 @@ xr = ["gfx-wgpu", "dep:openxr", "dep:ash"]
 
 [dependencies]
 ffx-bridge.workspace = true
+ffx-cheat.workspace = true
 ffx-core.workspace = true
 ffx-fpu.workspace = true
 ffx-gfx.workspace = true

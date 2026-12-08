@@ -3007,15 +3007,20 @@ and wins it in 4 turns, back on the field.
 
 Harness commands (and in-process replay lines) that skip what a test
 would otherwise play through: walking to a place, grinding a fight,
-dying on purpose. `crates/ffx-host/src/cheat.rs`, ffx-rust only (the
-hook does not serve them). Each goes through the game's own state or
-code, so what follows is the game's: the map's load, the KO, the
+dying on purpose. The logic is `crates/ffx-cheat` over a small `Game`
+trait (memory, a cdecl call, leaving the title); ffx-rust serves it
+through `crates/ffx-host/src/cheat.rs` (harness command and replay line)
+and the hook through `crates/ffx-hook/src/cheat.rs` (harness command, at
+the next frame boundary on the main thread), so a replay's cheat lines
+run the same on both. On the hook a warp from the title is refused
+(`loadsave` or `devsave` first). Each goes through the game's own state
+or code, so what follows is the game's: the map's load, the KO, the
 battle's end and its rewards.
 
 | Command | Does |
 |---|---|
-| `cheat warp <map> [entrance]` | `AtelSetEventJump2(map, entrance, 1)` with the control taken (`devsave::jump`); refused in battle |
-| `cheat battle <field> <group> <formation>` | the battle now (`requests::ask_battle`, as the `battle` line) |
+| `cheat warp <map> [entrance]` | `AtelSetEventJump2(map, entrance, 1)` with the control taken (`ffx_cheat::jump`); refused in battle |
+| `cheat battle <field> <group> <formation>` | the battle now (`ffx_cheat::ask_battle`: `g_BtlFieldIndex`, `ResetEncountExe(1)`, `g_BtlExe` 1) |
 | `cheat encounters off\|on\|x10` | `g_EncountMode` `0x00c421d8`: 0, 1, 2 (ten times the steps) |
 | `cheat god [on\|off]` | the PC booster `g_BtlCheatPowerup` `0x012fb7cc`: party HP, MP and overdrive full at each turn |
 | `cheat kill [enemies\|party\|<actor>]` | in battle: HP 0, then `MsDamageCheckDeath(i, j, 0, 0)` (`0x0078c740`) with the first living actor of the other side as `i` |

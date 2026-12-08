@@ -1,0 +1,46 @@
+# Developer cheats on FFX.exe through the hook harness (docs/harness.md,
+# "Developer cheats"): the lines of cheat-proof.txt with the hook's waits
+# (waitfor on memory) instead of ffx-rust's waitstate. Run with replay.exe
+# (original). Save slot 29 is Mi'ihen Highroad (map 18).
+load direct 29
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+cheat status
+cheat encounters off
+cheat god on
+# a battle on demand; one hit, then the game's own KO for every monster
+cheat battle 10 0 8
+waitfor 0x0112a8e0:1 01 ff 900
+wait 240
+cheat status
+cheat onehit
+cheat kill enemies
+wait 120
+press circle 4 60
+press circle 4 60
+press circle 4 60
+press circle 4 60
+waitfor 0x0112a8e0:1 00 ff 3000
+cheat hp party 1
+cheat hp party full
+# warp to Remiem (map 290), move, fill, set gil and the x100 bytes
+cheat warp 290 0
+waitfor 0x0112ca90:2 2201 ffff 600
+wait 120
+cheat pos 493.2 -31.6 333.9
+wait 30
+cheat status
+cheat give items
+cheat give gil
+cheat give members
+cheat give aeons
+cheat give abilities
+cheat give stats
+cheat gil 123456
+cheat apx100 on
+cheat gilx100 on
+cheat status
+# blitzball's pitch (map 347, bltz0200)
+cheat warp 347 0
+waitfor 0x0112ca90:2 5b01 ffff 600
+wait 240
+cheat status

@@ -1308,6 +1308,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ffx-cheat"
+version = "0.1.0"
+dependencies = [
+ "ffx-bridge",
+]
+
+[[package]]
 name = "ffx-cli"
 version = "0.1.0"
 dependencies = [
@@ -1441,6 +1448,7 @@ dependencies = [
  "ffx-battle",
  "ffx-bridge",
  "ffx-chara",
+ "ffx-cheat",
  "ffx-core",
  "ffx-draw",
  "ffx-field",
@@ -1482,6 +1490,7 @@ dependencies = [
  "cpal",
  "egui 0.37.0",
  "ffx-bridge",
+ "ffx-cheat",
  "ffx-core",
  "ffx-dxbc",
  "ffx-fpu",

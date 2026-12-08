@@ -109,6 +109,8 @@ pub enum Outcome {
 #[cfg(all(windows, target_arch = "x86"))]
 pub mod audio_wav;
 #[cfg(all(windows, target_arch = "x86"))]
+pub mod cheat;
+#[cfg(all(windows, target_arch = "x86"))]
 pub mod coverage;
 #[cfg(all(windows, target_arch = "x86"))]
 pub mod devsave;

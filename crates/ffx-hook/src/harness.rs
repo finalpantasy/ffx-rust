@@ -1064,6 +1064,8 @@ enum Job {
     /// Load developer save `.0` (`devsave`, [`crate::devsave`]); `.1` as
     /// for `LoadSave`.
     DevSave(i32, bool),
+    /// A developer cheat (`cheat`, [`crate::cheat`]).
+    Cheat(ffx_cheat::Cheat),
     /// Until the bytes at the range equal the value (under the mask), or
     /// the frame limit passes: `(range, value, mask, limit frame)`.
     WaitFor(TraceRange, Vec<u8>, Vec<u8>, u32),
@@ -1519,7 +1521,8 @@ fn run_main_jobs(frame: u32) {
                     | Job::FpuControl
                     | Job::Pin
                     | Job::LoadSave(..)
-                    | Job::DevSave(..) => true,
+                    | Job::DevSave(..)
+                    | Job::Cheat(_) => true,
                     Job::WaitFor(ref r, ref value, ref mask, limit) => {
                         frame >= limit || range_matches(r, value, mask)
                     }
@@ -1633,6 +1636,11 @@ fn run_main_jobs(frame: u32) {
                     ALLOWED.store(frame, Ordering::Release);
                     LOCKSTEP.store(true, Ordering::Release);
                 }
+                let _ = reply.send(r.map_or_else(|e| format!("err {e}"), |s| format!("ok {s}")));
+            }
+            Job::Cheat(cheat) => {
+                let r = ffx_cheat::run(&mut crate::cheat::HookGame, &cheat);
+                log(&format!("cheat {cheat:?} at frame {frame}: {r:?}"));
                 let _ = reply.send(r.map_or_else(|e| format!("err {e}"), |s| format!("ok {s}")));
             }
             Job::DevSave(n, lockstep) => {
@@ -2931,6 +2939,7 @@ fn command(line: &str) -> Result<String, String> {
                 .map_err(|e| format!("developer save number: {e}"))?;
             on_game_thread(Job::DevSave(n, words.get(2) == Some(&"lockstep")))
         }
+        "cheat" => on_game_thread(Job::Cheat(ffx_cheat::Cheat::parse(&words[1..])?)),
         "threads" => list_threads(),
         "iggyplayers" => iggy_players(),
         "stacks" => thread_stacks(),

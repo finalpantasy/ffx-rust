@@ -250,6 +250,7 @@ fn set_started(e: &Exec, st: Started) {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per replay command
 fn step(e: &mut Exec, frame: u32, line: &str) -> Result<Step, String> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let arg = |i: usize| words.get(i).copied().ok_or("missing argument");
@@ -334,10 +335,9 @@ fn step(e: &mut Exec, frame: u32, line: &str) -> Result<Step, String> {
         }
         "loadsave" | "devsave" => load_step(e, frame, &words),
         "battle" => battle_request(e, &words),
-        "cheat" => {
-            let cheat = crate::cheat::Cheat::parse(&words[1..])?;
-            crate::cheat::run(e, &cheat).map(|s| Step::Next(format!("ok {s}")))
-        }
+        "cheat" => crate::cheat::Cheat::parse(&words[1..])
+            .and_then(|c| crate::cheat::run(e, &c))
+            .map(|s| Step::Next(format!("ok {s}"))),
         w if crate::battlekit::Run::is_command(w) => kit_step(e, frame, line),
         "pin" => Ok(Step::Next(format!("ok {}", pin(e)))),
         "audiomark" => {
