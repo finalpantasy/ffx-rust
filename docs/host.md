@@ -794,6 +794,36 @@ python3 -I ../../tools/host-profile.py /tmp/s.pc.tsv --top 40
 The test prints `speed: N updates, M flips in S s` and runs without the
 recording, as `ffx-rust.exe` does (`FFX_NOU_RECORD=1` keeps it).
 
+**Field and battle profile (2026-12-08, hostgaps).** Windows, harness,
+lockstep, `minigame-belgemine` (developer save 84), the stack sampler
+over 916 updates of the hall's dialog ("field") and 826 of the battle's
+menus, symbolized with `llvm-symbolizer` against the release build's
+PDB. Field: 59 updates a second, the main thread 7.1 ms of CPU an
+update, the render thread 7.45 ms a flip. `frametime`: the battle 11.4 ms
+of wall time an update, the field 19.6 ms. Where it goes:
+
+- **Waits on the job threads.** The main thread's longest blocks are
+  `JobScheduleWait_Ch_CalcMiddle_Batch` (1.5-2.5 s a window) and
+  `JobScheduleWait_Ch_Cloth_PerCharacter` (1.2-2.1 s): 3-4 ms an update.
+  The cloth job waits for the render thread's queued flips ("The cloth
+  race"), so in lockstep the two threads run partly in turn; under a
+  loaded CPU these waits stretch (a BelowNormal run took 508 s where
+  one alone took 76 s).
+- **Dispatch.** About 30 % of the main thread's CPU is the call path
+  between ports: `Exec as Router::call` 9 % of all main-thread samples,
+  `route::call` 5.6 %, `RawMem as Host::call` 2.3 %, `call_direct` and
+  `call_in` 1.3 % and 1.2 %, `memcpy` (VCRUNTIME) 3.3 %. Inside
+  `Router::call` the hot instructions are the port table's key compare
+  (its buckets are 64 bytes: `Slot` holds the whole `Entry`; about
+  15,000 ports, past L2) and `PortHits`' per-port counter increment;
+  `route::call` and `Host::call` copy the stack words with `memcpy` into
+  a pooled `Vec` at every call. A per-address cache of the resolved
+  port and arguments passed without the copy would remove most of it.
+- **The rest is flat**: `matrix::bridge::rotate` 2.2 %, mesh and font
+  draws about 1 % each; on the render thread the D3D11 layer
+  (`D3d11::op` 5.3 % in the driver, `Arena::read_bytes` 3.1 %,
+  `copy_constant_buffer` 1.9 %), about 6,000 layer calls a frame.
+
 **Import counts** (2026-12-02, lane guestrender). `FFX_HOST_IMPORT_PROF=1`
 (or the harness's `importprof on`) counts every import call and, for the
 C runtime's block functions, the bytes they move, by import index
