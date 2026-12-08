@@ -3,12 +3,12 @@
 # worker 16 entry 2 at the talk level, as speaking to Belgemine would. The
 # script plays her lines, swaps the party out for Yuna alone and starts
 # the battle; the replay waits for command input (0x023cc08c = 2) and
-# opens Summon (these battles allow Summon only). The two confirm presses
-# on the aeon list are not taken on either side yet (docs/harness.md,
-# "Minigame coverage"). Lockstep from the load, pinned. Traced: the map
-# words, ctrl work 0's first word.
+# opens Summon (these battles allow Summon only) and summons Ifrit: the
+# list refuses Valefor here (actor 8 unable to act, TOCheckBtlCommandUse
+# -1; docs/harness.md, "Minigame coverage"). Lockstep from the load,
+# pinned. Traced: the map words, ctrl work 0's first word.
 # Shots minigame-belgemine-<n>.bmp: 1 her line in the hall, 2 the command
-# menu, 3 the aeon list, 4 the aeon list 630 frames later.
+# menu, 3 the aeon list, 4 Ifrit out, its command menu.
 load devsave 84 lmyt0000 lockstep
 lockstep on
 pin
@@ -35,6 +35,8 @@ press down 4 30
 press circle 4 30
 wait 60
 shot $OUT\minigame-belgemine-3.bmp
+press down 4 30
+wait 30
 press circle 4 30
 wait 30
 press circle 4 30

@@ -3135,17 +3135,16 @@ only developer save 51.
   (`SetBattleEndStatus` 769, `BtlLabelExe` `0x1be0000`) and the battle.
   The replay waits for command input (`0x023cc08c` = 2), then opens
   Summon (Valefor, Ifrit, Ixion). These battles allow Summon only.
-  Open: the confirm on the aeon list is not taken on either side (two
-  presses 30 frames apart). Probes on ffx-rust (2026-12-08) show the
-  list refuses confirm and cancel but not the cursor: a 120-frame
-  wait first, a 10-frame circle hold, a wait for `0x023cc08c` = 2,
-  cross and square all leave it open, while down moves the cursor to
-  Ifrit (the help line and the aeon panel follow). Press timing is
-  not the cause; the confirm handler itself waits on something (an
-  aeon load is the first guess, unchecked). The shatter into the battle is not shot:
-  that frame differed by 425,459 pixels between two originals (wall
-  clock). Result (2026-12-08, two originals and ffx-rust): trace events
-  the same (2 ranges), 4 of 4 shots 0 pixels apart.
+  Valefor cannot be summoned here: actor 8 is unable to act
+  (`MsChrUnableToAct_0079a080` 1), so `TOCheckBtlCommandUse(1, 8)`
+  gives -1 and the confirm is refused (click 3) on either side; the
+  aeon ids 9..0x11 give 0xff. The replay moves down to Ifrit and
+  confirms; shot 4 is Ifrit out with its commands (Attack, Meteor
+  Strike, Blk Magic). Found with replay `call` lines on the open list
+  (2026-12-08). The shatter into the battle is not shot: that frame
+  differed by 425,459 pixels between two originals (wall clock).
+  Result (2026-12-08, two originals and ffx-rust): trace events the
+  same (2 ranges), 4 of 4 shots 0 pixels apart.
 - GAP chocobo training: developer saves 82 and 85 start at the Calm Lands
   agency (map 223, entrance 4, scenario 2400); the trainer was not
   reached. Developer save 80 is Macalania Woods (map 183, `mcfr1100`);
