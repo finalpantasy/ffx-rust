@@ -1,0 +1,13 @@
+# probe: save 1 then 2 from the field
+load devsave 1 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+devsave 2 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/pf-a.bmp
+wait 240
+shot $OUT/pf-b.bmp

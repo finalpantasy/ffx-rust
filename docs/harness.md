@@ -3157,6 +3157,46 @@ The Windows-native paths in `ffx-harness` (`launcher_command`,
 (`cargo test -p ffx-harness --lib`); no original-game run went through them
 in this lane's last round, only the Rust side of the replay above.
 
+## Story tour
+
+`story-tour-a1`, `-a2`, `-b`, `-c` and `-d` (in `run-all.sh --extra`) load
+all 110 developer saves, one after another in five runs, each from the field
+with `devsave N lockstep`, and take a screenshot 60 updates after the map's
+field-ready flag (0x01325d94). They trace the map words and ctrl work 0's
+first word. Part a1 holds saves 1 to 6, a2 saves 7 to 28, b 29 to 56, c 57 to
+83 and d 84 to 110.
+
+The split after save 6: the original (`FFX.exe` with or without the hook)
+stops with an access violation when save 7 loads over save 6's Besaid scene.
+TkUpdateEventJump → TkInitScene → AtelEventRemove → MsEventEffectFree
+(0x00788b90) frees a stale event effect through user_aligned_free (0x006fb6c0);
+the fault is at FFX.exe+0x2fb6ef. ffx-rust.exe survives it. Part a2 starts
+save 7 from the title.
+
+First comparison (2026-12-08; runs r1, o1 and o2 in
+`cheat-orig/runs/tours`):
+
+- The traces are equal in all five parts.
+- 88 of the 110 shots are equal pixel for pixel. In a2 and b, nine shots
+  differ between the two original runs by 92 % or more (BLIND); ffx-rust.exe
+  matches one of them exactly.
+- Within noise: b-44 and c-76 differ by one pixel, and b-55 differs by
+  1,496 pixels where the two originals differ by 18,416.
+- 19 shots differ where the two originals agree: a1-2 and a1-4 (Baaj
+  temple, saves 2 and 4), and in part d saves 86, 88, 89, 90, 91, 92, 95,
+  96, 97, 98, 102, 103, 104, 105, 107, 108 and 109.
+
+Two kinds of difference so far. First, the fog of Baaj (`bjyt04`, save 2):
+ffx-rust.exe draws it as large opaque white shapes, whether the save is
+loaded from the title (`probe-fog-direct`) or from the field
+(`probe-fog-chain`), and the v0.1.0-test1 release does the same. The
+original with every hook installed (`replay ... ` without `original`) draws
+it right, so the cause is in the host, not in a ported function. A
+draw-stream capture of both (`probe-fog-gate`, drawdiff) shows the same
+draws, states and textures, so the difference is in the data of those
+draws. Second, the airship deck (save 108) misses its dark cloud layer, and
+Zanarkand's pyreflies (save 96) are in other places.
+
 ## Tests
 
 `crates/ffx-harness` launches the game (`Game::launch`, background mode)

@@ -1,0 +1,42 @@
+# Story tour, part a1: developer saves 1 to 6, one after another in one run,
+# each from the field (`devsave N lockstep` mid-replay) with a screenshot once its map is
+# ready (the field-ready flag, 0x01325d94). Shows that every developer save loads and
+# draws in ffx-rust as in the original. The tour stops at save 6: the original stops
+# with an access violation when save 7 loads over save 6's Besaid scene
+# (MsEventEffectFree frees a stale event effect; docs/harness.md, "Story tour"),
+# so part a2 starts save 7 from the title.
+# Lockstep from the first load, pinned. Traced: the map words, ctrl work 0's first word.
+# Shots: one per save, named by the save's number.
+load devsave 1 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+trace 0x0112ca90:16 0x0112d67c:2
+shot $OUT/story-tour-a1-1.bmp
+devsave 2 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-a1-2.bmp
+devsave 3 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-a1-3.bmp
+devsave 4 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-a1-4.bmp
+devsave 5 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-a1-5.bmp
+devsave 6 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-a1-6.bmp
+wait 30

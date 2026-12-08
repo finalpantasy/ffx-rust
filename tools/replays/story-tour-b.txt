@@ -1,0 +1,149 @@
+# Story tour, part b: developer saves 29 to 56, one after another in one run,
+# each from the field (`devsave N lockstep` mid-replay) with a screenshot once its map is
+# ready (the field-ready flag, 0x01325d94). Shows that every developer save loads and
+# draws in ffx-rust as in the original. 
+# Lockstep from the first load, pinned. Traced: the map words, ctrl work 0's first word.
+# Shots: one per save, named by the save's number.
+load devsave 29 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+trace 0x0112ca90:16 0x0112d67c:2
+shot $OUT/story-tour-b-29.bmp
+devsave 30 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-30.bmp
+devsave 31 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-31.bmp
+devsave 32 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-32.bmp
+devsave 33 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-33.bmp
+devsave 34 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-34.bmp
+devsave 35 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-35.bmp
+devsave 36 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-36.bmp
+devsave 37 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-37.bmp
+devsave 38 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-38.bmp
+devsave 39 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-39.bmp
+devsave 40 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-40.bmp
+devsave 41 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-41.bmp
+devsave 42 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-42.bmp
+devsave 43 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-43.bmp
+devsave 44 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-44.bmp
+devsave 45 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-45.bmp
+devsave 46 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-46.bmp
+devsave 47 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-47.bmp
+devsave 48 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-48.bmp
+devsave 49 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-49.bmp
+devsave 50 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-50.bmp
+devsave 51 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-51.bmp
+devsave 52 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-52.bmp
+devsave 53 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-53.bmp
+devsave 54 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-54.bmp
+devsave 55 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-55.bmp
+devsave 56 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-b-56.bmp
+wait 30

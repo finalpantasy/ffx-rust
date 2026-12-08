@@ -1,0 +1,10 @@
+# probe: draw-stream capture of Baaj (save 2) 60 updates after the map is ready
+load devsave 2 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+gfxcapture $OUT\bjyt04 hash frames 1 now async
+wait 3
+gfxcapture result
+shot $OUT/pf-g.bmp

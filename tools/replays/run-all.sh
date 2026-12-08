@@ -159,6 +159,9 @@ if [ -n "$extra" ]; then
     # the Remiem race finish and Belgemine's aeon battle through script requests on
     # developer save 84 (docs/harness.md, "Minigame coverage")
     replays+=(minigame-remiem-finish minigame-remiem-race minigame-belgemine)
+    # the story tour: all 110 developer saves, loaded one after another from the field
+    # (docs/harness.md, "Story tour")
+    replays+=(story-tour-a1 story-tour-a2 story-tour-b story-tour-c story-tour-d)
     eye=(iggy-menus iggy-hud iggy-lang-kr iggy-lang-ch)  # Flash fades follow the wall clock: 21,746 px in one of three original runs
     # Tidus's idle pose in the battle started from inside Luca's cut scene: 1,090 px
     # in one of three original runs (docs/harness.md, devsave-22-luca)
