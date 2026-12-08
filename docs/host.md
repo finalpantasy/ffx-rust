@@ -824,6 +824,40 @@ of wall time an update, the field 19.6 ms. Where it goes:
   (`D3d11::op` 5.3 % in the driver, `Arena::read_bytes` 3.1 %,
   `copy_constant_buffer` 1.9 %), about 6,000 layer calls a frame.
 
+**Where the job waits go (2026-12-08, job-waits).** A timestamp trace of the
+same field window (`minigame-belgemine`, 916 updates, quiet machine, 65
+updates a second; the trace was a temporary patch, not kept) split each
+wait of the main thread by what the other threads were doing meanwhile:
+
+- `JobScheduleWait_Ch_Cloth_PerCharacter` (3.3 s of the 14 s window):
+  91 % of it was the cloth job waiting for the render thread to present
+  the previous update (`cloth_order`, lockstep only: parity needs it) and
+  only 0.2 s the cloth step itself (190 us a job). The order needs the
+  render thread's stage of update `n` to come before the main thread's
+  cloth submit of `n + 1`; the job's step writes only the live buffers.
+  `FFX_HARNESS_CLOTH_ORDER=render` moves the wait to the main thread, to
+  the entry of `FFXApplication_render` (first the cloth buffers, then the
+  submits), so the step and the rest of the update run beside the render
+  thread's draw. Default: the old place, in the job; `0` is off. Result of
+  the move: 0 pixels against the originals on `minigame-belgemine` (4 of
+  4) and `field-walk` (2 of 2); `event-besaid` 4 of 5 (shot 1 had 4
+  pixels off in 2 of 5 runs of every build, the old place included); but no throughput gain: over 15 alternated runs
+  of each build on the field window the main
+  thread waited 35 % of the wall time with either build (the render
+  thread's draw sets the pace), and the medians were within the noise of
+  a shared CPU. Left off.
+- `JobScheduleWait_Ch_CalcMiddle_Batch` (0.7 s): 66 % real work of the
+  batches (350 us a job), 34 % wake-up of the main thread after the last
+  worker's release (about 120 us a wait). The game orders these waits
+  itself (`Ch_CalcMain` waits before and after the batches): no parity
+  question and nothing to overlap.
+- `swf_event`: every update the main thread sends `IggyPlayerDispatchEventRS`
+  a mouse move to the same point outside the movie (x, y below zero), and
+  waited for the Flash stage thread, which was drawing for the render
+  thread. A repeat of an outside position is now queued, not waited for
+  (`swf::event`; the stage runs requests in order, so the movie sees the
+  same sequence, and `Drawn::after` already kept the image for it).
+
 **Import counts** (2026-12-02, lane guestrender). `FFX_HOST_IMPORT_PROF=1`
 (or the harness's `importprof on`) counts every import call and, for the
 C runtime's block functions, the bytes they move, by import index

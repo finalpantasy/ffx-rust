@@ -100,7 +100,10 @@ static FLIPS: AtomicU32 = AtomicU32::new(0);
 static FLIPS_RUN: AtomicU32 = AtomicU32::new(0);
 /// Flips whose `Renderer_PresentFlip` returned ([`after_present_flip`]).
 static FLIPS_DONE: AtomicU32 = AtomicU32::new(0);
-/// Times a cloth job waited for the render thread ([`cloth_order`]).
+/// Flips queued when the last cloth job started ([`cloth_job`]): what
+/// `FFXApplication_render` waits to see presented ([`cloth_order`]).
+static CLOTH_WANT: AtomicU32 = AtomicU32::new(0);
+/// Times the cloth order waited for the render thread ([`cloth_order`]).
 static CLOTH_WAITS: AtomicU32 = AtomicU32::new(0);
 static FLIP_LABELS: [AtomicU32; 64] = [const { AtomicU32::new(NO_LABEL) }; 64];
 /// The update the render thread's current flip shows.
@@ -280,6 +283,17 @@ pub fn register(t: &mut Table) {
         entry("Ch_Cloth_PerCharacter", Conv::Cdecl, 2, cloth_job),
         &[0x55, 0x8b, 0xec, 0x53],
     );
+    // push esi; mov esi, ecx; cmp byte [esi + 0x3ad], 0
+    t.wrap(
+        0x0042_f930,
+        entry(
+            "FFXApplication_render",
+            Conv::Thiscall,
+            0,
+            application_render,
+        ),
+        &[0x56, 0x8b, 0xf1, 0x80, 0xbe, 0xad, 0x03, 0x00, 0x00, 0x00],
+    );
     // push ebp; mov ebp, esp; mov ecx, [ebp + 0x10]
     t.wrap(
         0x0083_3530,
@@ -319,7 +333,10 @@ fn seeded_job(e: &mut Exec, kind: u32, first: u32, f: u32, args: &Args) -> Ret {
 /// `Ch_Cloth_PerCharacter(chars, count)` (`0x0082e390`, cdecl): `count`
 /// character pointers at `chars`, seeded (kind 1).
 fn cloth_job(e: &mut Exec, args: &Args) -> Ret {
-    cloth_order(e);
+    CLOTH_WANT.store(FLIPS.load(Ordering::Acquire), Ordering::Release);
+    if cloth_order_at() == ClothOrder::Job {
+        cloth_order(e);
+    }
     let (chars, count) = (crate::imports::a(args, 0), crate::imports::a(args, 1));
     let first = if chars != 0 && count != 0 {
         e.mem().read::<u32>(chars)
@@ -329,22 +346,55 @@ fn cloth_job(e: &mut Exec, args: &Args) -> Ret {
     seeded_job(e, 1, first, 0x0082_e390, args)
 }
 
-/// The cloth order (docs/host.md, "The cloth race"; the hook's harness
-/// does the same): in lockstep, a cloth job waits until the render thread
-/// has presented every flip queued before it, so that the previous
-/// update's draw has staged the cloth vertices (setting the slots' flags)
-/// before this update's submit (`ClothInstancingDynamicMesh_submit`, after
-/// the jobs) looks at them. On by default; `FFX_HARNESS_CLOTH_ORDER=0`
-/// turns it off. At most 2 s of host time, then it goes on and notes it.
+/// `FFXApplication_render(this)` (`0x0042f930`, thiscall): the main
+/// thread's draw of the update, after the cloth order's wait.
+fn application_render(e: &mut Exec, args: &Args) -> Ret {
+    if cloth_order_at() == ClothOrder::Render {
+        cloth_order(e);
+    }
+    e.call_original(0x0042_f930, Conv::Thiscall, args)
+        .unwrap_or(Ret::eax(0))
+}
+
+/// Where the cloth order waits (`FFX_HARNESS_CLOTH_ORDER`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClothOrder {
+    /// `0`: nowhere.
+    Off,
+    /// Default: in the cloth job, as the hook's harness does.
+    Job,
+    /// `render`: on the main thread, entering `FFXApplication_render`.
+    Render,
+}
+
+fn cloth_order_at() -> ClothOrder {
+    static AT: OnceLock<ClothOrder> = OnceLock::new();
+    *AT.get_or_init(
+        || match std::env::var("FFX_HARNESS_CLOTH_ORDER").as_deref() {
+            Ok("0") => ClothOrder::Off,
+            Ok("render") => ClothOrder::Render,
+            _ => ClothOrder::Job,
+        },
+    )
+}
+
+/// The cloth order (docs/host.md, "The cloth race"): in lockstep, the main
+/// thread's cloth submits of update `n + 1`
+/// (`ClothInstancingDynamicMesh_submit`, under `FFXApplication_render`)
+/// come after the render thread has presented every flip queued before the
+/// update's cloth jobs, so that the previous update's draw has staged the
+/// cloth vertices (setting the slots' flags). By default the wait sits in
+/// the cloth job, as in the hook's harness; `FFX_HARNESS_CLOTH_ORDER=render`
+/// puts it in front of the submits (`FFXApplication_render`), so that the
+/// job (which only writes the live buffers) and the rest of the update run
+/// beside the render thread: 0 pixels on the replays tried, no throughput
+/// gain measured (docs/host.md, "Where the job waits go").
+/// At most 2 s of host time, then it goes on and notes it.
 fn cloth_order(e: &Exec) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("FFX_HARNESS_CLOTH_ORDER").map_or(true, |v| v != "0"))
-        || !enabled()
-        || !LOCKSTEP.load(Ordering::Acquire)
-    {
+    if !enabled() || !LOCKSTEP.load(Ordering::Acquire) {
         return;
     }
-    let want = FLIPS.load(Ordering::Acquire);
+    let want = CLOTH_WANT.load(Ordering::Acquire);
     if FLIPS_DONE.load(Ordering::Acquire) >= want {
         return;
     }
@@ -353,13 +403,14 @@ fn cloth_order(e: &Exec) {
     while FLIPS_DONE.load(Ordering::Acquire) < want && !e.shared().overdue() {
         if start.elapsed() > Duration::from_secs(2) {
             crate::log::note(&format!(
-                "harness: cloth job at frame {}: flip {want} not presented after 2 s",
+                "harness: cloth order at frame {}: flip {want} not presented after 2 s",
                 e.shared().clock.frame()
             ));
-            return;
+            break;
         }
         nap(Duration::from_micros(200));
     }
+    crate::perf::blocked("cloth_order", 0, 0, false, start, start.elapsed());
 }
 
 /// The harness's holds wait here (the main thread at its boundary, the
