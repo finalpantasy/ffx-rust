@@ -200,7 +200,7 @@ Mac version):
 ## In a VR headset (Steam Frame and others)
 
 The Linux and Windows packages can play the game in a VR headset through
-OpenXR, with the mod Spira VR (<https://github.com/yutamago/ffx-rust/blob/main/docs/spira-vr.md>): you look around with
+OpenXR, with the mod Spira VR (<https://github.com/finalpantasy/ffx-rust/blob/main/docs/spira-vr.md>): you look around with
 your head and play with a controller, and the menus are on a screen in
 front of you. It is made for Valve's Steam Frame (the Linux ARM64
 package) and works with any OpenXR runtime that has Vulkan (SteamVR,
@@ -349,13 +349,18 @@ written to, the report goes to your Windows temporary folder (type
 `%TEMP%` into the Explorer address bar).
 
 When something goes wrong, report it at
-<https://github.com/yutamago/ffx-rust/issues> with:
+<https://github.com/finalpantasy/ffx-rust/issues> with:
 
 - the `ffx-rust-crash-*.txt` report, if the game stopped by itself (see
   above),
 - `ffx-rust.log` of that run (attach the file),
 - what you were doing and how long into the game it happened,
 - a screenshot of any message.
+
+The log starts with `playlog:` lines that name the build, your system and
+the game files. Then it gets one `playlog:` line per map, event and battle
+(with the time since the start and the update count) and one each minute
+with the game's speed: they say where in the game a problem happened.
 
 The report contains the folders of your game and of your Documents, which
 can show your Windows user name. Look through it before you post it

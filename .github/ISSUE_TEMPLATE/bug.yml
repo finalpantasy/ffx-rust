@@ -1,0 +1,52 @@
+name: Something went wrong in the game
+description: A crash, a freeze, a wrong picture, sound or result while playing ffx-rust.
+labels: ["bug", "tester report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing. The log files tell us where in the game it happened, so please attach them.
+        They sit next to `ffx-rust.exe`. Look through them before posting: they can show your Windows user name.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release you downloaded, or the first `playlog:` line of `ffx-rust.log`.
+      placeholder: ffx-rust 0.1.0 (abc1234, release, ...)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you were doing, what you expected, and what happened instead. How long into the game?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Drag in `ffx-rust.log` (and `ffx-rust.previous.log` if the problem was in the run before), plus any `ffx-rust-crash-*.txt`.
+    validations:
+      required: true
+  - type: textarea
+    id: shots
+    attributes:
+      label: Screenshots or video
+      description: A screenshot of any message, or of what looks wrong. Optional.
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows
+        - Linux (Proton)
+        - macOS
+        - Steam Deck
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Graphics card and controller
+      description: Optional, e.g. "RTX 3070, Xbox controller" or "Radeon 780M, keyboard".

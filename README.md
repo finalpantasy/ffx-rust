@@ -1,16 +1,82 @@
+<div align="center">
+
 # Final Fantasy X in Rust
 
-A reimplementation of Final Fantasy X (the Steam HD Remaster) in Rust,
-recovered by reverse engineering `FFX.exe`.
+**A 64-bit PC port of the Final Fantasy X HD Remaster, rebuilt in Rust from the original game, with modding tools for everything in it.**
 
-**[Windows player guide](docs/player.md)** · [Playing and modding](#playing-and-modding) · [Current status](#status) · [Rust rewrite plan](docs/rewrite-plan.md)
+[![Release](https://img.shields.io/github/v/release/finalpantasy/ffx-rust?include_prereleases&label=test%20release&color=8a63d2)](https://github.com/finalpantasy/ffx-rust/releases)
+[![Release build](https://img.shields.io/github/actions/workflow/status/finalpantasy/ffx-rust/release.yml?label=release%20build)](https://github.com/finalpantasy/ffx-rust/actions/workflows/release.yml)
+[![Licence: MIT or Apache-2.0](https://img.shields.io/badge/licence-MIT%20%2F%20Apache--2.0-blue)](#licence)
+[![Rust](https://img.shields.io/badge/rust-2024-orange?logo=rust)](https://www.rust-lang.org)
+[![Issues](https://img.shields.io/github/issues/finalpantasy/ffx-rust?color=success)](https://github.com/finalpantasy/ffx-rust/issues)
 
-You need your own copy of the game. This repository contains no game code or
-data, and never will: binaries, archives and extracted files stay out of git.
+![Luca, a summon battle, Macalania Woods and blitzball, rendered by ffx-rust](docs/images/hero.jpg)
+
+**[Download a test build](https://github.com/finalpantasy/ffx-rust/releases)** ·
+**[Player guide](docs/player.md)** ·
+[Report a problem](https://github.com/finalpantasy/ffx-rust/issues) ·
+[Status](#status) ·
+[Modding](#playing-and-modding) ·
+[Rewrite plan](docs/rewrite-plan.md)
+
+</div>
+
+## What it is
+
+- **The game without `FFX.exe`'s code.** `ffx-rust.exe` is a 64-bit
+  program that runs Final Fantasy X on Rust: 14,053 of the game's
+  functions, each checked against the original machine code by a parity
+  test. It reads only the data from your copy of `FFX.exe`.
+- **Checked against the original, frame for frame.** Recorded replays play
+  the same inputs through ffx-rust and the original game and compare
+  screenshots, game state and audio: the opening, walking, events,
+  movies, menus, battles with summons and overdrives, blitzball and other
+  minigames. All 110 of the game's developer saves load in ffx-rust.
+- **Better than the original where you want it.** The FPS unlock draws at
+  your monitor's rate while the world keeps its 30 steps a second;
+  optional fixes correct defects of the original game; there is a
+  Direct3D 12 and Vulkan renderer for testers and a VR mode.
+- **Mods that can change anything.** Items, abilities, monsters,
+  encounters, dialogue in all 8 languages, event scripts, models,
+  textures and motions export to editable files and go back in byte for
+  byte. FFX Studio is a desktop editor for all of it.
+
+You need your own copy of the game (Steam's FINAL FANTASY X/X-2 HD
+Remaster). This repository contains no game code or data, and never will.
+
+This is an early test build. It plays, but it is not finished: see
+[what works and what doesn't yet](docs/player.md#what-works-and-what-doesnt-yet),
+and please [report](https://github.com/finalpantasy/ffx-rust/issues) what
+breaks.
 
 The goal is all of the game code in Rust: no `FFX.exe`, 64-bit, other
 platforms, and mods that can change anything. How we get there:
 [docs/rewrite-plan.md](docs/rewrite-plan.md).
+
+## Screenshots
+
+Captured from `ffx-rust.exe` (the 64-bit Rust host, no `FFX.exe` code
+running) in the recorded replays that check it against the original game.
+
+| | |
+|---|---|
+| ![Kilika at sunset](docs/images/screens/kilika.jpg) | ![Luca's docks](docs/images/screens/luca.jpg) |
+| ![The Bikanel desert](docs/images/screens/bikanel.jpg) | ![Macalania Woods](docs/images/screens/macalania.jpg) |
+| ![Summoning in Belgemine's battle](docs/images/screens/battle-summon.jpg) | ![A blitzball match](docs/images/screens/blitzball.jpg) |
+
+## Testing a release
+
+Download `ffx-rust-...-win64.zip` from the
+[releases](https://github.com/finalpantasy/ffx-rust/releases), unpack it
+into the game folder (the one with `FFX.exe`) and start
+`play-ffx-rust.cmd`. The [player guide](docs/player.md) has the details.
+
+When something goes wrong, attach `ffx-rust.log` (beside `ffx-rust.exe`;
+the run before it is `ffx-rust.previous.log`) and any
+`ffx-rust-crash-*.txt` to your report. The log names the build, the system,
+every map, event and battle with its time, and the speed each minute, so a
+report can say where it happened. It can still show your Windows user
+name in places: look through it before you post it publicly.
 
 ## Status
 
@@ -135,6 +201,14 @@ Replacing game functions and how mods load: [docs/hooking.md](docs/hooking.md). 
 ## Reverse engineering setup
 
 See [docs/workflow.md](docs/workflow.md).
+
+## Where this started
+
+This project started from yutamago's
+[ffx-rust](https://github.com/yutamago/ffx-rust) and carries it on here,
+with that history kept in this repository. That repository has had no
+changes since 2026-12-01. yutamago is welcome to take anything from this
+one back into theirs, under the same licence.
 
 ## Prior work
 

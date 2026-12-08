@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/finalpantasy/ffx-rust/discussions
+    about: Ask how something works, or suggest a feature.
+  - name: Player guide
+    url: https://github.com/finalpantasy/ffx-rust/blob/main/docs/player.md
+    about: Installing, settings, what works and what doesn't yet.
