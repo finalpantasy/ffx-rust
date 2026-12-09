@@ -3229,6 +3229,23 @@ on an idle machine, 12 of 27 in one run while other replays loaded the
 machine. The 100 ms rule is wall-clock time, as in the hook, so a loaded
 machine can still move a load by an update.
 
+Third cause (2026-12-09): the loader's work outside the render lock.
+`loader_turn` runs the loader at the boundary while its request lists
+(`g_AsyncLoadManager` `+0x20`, `+0x2c`) are not empty, and `loader_wait`
+held it back only at its takes of the render lock. Between takes the
+thread swapped its lists (under the manager's mutex `+0x10`) and ran the
+requests that take no lock (the cluster reads, which ffx-rust.exe does on
+the calling thread at once, and the registered tasks) on host time. So the
+boundary that found the lists empty, and the update that saw a load done,
+moved with the machine's load. Shots 85 and 86 came at updates 435 to 438
+and 610 to 615 across runs. ffx-rust.exe's loader now also waits for its
+turn when it takes the manager's mutex (`clock::before_wait`, from
+`WaitForSingleObject`), with the same stall rule. Part d with 3 ffx-rust.exe
+at once, twice: 27 of 27 equal in all 6 runs, traces equal. Save 86's load
+(shot 85 to shot 86) took 177 updates in every run (175 to 177 before). The
+update of shot 85 still varies (435 to 438) without changing a shot: the
+loads before it end at the 100 ms rule's wall time.
+
 An earlier reading of these shots saw opaque white fog, sprites and
 minimaps. That was the shots, not the game: ffx-rust.exe wrote the back
 buffer's alpha byte into its BMPs, which image viewers show as

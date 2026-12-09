@@ -937,6 +937,26 @@ fn before_take(e: &Exec, this: u32, owner: u32) {
     }
 }
 
+/// `WaitForSingleObject(handle)` by the loader on `g_AsyncLoadManager`'s
+/// mutex (`+0x10`), which it takes to swap its request lists (`+0x38`)
+/// before it runs the old one: in lockstep this waits for the loader's
+/// turn too, as its takes of the render lock do ([`loader_wait`]).
+/// Ungated, the loader ran the requests that take no render lock (cluster
+/// reads, registered tasks) and emptied its lists on host time, so the
+/// boundary that found them empty, and the update that saw a load done,
+/// varied under load (story tour part d, 2026-12-09).
+pub fn before_wait(e: &Exec, handle: u32) {
+    let c = clock(e);
+    if !c.lockstep.load(Ordering::Acquire) || e.id != c.loader.load(Ordering::Acquire) {
+        return;
+    }
+    let mem = e.mem();
+    let m: u32 = mem.read(ASYNC_LOAD_MANAGER);
+    if m != 0 && mem.read::<u32>(m + 0x10) == handle {
+        loader_wait(e);
+    }
+}
+
 /// The loader before a take of the render lock: waits for its turn,
 /// unless the main thread waits for it inside the update (in
 /// `CdReadSync`'s read loop or a `Sleep`) and the loader has waited

@@ -179,6 +179,7 @@ fn release_mutex(e: &mut Exec, args: &Args) -> Ret {
 
 /// `WaitForSingleObject(h, ms)` / `WaitForSingleObjectEx(h, ms, alertable)`.
 fn wait_single(e: &mut Exec, args: &Args) -> Ret {
+    crate::clock::before_wait(e, a(args, 0));
     let id = e.id;
     let t = std::time::Instant::now();
     let r = e.shared().sync.wait(id, &[a(args, 0)], false, a(args, 1));
