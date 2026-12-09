@@ -15,3 +15,6 @@ swf = { git = "https://github.com/yutamago/ruffle", rev = "88ad6cf47337648eaac74
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
