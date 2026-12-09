@@ -3210,6 +3210,25 @@ it does not come from chaining the saves. ffx-rust.exe's frames equal those
 of the original with every hook installed (`hooks` mode, 0 pixels), and both
 differ from the original without hooks: the cause is a ported function.
 
+Two causes, both fixed:
+
+- The Ch_ReadSync port (0x0082a5e0) called the read wait at 0x0076c490
+  without the caller's mode, so the wait read a stray stack word and could
+  run the whole read loop where the original only asks whether a read is
+  pending. Loads ended at other updates (17e80c40e; parity test
+  `round7_matches_the_original`). That fixed part a1, hooks and ffx-rust.exe
+  alike.
+- ffx-rust.exe's loader-turn rule (`loader_wait`, `crates/ffx-host/src/clock.rs`)
+  freed the loader as soon as the main thread entered a read loop, where the
+  hook frees it only after 100 ms in one update and then for the rest of that
+  update. Part d's loads ended a few updates early (557d535ff).
+
+Second comparison (2026-12-08, ffx-rust.exe with both fixes): parts a1, a2,
+b and c, 83 of 83 shots equal, traces equal. Part d: 27 of 27 in three runs
+on an idle machine, 12 of 27 in one run while other replays loaded the
+machine. The 100 ms rule is wall-clock time, as in the hook, so a loaded
+machine can still move a load by an update.
+
 An earlier reading of these shots saw opaque white fog, sprites and
 minimaps. That was the shots, not the game: ffx-rust.exe wrote the back
 buffer's alpha byte into its BMPs, which image viewers show as
