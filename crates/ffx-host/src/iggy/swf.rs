@@ -150,6 +150,8 @@ enum Reply {
 pub struct Slot {
     tx: Mutex<Option<Sender<ToStage>>>,
     draws: Mutex<HashMap<u32, u64>>,
+    /// Each player's last mouse move ([`event`]).
+    moves: Mutex<HashMap<u32, (i32, i32)>>,
 }
 
 impl std::fmt::Debug for Slot {
@@ -216,19 +218,29 @@ fn ask_stage(e: &mut Exec, tx: &Sender<ToStage>, req: Req) -> Option<Image> {
 /// external call to wait on: the player's link to the game
 /// (`Answers::live`) is set once the stage is made.
 pub(super) fn create(e: &mut Exec, p: u32, swf: &[u8], size: (u32, u32)) {
+    forget_move(e, p);
+    post(e, Req::Create(p, swf.to_vec(), size));
+}
+
+/// Queues `req` and returns without waiting for it: the stage thread runs
+/// requests in order, so every later one still comes after it.
+fn post(e: &mut Exec, req: Req) {
     let Some(tx) = super::iggy(e).swf.sender() else {
         return;
     };
     // a reply nobody waits for
     let (rtx, _) = channel::<Reply>();
-    let _ = tx.send(ToStage::Req(
-        Req::Create(p, swf.to_vec(), size),
-        std::thread::current().id(),
-        rtx,
-    ));
+    let _ = tx.send(ToStage::Req(req, std::thread::current().id(), rtx));
+}
+
+fn forget_move(e: &mut Exec, p: u32) {
+    if let Ok(mut m) = super::iggy(e).swf.moves.lock() {
+        m.remove(&p);
+    }
 }
 
 pub(super) fn destroy(e: &mut Exec, p: u32) {
+    forget_move(e, p);
     ask(e, Req::Destroy(p));
 }
 
@@ -240,6 +252,23 @@ pub(super) fn set_size(e: &mut Exec, p: u32, size: (u32, u32)) {
 /// nothing).
 pub(super) fn event(e: &mut Exec, p: u32, event: super::Event) {
     if matches!(event, super::Event::None | super::Event::Other(_)) {
+        return;
+    }
+    // The game moves the mouse at every update, with no mouse to the same
+    // point left of or above the movie. Such a repeat reaches nothing in
+    // the movie and changes no image (`Drawn::after`): it is queued, not
+    // waited for, so the main thread does not stand behind the render
+    // thread's draws in the stage's queue.
+    if let super::Event::Move { x, y } = event
+        && super::iggy(e)
+            .swf
+            .moves
+            .lock()
+            .is_ok_and(|mut m| m.insert(p, (x, y)) == Some((x, y)))
+        && (x < 0 || y < 0)
+    {
+        crate::perf::tally("swf_move_posted", 1);
+        post(e, Req::Event(p, event));
         return;
     }
     ask(e, Req::Event(p, event));
@@ -316,6 +345,7 @@ fn live(
             .send(Reply::External(player, name.to_owned(), args))
             .is_err()
         {
+            crate::log::note(&format!("iggy: {name} from a request nobody waits for"));
             return RuffleValue::Undefined;
         }
         loop {
