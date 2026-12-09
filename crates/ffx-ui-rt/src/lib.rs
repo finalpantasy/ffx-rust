@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
+mod events;
 mod lang;
 
 /// A translated method: `this`, the arguments (missing ones read as
@@ -717,8 +718,10 @@ struct Clip {
     timeline: Option<&'static TimelineDef>,
     frame: u16,
     playing: bool,
-    /// A goto made by a frame script holds the playhead for the next tick
-    /// (Ruffle's, i.e. Flash's, observed behaviour; see the compare example).
+    /// A goto from code (frame script, callback, listener) holds the
+    /// playhead for the next tick: Ruffle's `run_inner_goto_frame` sets
+    /// `skip_next_enter_frame` on every explicit AS3 goto in a SWF of
+    /// version 9 or lower (all 18 compared runs agree with it).
     skip: bool,
     children: BTreeMap<i32, u32>,
     scripts: BTreeMap<u16, Value>,
@@ -756,11 +759,44 @@ struct Disp {
     kind: DKind,
 }
 
+impl Disp {
+    /// `new MovieClip()`: no character, no timeline.
+    fn empty(name: String) -> Self {
+        Disp {
+            id: 0,
+            depth: 0,
+            name,
+            matrix: Matrix::IDENTITY,
+            color: ColorTransform::default(),
+            clip_depth: 0,
+            visible: true,
+            blend: 0,
+            ratio: 0,
+            filters: &[],
+            script: false,
+            removed: false,
+            parent: None,
+            place_frame: 0,
+            kind: DKind::Clip(Clip {
+                timeline: None,
+                frame: 1,
+                playing: false,
+                skip: false,
+                children: BTreeMap::new(),
+                scripts: BTreeMap::new(),
+            }),
+        }
+    }
+}
+
 enum Kind {
     Global,
     Display(Box<Disp>),
     MovieClass(#[allow(dead_code)] usize),
     BuiltinClass(&'static str),
+    /// An instance of a builtin class the event model keeps in side
+    /// tables (`Event`, `Timer`, `EventDispatcher`, the stage).
+    Instance(&'static str),
     Method {
         f: MethodFn,
         this: Value,
@@ -802,6 +838,16 @@ const BUILTIN_CLASSES: &[&str] = &[
     "Array",
     "Class",
     "Event",
+    "MouseEvent",
+    "KeyboardEvent",
+    "TimerEvent",
+    "IOErrorEvent",
+    "EventPhase",
+    "Keyboard",
+    "Mouse",
+    "Timer",
+    "Rectangle",
+    "Point",
 ];
 const CLIP_METHODS: &[&str] = &[
     "addFrameScript",
@@ -833,7 +879,6 @@ pub struct Rt {
     /// when unset.
     pub answer: Option<Answer>,
     pending: Vec<(u32, u16)>,
-    in_script: bool,
     instances: u32,
     /// Errors that ended a frame script or callback (logged, play goes on:
     /// the first guess at Iggy's behaviour, docs "Methods").
@@ -844,6 +889,8 @@ pub struct Rt {
     scripts_run: Vec<bool>,
     /// The scope chain of the closure being entered (`take_closure_scope`).
     closure_scope: Vec<Value>,
+    /// Listeners, events, timers (`events.rs`).
+    ev: events::Events,
 }
 
 impl Rt {
@@ -860,12 +907,12 @@ impl Rt {
             calls: Vec::new(),
             answer: None,
             pending: Vec::new(),
-            in_script: false,
             instances: 0,
             errors: Vec::new(),
             clock_ms: 0.0,
             scripts_run: vec![false; movie.scripts.len()],
             closure_scope: Vec::new(),
+            ev: events::Events::default(),
         };
         rt.global = rt.alloc(None, Kind::Global);
         rt
@@ -995,8 +1042,12 @@ impl Rt {
                     self.advance(o);
                 }
             }
+            self.broadcast("enterFrame");
         }
+        self.broadcast("frameConstructed");
         self.run_pending();
+        self.broadcast("exitFrame");
+        self.run_timers(1000.0 / self.movie.frame_rate);
     }
 
     /// `IggyPlayerCallFunctionRS`: `None` when the movie has not registered
@@ -1172,6 +1223,10 @@ impl Rt {
                 kind,
             })),
         );
+        if parent.is_none() && id == 0 && self.root.is_none() {
+            // the root is on the stage while its children are built
+            self.root = Some(o);
+        }
         if let Some(p) = parent {
             if let Some(c) = self.clip_mut(p) {
                 c.children.insert(depth, o);
@@ -1187,6 +1242,9 @@ impl Rt {
         }
         if let Some(c) = class {
             (self.movie.classes[c].init)(self, Value::Object(ObjRef(o)), &[])?;
+        }
+        if parent.is_some() || self.root == Some(o) {
+            self.fire_added_only(o);
         }
         if timeline.is_some() {
             self.pending.push((o, 1));
@@ -1295,6 +1353,7 @@ impl Rt {
     }
 
     fn remove(&mut self, parent: u32, depth: i32, k: u32) {
+        self.fire_removed(k);
         if let Some(c) = self.clip_mut(parent) {
             c.children.remove(&depth);
         }
@@ -1468,12 +1527,7 @@ impl Rt {
             .filter(|c| c.frame == f)
             .and_then(|c| c.scripts.get(&f).cloned());
         if let Some(s) = script
-            && let Err(e) = {
-                self.in_script = true;
-                let r = self.call_value(&s, &Value::Object(ObjRef(o)), &[]);
-                self.in_script = false;
-                r
-            }
+            && let Err(e) = self.call_value(&s, &Value::Object(ObjRef(o)), &[])
         {
             self.errors.push(format!("frame {f}: {e}"));
         }
@@ -1702,6 +1756,9 @@ impl Rt {
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn native_get(&mut self, o: u32, name: &str) -> Option<Value> {
         let this = Value::Object(ObjRef(o));
+        if let Some(v) = self.event_get(o, name) {
+            return Some(v);
+        }
         match &self.objs[o as usize].kind {
             Kind::Global => {
                 let n = *BUILTIN_CLASSES.iter().find(|n| **n == name)?;
@@ -1823,6 +1880,9 @@ impl Rt {
         };
         let o = r.0;
         if let Some(res) = self.lang_set(o, name, val.clone()) {
+            return res;
+        }
+        if let Some(res) = self.event_set(o, name, &val) {
             return res;
         }
         if let Some(c) = self.objs[o as usize].class
@@ -1963,6 +2023,9 @@ impl Rt {
         let Value::Object(ObjRef(o)) = *this else {
             return Ok(Value::Undefined);
         };
+        if let Some(r) = self.event_builtin(name, o, args) {
+            return r;
+        }
         if let Some(r) = self.lang_builtin(name, o, args) {
             return r;
         }
@@ -2002,10 +2065,9 @@ impl Rt {
                     _ => u16::try_from(self.to_int32(&a)?.max(1)).unwrap_or(u16::MAX),
                 };
                 self.goto(o, frame);
-                let in_script = self.in_script;
                 if let Some(c) = self.clip_mut(o) {
                     c.playing = name == "gotoAndPlay";
-                    c.skip |= in_script;
+                    c.skip = true;
                 }
             }
             "play" | "stop" => {
@@ -2045,6 +2107,11 @@ impl Rt {
             && let Some(k) = self.movie.classes.iter().position(|c| c.local == s)
         {
             (self.movie.classes[k].init)(self, this.clone(), args)?;
+        } else if let Some(s) = sup
+            && events::is_event_class(s)
+            && let Value::Object(ObjRef(o)) = this
+        {
+            self.init_event(*o, s, args)?;
         }
         Ok(())
     }

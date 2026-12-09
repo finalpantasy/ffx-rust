@@ -801,3 +801,75 @@ Iggy-vs-Flash questions added:
 
 1. for-in order over dynamic properties (Ruffle: hash bucket order).
 2. `callsuper` to a builtin base method: follows Flash.
+
+### Milestone 4, second step: the event model, `pausemenu` at 0 differences
+
+`ffx-ui-rt/src/events.rs` implements the AS3 event model with Ruffle's
+semantics (the comparison target; Ruffle `core/src/avm2/events.rs`,
+`globals/flash/events`, `frame_lifecycle.rs`, `timer.rs`):
+
+- `EventDispatcher` on every display object, on movie classes that extend
+  it (`fl.transitions.Tween`) and on `new EventDispatcher()`/`Timer`/the
+  stage, kept in side tables (listeners and event fields by object), so a
+  movie class extending `Event` (`TweenEvent`) gets its builtin part from
+  `super(..)`. `addEventListener` (capture flag, priority; a function is
+  added once per capture flag, whatever its priority), `removeEventListener`,
+  `hasEventListener`, `willTrigger`, `dispatchEvent` (a dispatched event is
+  `clone()`d first, as `EventDispatcher.as`). A method read twice is the same
+  listener (AVM2 caches a method closure per object); two `newfunction`
+  closures are not.
+- Dispatch: ancestors fixed first (the stage above the root), capture from
+  the top, at target, then bubbling; listeners per object by priority, then
+  registration order, list fixed before the first runs; `stopPropagation`
+  lets the current object finish, `stopImmediatePropagation` does not;
+  listeners run with `this` the global object; an error is logged and the
+  dispatch goes on.
+- Broadcast list (`enterFrame`, `frameConstructed`, `exitFrame`, `render`):
+  every display object that registered one, on or off the stage, in first
+  registration order, at-target only, one event object; entries added
+  during a broadcast wait for the next. Tick: advance, `enterFrame`,
+  `frameConstructed`, frame scripts, `exitFrame`, then timers (Ruffle runs
+  `update_timers` after the frame; ids from 1, at least 10 ms).
+- `added` (bubbles) then `addedToStage` on a timeline object after its
+  constructor (Ruffle's `fire_added_events`; the root is on the stage while
+  its children are built); `addChild` fires `removed` from an old parent,
+  `added`, and `addedToStage` on the subtree when it joins the stage;
+  `removeChildAt` and timeline removals fire `removed` and, on the stage,
+  `removedFromStage` on the subtree.
+- Constants: `Event`, `MouseEvent`, `KeyboardEvent`, `TimerEvent`,
+  `IOErrorEvent`, `EventPhase`, `Keyboard`; `Mouse.hide/show` no-ops;
+  `setTimeout`/`setInterval`/`clear*`; `new MovieClip()`/`new Sprite()`
+  (Tween's `_mc`), `Rectangle`/`Point` as plain value objects; `stage`,
+  `root`, `stage.focus`, the root's `parent` is the stage.
+
+Root causes of the remaining `pausemenu` differences, in order:
+
+1. `ReferenceError #1069 ADDED_TO_STAGE` in `Panel`'s constructor: no event
+   model (above). After it: 122 differences, 1 error.
+2. `ReferenceError #1065 Variable Rectangle is not defined` in
+   `Environment` (`resolution`, `safeArea`): no `flash.geom`. After it: 122
+   differences, 0 errors, all one cause:
+3. After `showPause` the native `root/@1` ran one frame ahead of Ruffle (tick
+   3: frame 2 / 1). `showPause` calls `gotoAndPlay` from a callback; the
+   runtime held the playhead for the next tick only for gotos made in frame
+   scripts. Ruffle's `run_inner_goto_frame` sets `skip_next_enter_frame` for
+   every explicit AS3 goto in a SWF of version 9 or lower, wherever it is
+   called from. The runtime now does that for every goto from code.
+
+Result: `pausemenu.swf show/hide: 147 steps compared, 0 differences, 0
+native errors`, `TOTAL: 0 differences` (all 18 runs).
+
+Known gaps (no current movie shows them): construction of timeline
+children happens during the advance, before `enterFrame` (Ruffle builds
+them after it, in `construct_frame`), so a child's constructor that adds an
+`enterFrame` listener to an existing broadcast object would see this tick's
+`enterFrame`; gotos do not run Ruffle's nested `frameConstructed`/`exitFrame`
+(only SWF 10+ does); no mouse or keyboard input is sent yet; the broadcast
+list keeps objects forever (Ruffle's are weak).
+
+Iggy questions added:
+
+3. Does Iggy skip the next advance after a goto from a callback (Ruffle:
+   yes for SWF <= 9)?
+4. Broadcast order of `enterFrame` (Ruffle: first registration order, off-stage
+   objects included).

@@ -128,7 +128,10 @@ impl Rt {
                 }
                 Ok(self.new_array(args.to_vec()))
             }
-            Kind::BuiltinClass(n) => Err(AsError(format!("unsupported: new {n}"))),
+            Kind::BuiltinClass("MovieClip" | "Sprite") => Ok(self.new_empty_clip()),
+            Kind::BuiltinClass(n) => self
+                .event_construct(n, args)
+                .unwrap_or_else(|| Err(AsError(format!("unsupported: new {n}")))),
             _ => Err(type_error(
                 1007,
                 "Instantiation attempted on a non-constructor.",
@@ -277,6 +280,7 @@ impl Rt {
                 match &ob.kind {
                     Kind::Array(_) => n == "Array",
                     Kind::Function { .. } | Kind::Method { .. } => n == "Function",
+                    Kind::Instance(k) => super::events::builtin_is(k, n),
                     Kind::Display(d) => match d.kind {
                         super::DKind::Clip(_) => BUILTIN_CLASSES[1..8].contains(&n),
                         super::DKind::Text { .. } => {
@@ -287,7 +291,12 @@ impl Rt {
                             matches!(n, "Shape") || BUILTIN_CLASSES[1..3].contains(&n)
                         }
                     },
-                    _ => false,
+                    _ => ob
+                        .class
+                        .and_then(|c| self.chain(c).last().copied())
+                        .is_some_and(|k| {
+                            super::events::builtin_is(self.movie.classes[k].super_name, n)
+                        }),
                 }
             }
             (Value::Int(_) | Value::Number(_), Err("Number"))
@@ -665,14 +674,12 @@ impl Rt {
         let this = Value::Object(ObjRef(o));
         match &self.objs[o as usize].kind {
             Kind::Global => {
+                if let Some(n) = super::events::global_fn(name) {
+                    return Some(self.obj(None, Kind::Builtin { name: n, this }));
+                }
                 let n = *GLOBAL_FNS.iter().find(|k| **k == name)?;
                 Some(self.obj(None, Kind::Builtin { name: n, this }))
             }
-            Kind::BuiltinClass("Event") => match name {
-                "ENTER_FRAME" => Some(Value::str("enterFrame")),
-                "COMPLETE" => Some(Value::str("complete")),
-                _ => None,
-            },
             Kind::Display(d) => {
                 let m = d.matrix;
                 let is_clip = matches!(d.kind, super::DKind::Clip(_));
@@ -780,6 +787,12 @@ impl Rt {
                 let Value::Object(ObjRef(k)) = a0 else {
                     return Some(Err(null_ref()));
                 };
+                // Ruffle: a child moved from another parent gets `removed`;
+                // the stage events only when it joins or leaves the stage
+                let was_on_stage = self.on_stage(k);
+                if self.disp(k).and_then(|d| d.parent).is_some() {
+                    self.fire_reparent(k);
+                }
                 if let Some(p) = self.disp(k).and_then(|d| d.parent)
                     && let Some(c) = self.clip_mut(p)
                 {
@@ -799,6 +812,7 @@ impl Rt {
                     d.parent = Some(o);
                     d.depth = 0;
                 }
+                self.fire_added(k, was_on_stage);
                 Ok(a0)
             }
             "getChildAt" | "removeChildAt" => {
@@ -816,6 +830,7 @@ impl Rt {
                     )));
                 };
                 if name == "removeChildAt" {
+                    self.fire_removed(k);
                     if let Some(c) = self.clip_mut(o) {
                         c.children.remove(&depth);
                     }
