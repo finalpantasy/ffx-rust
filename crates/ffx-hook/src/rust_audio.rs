@@ -124,6 +124,9 @@ struct Movie {
     sound: u32,
     channel: u32,
     read: usize,
+    /// The stream's length in bytes (`exinfo.length`, `+4`); 0: none. FMOD
+    /// reads a stream that does not loop up to it and no further.
+    length: u64,
     channels: u16,
     rate: u32,
     voice: Option<Voice>,
@@ -590,8 +593,9 @@ unsafe extern "system" fn system_create_sound(
         if name == 0 && (mode & 0x8 != 0 || exinfo != 0) {
             // the movie's user stream (FMOD_OPENUSER, CREATESTREAM)
             // SAFETY: FMOD_CREATESOUNDEXINFO as the movie player fills it.
-            let (channels, rate, read) = unsafe {
+            let (length, channels, rate, read) = unsafe {
                 (
+                    ((exinfo + 4) as *const u32).read_unaligned(),
                     ((exinfo + 0xc) as *const i32).read_unaligned(),
                     ((exinfo + 0x10) as *const i32).read_unaligned(),
                     ((exinfo + 0x2c) as *const usize).read_unaligned(),
@@ -601,6 +605,8 @@ unsafe extern "system" fn system_create_sound(
                 sound: h,
                 channel: 0,
                 read,
+                // FMOD_LOOP_NORMAL, FMOD_LOOP_BIDI: a looping stream has no end
+                length: if mode & 6 != 0 { 0 } else { u64::from(length) },
                 channels: u16::try_from(channels).unwrap_or(2),
                 rate: u32::try_from(rate).unwrap_or(48_000),
                 voice: None,
@@ -610,6 +616,12 @@ unsafe extern "system" fn system_create_sound(
                 volume: 1.0,
                 paused: false,
             });
+            if let Some(m) = s.movie.as_ref() {
+                log(&format!(
+                    "  rust audio: movie stream: mode {mode:#x}, length {} bytes",
+                    m.length
+                ));
+            }
             if let Some(m) = s.movie.as_mut() {
                 movie_read(m);
                 movie_read(m);
@@ -826,10 +838,26 @@ unsafe extern "system" fn channel_group_get_channel(g: usize, index: i32, out: u
 /// Frames the movie's read callback writes per call (`decodebuffersize`).
 const MOVIE_CHUNK: usize = 0x1000;
 
+/// Whether the reads reached the stream's length: FMOD reads a stream that
+/// does not loop no further, and the movie player's callback, asked past its
+/// audio, goes round until the player closes (hangs the FMOD turn).
+fn movie_at_end(m: &Movie) -> bool {
+    m.length != 0 && m.fetched * u64::from(m.channels.max(1)) * 2 >= m.length
+}
+
 /// One read-callback call: the next [`MOVIE_CHUNK`] frames (zeros where
 /// the callback writes nothing: no user data yet).
 fn movie_read(m: &mut Movie) {
-    if m.read == 0 {
+    if m.read != 0 && movie_at_end(m) {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log(&format!(
+                "  rust audio: movie read capped at {} frames (length {} bytes)",
+                m.fetched, m.length
+            ));
+        }
+    }
+    if m.read == 0 || movie_at_end(m) {
         return;
     }
     let ch = usize::from(m.channels.max(1));
@@ -1202,4 +1230,33 @@ pub unsafe fn install(base: usize) {
     log(&format!(
         "  rust audio: {done} of 40 FMOD imports replaced by the Rust engine"
     ));
+}
+
+#[cfg(test)]
+mod movie_tests {
+    use super::*;
+
+    #[test]
+    fn reads_stop_at_the_streams_length() {
+        let mut m = Movie {
+            sound: 1,
+            channel: 0,
+            read: 0,
+            length: 3 * MOVIE_CHUNK as u64 * 4,
+            channels: 2,
+            rate: 48_000,
+            voice: None,
+            pcm: Vec::new(),
+            base: 0,
+            fetched: 0,
+            volume: 1.0,
+            paused: false,
+        };
+        m.fetched = 2 * MOVIE_CHUNK as u64;
+        assert!(!movie_at_end(&m));
+        m.fetched += MOVIE_CHUNK as u64;
+        assert!(movie_at_end(&m));
+        m.length = 0;
+        assert!(!movie_at_end(&m));
+    }
 }
