@@ -442,9 +442,8 @@ the same 441 points as the original.
 Not ported (not reached by box*): the culling path (player `+0x1d0c`,
 `+0x1d10`, `+0x1d14` set) and the path for a nonzero 7th argument of
 `0x10048e60`; buildFills' rectangle test when `DAT_100ccd30` or
-`DAT_100ccd38` is set; the bitmap test there checks only the fill type,
-not the bitmap's character (`+0x3c`, type 4); line styles (strokes of
-SWF lines are drawn elsewhere).
+`DAT_100ccd38` is set; line styles (strokes of SWF lines are drawn
+elsewhere). The bitmap character test is ported (see "Other movies").
 
 
 ### Other movies (2026-12-09)
@@ -465,7 +464,7 @@ box_kr.swf, box_ch.swf: the same
 speed_2.swf port: triangulate 1/1 match, from-swf 1/1 match, buffer 1/1 match
 speed_4, invincible, enemy_0, enemy_1, autobattle, autobattle_disable, freecamera, time_stop: the same
 chocobo.swf port: stroke 133/133 match, triangulate 133/133 match, morph-built 79/79 match, inline 158/158 match, screen-path 0/79 match, from-swf 46/46 match, buffer 46/46 match
-openingscreen.swf (900 frames) port: stroke 425/425 match, triangulate 425/425 match, from-swf 47/48 match, buffer 48/48 match, morph-built 369/369 match, inline 738/738 match, screen-path 0/369 match
+openingscreen.swf (900 frames) port: stroke 425/425 match, triangulate 425/425 match, from-swf 48/48 match, buffer 48/48 match, morph-built 369/369 match, inline 738/738 match, screen-path 0/369 match
 ```
 
 (120 frames, except where noted.) The capture now moves what a
@@ -473,15 +472,24 @@ buildFills call left behind, when no buffer followed it, to an inline pool
 as the next call starts (`makeVertexBuffer` makes one call per buffer).
 Inline draws are compared against that pool.
 
-**openingscreen's one miss** (vb1, shape 414, a 660x70 bitmap fill):
-buildFills skips a bitmap rectangle's AA band only when the fill's
-character (`+0x3c`) has type byte `+0x14 == 4` (`0x10027d81..0x10027d90`,
-now ported as `Shape::bitmap_chars`). The icons' bitmaps are 4. Shape 414's
-is 3 (logged as `bmchar`), though it is also a `DefineBitsLossless` in the
-SWF. It is probably the localized texture the movie asks for with
-`getLocByStr("Loc_Texture_...")`, but that is unconfirmed. The port, built
-from the SWF, still takes 4 and drops the band. Next: find what Iggy types
-3 (its character loader).
+**Bitmap character types** (openingscreen vb1, shape 414, a 660x70
+bitmap fill; now `from-swf 48/48`). buildFills skips a bitmap rectangle's
+AA band only when the fill's character (`+0x3c`) has type byte
+`+0x14 == 4` (`0x10027d81..0x10027d90`, `Shape::bitmap_chars`). Iggy's tag
+loader sets that byte:
+
+- `DefineBitsLossless` (`0x1000a8b0`, called with version 1 for tag 20 at
+  `0x1000c883`, 2 for tag 36 at `0x1000c8e3`): 3 (`0x1000a99e`), raised to
+  4 when the version is 2 and the format byte is 3 (colour-mapped) or 5
+  (ARGB) (`0x1000a9d0..0x1000a9e0`; the decode paths at `0x1000ac10` and
+  `0x1000ac63` repeat the rule). A version-2 format 4 (15-bit) stays 3.
+- JPEG (`0x1000a600`; version 1 `DefineBits` at `0x1000c704`, 2
+  `DefineBitsJPEG2` at `0x1000c7c4`, 3 `DefineBitsJPEG3` at `0x1000c823`):
+  `(version != 2) + 3` (`0x1000a673..0x1000a67c`), so 4 except JPEG2.
+
+The icons' bitmaps are `DefineBitsLossless2` ARGB (4); shape 414's is a
+version-1 `DefineBitsLossless` (3), so it keeps its AA band. No localized
+texture is involved. `swfshape::bitmap_types` (ffx-iggydump) ports the rule.
 
 Newly ported or settled:
 
@@ -545,7 +553,7 @@ below were checked against the dumps (120 frames each; openingscreen 900).
 | Offset | Field | Read by GDraw as | Seen |
 |---|---|---|---|
 | `+0x00` | draw id (int) | depth `1 - (id + 1) * k` (`0x00b7a960`) | rises in draw order |
-| `+0x04` | flags | bit 0 depth test, bit 1 depth write (`getDepthStencilState(flags >> 1 & 1, flags & 1, ..)`), bit 2 screen space (state `+0x7a4`/`+0x7a8` scale, not the matrix), bit 3 scissor on | 3 shapes; 11 (3 + scissor) in box; 0 mask writes; 4 the screen-space draws; 19 (3 + 0x10, not read by setRenderState) in openingscreen |
+| `+0x04` | flags | bit 0 depth test, bit 1 depth write (`getDepthStencilState(flags >> 1 & 1, flags & 1, ..)`), bit 2 screen space (state `+0x7a4`/`+0x7a8` scale, not the matrix), bit 3 scissor on | 3 shapes; 11 (3 + scissor) in box; 0 mask writes; 4 the screen-space draws; 19 (3 + 0x10) in openingscreen. Bit 4 (0x10) is Iggy's own: the inline (morph) draw loop at `0x1007cd30` ORs it into the state after the first fill record of an object is drawn (`0x1007cd56`, after `0x1003ceb0`), so it marks the second and later draws of one object; GDraw never reads it (FFX.exe `gdraw_setRenderState_00a3c6c0` tests bits 0..3 only) |
 | `+0x08` byte | texgen on | 8 words from `+0x50` go to vertex constants `+0x30` | 1 on gradient and bitmap fills |
 | `+0x09` byte | kind | pixel shader `n + 3 * kind`; kind 4 adds `+0x70` | 0 solid, 1 bitmap or linear gradient (icons 64x64, box's 64x1 ramp), 3 radial gradient (chocobo's type-0x12 fills, 64x1 ramps); 4 (focal) unseen |
 | `+0x0a`, `+0x0b` | sampler wrap, filter | sampler `+0x7b4 + 4 * (a + 4 * b)` | always 0 here |
@@ -596,6 +604,27 @@ Each fill record is drawn inline (buffer 0) as two draws: the fringe
 and screen positions (flags 4, `c28` the identity) come from another path,
 `0x1007d019` -> `gr_strokepath_10057eb0`. That path is not ported and is
 tallied as `screen-path` (chocobo 0/79, openingscreen 0/369).
+
+Located (2026-12-09, from the disassembly; not ported): the screen-path
+draws are the **line styles of morph shapes**, which is why their count
+equals `morph-built` in both movies. The function holding `0x1007cd30`
+(the inline fill loop: each 0x14-byte fill record drawn by `0x1003ceb0`,
+flag 0x10 ORed in after the first) ends by stroking the morph's lines in
+screen space: `0x1007d019` calls `gr_strokepath_10057eb0` (cdecl, 12
+arguments, `add esp, 0x30`) with the player, the scale pair built at
+`0x1007cf16..0x1007cf34` from player `+0x19ec`/`+0x19f0`, the offsets
+from `+0x1a04`/`+0x1a08`, the width from the caller's `[ebp + 0x10]`
+(x87 `fld`/`fstp` to f32) and the callback `0x1007c340`. `0x10057eb0`
+sets tolerance `player[+0x192c]^2`, builds a stroker state on its stack
+and walks the path through `0x1004e440`; segments go through
+`0x10056130` (13 calls), `0x10054ac0`, `0x10054970`, `0x10057c50`, and
+`0x1004e570` emits. The callback `0x1007c340` hands each output node to
+`0x1003dba0`, which starts a render state with `0x10073c70`, ORs flag 4
+(screen space, `0x1003dd3e`) and draws through `0x1003c7a0`. The outer
+loop of `0x10057eb0` runs to `0x100585f6` (about 1,850 bytes). Next: port
+`0x10057eb0` with its segment helpers (the join/cap code shared with
+`0x100516d0` is already in `stroke.rs`), then compare against the
+`screen-path` draws.
 
 
 ## Port plan (box*.swf first)

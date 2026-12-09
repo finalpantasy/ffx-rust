@@ -4,15 +4,43 @@
 //! `move_to`.
 
 use ffx_iggy_draw::shape::{Edge, EdgeKind, Shape};
-use swf::{FillStyle, ShapeRecord, Tag};
+use std::collections::HashMap;
+use swf::{BitmapFormat, FillStyle, ShapeRecord, Tag};
 
-/// The SWF fill style type byte.
-/// The bitmap character type byte Iggy keeps for a fill (0 for others).
-fn bitmap_char(f: &FillStyle) -> u8 {
+/// The type byte (`+0x14`) Iggy's character loader gives each bitmap
+/// character, by id. `DefineBitsLossless` (`0x1000a8b0`; version 1 for tag
+/// 20, 2 for tag 36): 3 (`0x1000a99e`), then 4 when the version is 2 and
+/// the format is 3 (colour-mapped) or 5 (ARGB) (`0x1000a9e0`; the decode
+/// paths `0x1000ac10`, `0x1000ac63` agree). JPEG (`0x1000a600`; version 1
+/// `DefineBits`, 2 `DefineBitsJPEG2`, 3 `DefineBitsJPEG3`):
+/// `(version != 2) + 3` (`0x1000a673`).
+pub fn bitmap_types(tags: &[Tag]) -> HashMap<u16, u8> {
+    let mut m = HashMap::new();
+    for tag in tags {
+        let (id, t) = match tag {
+            Tag::DefineBitsLossless(b) => {
+                let four = b.version == 2
+                    && matches!(
+                        b.format,
+                        BitmapFormat::ColorMap8 { .. } | BitmapFormat::Rgb32
+                    );
+                (b.id, if four { 4 } else { 3 })
+            }
+            Tag::DefineBits { id, .. } => (*id, 4),
+            Tag::DefineBitsJpeg3(b) => (b.id, 4),
+            Tag::DefineBitsJpeg2 { id, .. } => (*id, 3),
+            _ => continue,
+        };
+        m.insert(id, t);
+    }
+    m
+}
+
+/// The bitmap character type byte Iggy keeps for a fill (0 for others),
+/// from `chars` ([`bitmap_types`]); an unknown id counts as 4.
+fn bitmap_char(f: &FillStyle, chars: &HashMap<u16, u8>) -> u8 {
     match f {
-        // Iggy gives some bitmaps type 3 (openingscreen shape 414's, a
-        // DefineBitsLossless like the icons' type-4 ones); which: open.
-        FillStyle::Bitmap { .. } => 4,
+        FillStyle::Bitmap { id, .. } => chars.get(id).copied().unwrap_or(4),
         _ => 0,
     }
 }
@@ -37,10 +65,16 @@ fn fill_type(f: &FillStyle) -> u8 {
 /// Iggy splits a shape at every `new_styles` record: each style table
 /// starts a shape of its own; the record's `move_to` still ends the one
 /// before (with that one's fills).
-pub fn convert(recs: &[ShapeRecord], fills: &[FillStyle], unit: impl Fn(i32) -> f32) -> Vec<Shape> {
+#[allow(clippy::too_many_lines)]
+pub fn convert(
+    recs: &[ShapeRecord],
+    fills: &[FillStyle],
+    chars: &HashMap<u16, u8>,
+    unit: impl Fn(i32) -> f32,
+) -> Vec<Shape> {
     let mut groups = Vec::new();
     let mut fill_types: Vec<u8> = fills.iter().map(fill_type).collect();
-    let mut bitmap_chars: Vec<u8> = fills.iter().map(bitmap_char).collect();
+    let mut bitmap_chars: Vec<u8> = fills.iter().map(|f| bitmap_char(f, chars)).collect();
     let (mut f0, mut f1) = (0u16, 0u16);
     let (mut x, mut y) = (0i32, 0i32);
     let mut edges = Vec::new();
@@ -70,7 +104,10 @@ pub fn convert(recs: &[ShapeRecord], fills: &[FillStyle], unit: impl Fn(i32) -> 
                         ),
                         bitmap_chars: std::mem::replace(
                             &mut bitmap_chars,
-                            s.fill_styles.iter().map(bitmap_char).collect(),
+                            s.fill_styles
+                                .iter()
+                                .map(|f| bitmap_char(f, chars))
+                                .collect(),
                         ),
                     });
                     f0 = c.fill_style_0.map_or(0, idx);
@@ -151,6 +188,7 @@ pub fn candidates(data: &[u8]) -> Vec<(String, Shape)> {
     let Ok(movie) = swf::parse_swf(&buf) else {
         return Vec::new();
     };
+    let chars = bitmap_types(&movie.tags);
     #[allow(clippy::cast_precision_loss)]
     let units: [Unit; 2] = [("*0.05", |v| v as f32 * 0.05), ("/20", |v| v as f32 / 20.0)];
     #[allow(clippy::cast_precision_loss)]
@@ -164,7 +202,7 @@ pub fn candidates(data: &[u8]) -> Vec<(String, Shape)> {
         match tag {
             Tag::DefineShape(s) => {
                 for (u, f) in units {
-                    for (k, g) in convert(&s.shape, &s.styles.fill_styles, f)
+                    for (k, g) in convert(&s.shape, &s.styles.fill_styles, &chars, f)
                         .into_iter()
                         .enumerate()
                     {
@@ -177,7 +215,7 @@ pub fn candidates(data: &[u8]) -> Vec<(String, Shape)> {
                 for (g, glyph) in font.glyphs.iter().enumerate() {
                     for (u, f) in em {
                         // Iggy keeps a glyph's fill on side 1 (SWF fill 0).
-                        for mut g2 in convert(&glyph.shape_records, &solid, f) {
+                        for mut g2 in convert(&glyph.shape_records, &solid, &chars, f) {
                             for e in &mut g2.edges {
                                 std::mem::swap(&mut e.fill0, &mut e.fill1);
                             }
@@ -233,13 +271,14 @@ pub fn morphs(data: &[u8]) -> Vec<Morph> {
     let Ok(movie) = swf::parse_swf(&buf) else {
         return Vec::new();
     };
+    let chars = bitmap_types(&movie.tags);
     #[allow(clippy::cast_precision_loss)]
     let unit = |v: i32| v as f32 * 0.05;
     let mut out = Vec::new();
     for tag in &movie.tags {
         if let Tag::DefineMorphShape(m) = tag {
-            let start = convert(&m.start.shape, &m.start.fill_styles, unit);
-            let end = convert(&m.end.shape, &[], unit);
+            let start = convert(&m.start.shape, &m.start.fill_styles, &chars, unit);
+            let end = convert(&m.end.shape, &[], &chars, unit);
             let mut arrays: Vec<Vec<Edge>> = Vec::new();
             for e in end.into_iter().flat_map(|s| s.edges) {
                 if e.kind == EdgeKind::Move || arrays.is_empty() {
@@ -338,6 +377,7 @@ pub fn bitmaps(data: &[u8]) -> Vec<(String, Shape)> {
     let Ok(movie) = swf::parse_swf(&buf) else {
         return Vec::new();
     };
+    let chars = bitmap_types(&movie.tags);
     let mut out = Vec::new();
     for tag in &movie.tags {
         let (id, size) = match tag {
@@ -368,7 +408,7 @@ pub fn bitmaps(data: &[u8]) -> Vec<(String, Shape)> {
                     e(EdgeKind::Line, 0.0, 0.0),
                 ],
                 fill_types: vec![0x41],
-                bitmap_chars: vec![4],
+                bitmap_chars: vec![chars.get(&id).copied().unwrap_or(4)],
             },
         ));
     }

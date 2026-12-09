@@ -49,8 +49,10 @@ pub struct Shape {
     pub fill_types: Vec<u8>,
     /// Per fill, the type byte (`+0x14`) of its bitmap character (fill
     /// `+0x3c`); buildFills skips a bitmap rectangle's AA band only when it
-    /// is 4 (`0x10027d8c`): the icons' lossless bitmaps are 4,
-    /// openingscreen's shape 414 bitmap is 3. Missing entries count as 4.
+    /// is 4 (`0x10027d8c`). Iggy's loader types `DefineBitsLossless2` in
+    /// format 3 or 5, `DefineBits` and `DefineBitsJPEG3` as 4, every other
+    /// bitmap as 3 (`ffx-iggydump`'s `swfshape::bitmap_types`). Missing
+    /// entries count as 4.
     pub bitmap_chars: Vec<u8>,
 }
 
