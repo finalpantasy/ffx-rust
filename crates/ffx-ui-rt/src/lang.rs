@@ -620,6 +620,8 @@ const GLOBAL_FNS: &[&str] = &[
     "Number",
     "Boolean",
 ];
+/// The first render-list key of children added from code.
+const CODE_DEPTH: i32 = 0x4000_0000;
 const CONTAINER_FNS: &[&str] = &["addChild", "getChildAt", "removeChildAt"];
 
 impl Rt {
@@ -739,11 +741,12 @@ impl Rt {
                     .position(|c| c.name == n || c.local == n);
                 match c.and_then(|c| self.class_objs[c]) {
                     Some(k) => Ok(Value::Object(ObjRef(k))),
-                    // Flash throws ReferenceError #1065; the Ruffle the comparison
-                    // runs answers null (BitmapTextField's `as Class == null`
-                    // retry asks getFontBitmapSuffix again there), see
-                    // pc-ui-abc.md "Milestone 3"
-                    None => Ok(Value::Null),
+                    // ReferenceError #1065, as Flash and Ruffle (`get_defined_value_handling_vector`);
+                    // Iggy unknown (pc-ui-abc.md, "Milestone 3")
+                    None => Err(super::reference_error(
+                        1065,
+                        &format!("Variable {n} is not defined."),
+                    )),
                 }
             }
             "addChild" => {
@@ -755,16 +758,19 @@ impl Rt {
                 {
                     c.children.retain(|_, v| *v != k);
                 }
-                let depth = self
+                // code-added children follow the timeline's in the render
+                // list (keys from CODE_DEPTH on) and report depth 0, as Ruffle's
+                // `addChild` (no depth: render list only)
+                let key = self
                     .clip(o)
                     .and_then(|c| c.children.keys().next_back().copied())
-                    .map_or(0, |d| d + 1);
+                    .map_or(CODE_DEPTH, |d| d.max(CODE_DEPTH - 1) + 1);
                 if let Some(c) = self.clip_mut(o) {
-                    c.children.insert(depth, k);
+                    c.children.insert(key, k);
                 }
                 if let Some(d) = self.disp_mut(k) {
                     d.parent = Some(o);
-                    d.depth = depth;
+                    d.depth = 0;
                 }
                 Ok(a0)
             }

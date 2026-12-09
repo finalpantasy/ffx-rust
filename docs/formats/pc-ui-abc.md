@@ -630,3 +630,36 @@ Iggy-vs-Flash questions added:
    reads as written for null.
 2. What `getLocByStr` returns at boot for this key (the replay logs have
    it): the comparison should use it.
+
+### Milestone 3, third step: the game's `getLocByStr` answer
+
+- `getLocByStr`, as FFX.exe answers it: `InitIggyHelper` (0x006e96c0) puts
+  one key in the map, `Loc_Texture_Saveload_Attention_Before_Game` ->
+  0x1f9; `IggyCallback_lookupName_006e9590` finds it and
+  `GuideMap_setLocationText_006e9870` returns `SaveDataGetLoc(0x1f9)` (line
+  0x1f9 of `FFX_LOC_KIT_PS3_US.BIN`, CR dropped) with `@el@` turned into
+  newlines (`LocText_ConvertLineBreaks_006e9700`). `ui-native-compare`
+  now reads that line from the player's archive at run time and gives it to
+  both sides; any other key is `undefined`. The text itself is not in git.
+- `getDefinitionByName` on a missing class: Ruffle throws ReferenceError
+  #1065 (`get_defined_value_handling_vector`, as Flash), and the native
+  runtime does the same again. Iggy: not established. `iggy_w32.dll` has
+  `getDefinitionByName`, `ReferenceError` and "Uncaught exception %v %s%0I
+  in method %*S" among its strings, but nothing that shows which it does;
+  this needs a disassembly of its native. With the real text the glyphs
+  exist, so the boot path no longer depends on it.
+- Code-added children (`addChild`) go after the timeline's in the render
+  list and report depth 0, as Ruffle's probes show (`@0` for every glyph).
+
+Result: `openingscreen.swf until Finish: 265 steps compared, 9505
+differences, 0 native errors` (earlier runs 0). The layout now runs
+through the real glyphs, so every tick from 155 on differs in the
+caption's glyph nodes. The first cause found: `BitmapTextField`'s `_scale`
+(a `Number` slot) is read (`scaleX = _scale * fontSize`) but no
+`setproperty`/`initproperty` names it in the generated code. Natively it
+stays NaN and the glyphs keep scale 1; in Ruffle they get 0.555. So it is
+written another way (a slot id, a setter path, or a namespace) that the
+translator or runtime resolves differently. That is the next thing to
+trace, then `textFrame`'s width (native 1920, Ruffle 500 from the
+`width` setter path). `ENTER_FRAME` listeners, `Timer` and `Tween` timing
+are still not built: the caption's scroll needs them after these.

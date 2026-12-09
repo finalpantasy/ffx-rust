@@ -1061,7 +1061,7 @@ impl Rt {
             for (&depth, &k) in &c.children {
                 let n = self.disp(k).map_or(String::new(), |x| x.name.clone());
                 let seg = if n.starts_with("instance") || n.is_empty() {
-                    format!("@{depth}")
+                    format!("@{}", self.disp(k).map_or(depth, |d| d.depth))
                 } else {
                     n
                 };

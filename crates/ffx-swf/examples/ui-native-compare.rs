@@ -470,7 +470,11 @@ fn main() -> Result<()> {
     let show: usize = std::env::args().nth(1).map_or(Ok(12), |a| a.parse())?;
     print!("{}", ffx_ui_native::STATS);
     let game = std::env::var_os("FFX_GAME_DIR").context("FFX_GAME_DIR")?;
-    let movies = ffx_swf::flash_movies(&std::path::PathBuf::from(game).join("data/FFX_Data.vbf"))?;
+    let vbf = std::path::PathBuf::from(game).join("data/FFX_Data.vbf");
+    let movies = ffx_swf::flash_movies(&vbf)?;
+    let loc = loc_line(&vbf, 0x1f9)?;
+    println!("getLocByStr({LOC_KEY}) = {loc:?}");
+    let _ = LOC_SAVELOAD.set(loc);
     let gpu = Gpu::new()?;
     let mut plays: Vec<(&str, String, Vec<Step>)> = Vec::new();
     for (name, tips) in TIPS {
@@ -524,6 +528,32 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// The one key `InitIggyHelper` (0x006e96c0) puts in the `getLocByStr` map,
+/// with localization line 0x1f9.
+const LOC_KEY: &str = "Loc_Texture_Saveload_Attention_Before_Game";
+static LOC_SAVELOAD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `getLocByStr`'s answer as the game builds it: `IggyCallback_lookupName`
+/// (0x006e9590) finds the key's line, `GuideMap_setLocationText`
+/// (0x006e9870) reads it with `SaveDataGetLoc` (line `id` of
+/// `FFX_LOC_KIT_PS3_US.BIN`, CR dropped, `LocalizationManager_getText`)
+/// and turns every `@el@` into a newline (`LocText_ConvertLineBreaks`).
+fn loc_line(vbf: &std::path::Path, id: usize) -> Result<String> {
+    let archive = ffx_vbf::Archive::open(vbf)?;
+    let e = archive
+        .entries()
+        .iter()
+        .find(|e| {
+            e.path
+                .eq_ignore_ascii_case("ffx_data/gamedata/ps3data/lockit/ffx_loc_kit_ps3_us.bin")
+        })
+        .context("loc kit")?;
+    let text = String::from_utf8_lossy(&archive.read(e)?).into_owned();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line = lines.get(id).or(lines.last()).copied().unwrap_or_default();
+    Ok(line.replace('\r', "").replace("@el@", "\n"))
+}
+
 /// The game's answers to a movie's external calls, as `ffx-iggydump`'s
 /// (`IggyPlayer_resultLanguageSuffix_006e9510` for the suffix; `getLocByStr`
 /// returns its key, English): `None` is `undefined`. Arguments come as the
@@ -531,7 +561,10 @@ fn main() -> Result<()> {
 fn answer(name: &str, args: &[String]) -> Option<String> {
     match name {
         "getFontBitmapSuffix" => Some("_s".to_owned()),
-        "getLocByStr" => args.first().map(|a| a.trim_matches('"').to_owned()),
+        "getLocByStr" => LOC_SAVELOAD
+            .get()
+            .filter(|_| args.first().map(String::as_str) == Some(LOC_KEY))
+            .cloned(),
         _ => None,
     }
 }
