@@ -679,6 +679,12 @@ unsafe extern "C" fn hook_build_fills(
             );
         }
         ffx_iggy_draw::shape::tessellate(s, &params).map_err(|e| e.to_string())
+    } else if cap.edges.len() <= 5 && cap.edges.iter().all(|e| matches!(e.kind, ffx_iggy_draw::shape::EdgeKind::Move | ffx_iggy_draw::shape::EdgeKind::Line)) && !cap.edges.is_empty() {
+        // A rectangle Iggy built at run time (a scaled bitmap or box that
+        // is in no SWF shape): the records are its own input.
+        "runtime rect".clone_into(&mut note);
+        tally("runtime-rect", true);
+        ffx_iggy_draw::shape::tessellate(&cap, &params).map_err(|e| e.to_string())
     } else {
         // Nearest: the same record count, first differing record.
         let near = movie

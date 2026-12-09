@@ -847,3 +847,58 @@ their inputs plus the player's allocator (`0x10044350` alloc,
    game).
 6. Then traversal (`swf_draw.c`), colour transforms and masks, and the
    font cache for text.
+
+## Per-movie tally, all 19 UI movies (2026-12-09)
+
+`ffx-iggydump <out> 300` over the 19 movies the game opens (the 14 earlier
+ones plus `escmenu`, `pausemenu`, `saveload_jp/_kr/_ch`, scripted in
+`dump.rs` with the AS3 calls of pc-ui.md: `showEscMenu` and a few page
+items, `showPause(true)`, `addSaveLoadItem` x2 + `showSaveLoad` + both
+pop-ups). Every captured stage is N/N; a stage a movie never reaches is
+blank. Counts are the 300-frame run (`screen-path` grows with frames).
+
+| Movie | stroke | triangulate | from-swf | buffer | morph-built | inline | screen-path | runtime-rect |
+|---|---|---|---|---|---|---|---|---|
+| box, box_kr, box_ch | 46 | 46 | 46 | 46 | | | 580 | |
+| speed_2, speed_4, invincible, enemy_0, enemy_1, autobattle, autobattle_disable, freecamera, time_stop | | 1 | 1 | 1 | | | | |
+| chocobo | 133 | 133 | 46 | 46 | 79 | 158 | 79 | |
+| openingscreen | 179 | 179 | 48 | 48 | 123 | 246 | 123 | |
+| escmenu | 8 | 34 | 34 | 34 | | | 264 | 1 |
+| pausemenu | 1 | 2 | 2 | 2 | | | | |
+| saveload_jp | 13 | 54 | 54 | 54 | | | 1200 | 9 |
+| saveload_kr, saveload_ch | 13 | 23 | 23 | 23 | | | 1200 | 9 |
+
+Before this pass the five menu movies were not run at all. Their first run
+showed `from-swf` misses (escmenu 33/34, saveload 45/54, 14/23, 14/23):
+`buildFills` was handed a plain rectangle (`M 0 0, L 156 0, L 156 156, ...`,
+both fills 2) that is in no `DefineShape`: Iggy builds it at run time for a
+bitmap-filled box (the SWF's nearest shape is a 54x54 or 44x54 bitmap
+rectangle with other extents). The port tessellates the captured records
+as they are (`runtime-rect`; the end-to-end `buffer` compare against the
+original's own vertex buffer still passes byte for byte). What is not
+verified for these is how Iggy derives the extents (156, 200, 10) from the
+placed object, which is its scale/placement code, not the drawing code.
+
+The `openingscreen` counts differ from the 900-frame run quoted above (the
+logos change over time); the frame count is why, not a regression.
+
+### Not captured / not compared (what the menus use)
+
+The GDraw table stub records every call Iggy makes, so each path below is
+captured as a call log (`frameNNN.jsonl`) but has no port to compare with:
+
+- `FilterQuad` (blur, glow, drop shadow, color matrix filters): 464 per
+  box run, 559 chocobo, 1836 escmenu, 7440 saveload_jp. The quad rects and
+  render state are logged; the filter pass geometry is not ported.
+- Draw arguments of buffered draws (`DrawIndexedTriangles` with a vertex
+  buffer: `prim`, voff/ioff, state words): the buffer contents are compared
+  (`buffer`), the per-draw selection of ranges and render state is not.
+- Mask / stencil draws (`ClearStencilBits`, 120 per saveload run) and the
+  mask callbacks (slots 28 and 29, left null in the stub).
+- Text and glyphs: glyph bitmaps arrive through `MakeTexture` (font cache
+  textures, 13 to 94 per movie) and are drawn as bitmap-filled quads; the
+  glyph-to-texture rasterizer and the text layout are not hooked.
+- Gradient fills and blend modes only matter through render-state words in
+  the same call log; no movie here is checked for them separately.
+- Anything the scripts do not reach: `escmenu` pages other than the
+  first-shown ones, and the save/load pop-up animation beyond 300 frames.
