@@ -22,8 +22,10 @@ const BASE: usize = 0x1000_0000;
 const BUILD_FILLS: (usize, usize) = (0x1002_7aa0, 0x1002_81a0);
 const STROKE: usize = 0x1005_8bb0;
 const TRIANGULATE: usize = 0x1004_8170;
+/// `swf_drawable_makeVertexBuffer_10028c20` (3,220 bytes): its call to buildFills.
+const MAKE_VB: (usize, usize) = (0x1002_8c20, 0x1002_98b4);
 
-static ORIG: Mutex<[usize; 2]> = Mutex::new([0; 2]);
+static ORIG: Mutex<[usize; 3]> = Mutex::new([0; 3]);
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Per-movie tallies: (stage, matched, total).
 static TALLY: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
@@ -68,8 +70,19 @@ pub unsafe fn install(module: *mut c_void) {
         (STROKE.wrapping_add(delta), hook_stroke as usize),
         (TRIANGULATE.wrapping_add(delta), hook_triangulate as usize),
     ];
+    let mk = MAKE_VB.0.wrapping_add(delta);
+    let targets = [
+        (lo, hi, targets[0].0, targets[0].1),
+        (lo, hi, targets[1].0, targets[1].1),
+        (
+            mk,
+            MAKE_VB.1.wrapping_add(delta),
+            BUILD_FILLS.0.wrapping_add(delta),
+            hook_build_fills as usize,
+        ),
+    ];
     let mut orig = ORIG.lock().unwrap();
-    for (k, &(target, hook)) in targets.iter().enumerate() {
+    for (k, &(lo, hi, target, hook)) in targets.iter().enumerate() {
         orig[k] = target;
         let mut a = lo;
         while a + 5 <= hi {
@@ -88,7 +101,7 @@ pub unsafe fn install(module: *mut c_void) {
                 eprintln!(
                     "hook: call at {:#x} -> {}",
                     a.wrapping_sub(delta),
-                    ["stroke", "triangulate"][k]
+                    ["stroke", "triangulate", "buildFills"][k]
                 );
             }
             a += 1;
@@ -451,6 +464,7 @@ fn assemble(parts: &[Part], fringe_first: bool) -> (Vec<u8>, Vec<u8>) {
 /// port's fringe + interior for the stage calls since the last buffer;
 /// `None` when no stage call fed it. Tallies `buffer`.
 pub fn compare_buffer(vb: u32, vtx: &[u8], idx: &[u8]) -> Option<bool> {
+    compare_from_swf(vb, vtx, idx);
     let parts = std::mem::take(&mut *PARTS.lock().unwrap());
     if parts.is_empty() {
         return None;
@@ -490,4 +504,230 @@ pub fn compare_buffer(vb: u32, vtx: &[u8], idx: &[u8]) -> Option<bool> {
         parts.len()
     ));
     Some(ok)
+}
+
+/// The current movie's shapes and glyphs as edge lists (`set_movie`).
+static MOVIE: Mutex<Vec<(String, ffx_iggy_draw::shape::Shape)>> = Mutex::new(Vec::new());
+/// The port's buffers built from the SWF for the buildFills calls since the
+/// last `MakeVertexBufferEnd` (`Err` with the reason when one failed).
+static FROM_SWF: Mutex<Vec<Result<Vec<ffx_iggy_draw::shape::FillMesh>, String>>> =
+    Mutex::new(Vec::new());
+
+/// Parses the movie about to play: its shapes and glyphs are what the
+/// end-to-end check builds the buffers from.
+pub fn set_movie(data: &[u8]) {
+    *MOVIE.lock().unwrap() = crate::swfshape::candidates(data);
+}
+
+type FillsFn = unsafe extern "C" fn(W, W, W, W, f32, f32, f32, f32, W, W, W) -> W;
+
+/// Iggy's edge records of the shape `swf_drawable_buildFills_10027aa0` gets
+/// (argument 3: `+0x10` records, `+0x14` count, `+0x18` the fill styles,
+/// count first, 0x3c bytes each, type byte at `+4`).
+unsafe fn iggy_shape(sh: W) -> (ffx_iggy_draw::shape::Shape, usize) {
+    use ffx_iggy_draw::shape::{Edge, EdgeKind, Shape};
+    let w = unsafe { std::slice::from_raw_parts((sh as usize + 0x10) as *const W, 3) };
+    let (recs, n, styles) = (w[0], w[1] as usize, w[2]);
+    let mut edges = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = unsafe { bytes(recs + (i * 0x18) as W, 0x18) };
+        let f = |o: usize| f32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
+        let h = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+        let kind = match r[0x10] {
+            1 => EdgeKind::Move,
+            2 => EdgeKind::Line,
+            3 => EdgeKind::Curve,
+            k => {
+                line(format!("{{\"f\":\"shape\",\"odd_kind\":{k},\"at\":{i}}}"));
+                EdgeKind::Move
+            }
+        };
+        edges.push(Edge {
+            kind,
+            x: f(0),
+            y: f(4),
+            cx: f(8),
+            cy: f(0xc),
+            fill0: h(0x12),
+            fill1: h(0x14),
+        });
+    }
+    let count = if styles == 0 {
+        0
+    } else {
+        unsafe { *(styles as *const W) as usize }
+    };
+    let fill_types = (0..count)
+        .map(|i| unsafe { *((styles as usize + i * 0x3c + 4) as *const u8) })
+        .collect();
+    (Shape { edges, fill_types }, count)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+unsafe extern "C" fn hook_build_fills(
+    player: W,
+    p2: W,
+    sh: W,
+    mat: W,
+    p5: f32,
+    sx: f32,
+    sy: f32,
+    p8: f32,
+    p9: W,
+    p10: W,
+    out: W,
+) -> W {
+    use ffx_iggy_draw::shape::{Params, Shape};
+    let f: FillsFn = unsafe { std::mem::transmute(ORIG.lock().unwrap()[2]) };
+    let (cap, styles) = unsafe { iggy_shape(sh) };
+    let m = unsafe { f32s(mat, 6) };
+    let pl = |o: usize| unsafe { *((player as usize + o) as *const W) };
+    let tol = f32::from_bits(pl(0x192c));
+    let aa = pl(0x193c) as i32;
+    let cull = [pl(0x1d0c), pl(0x1d10), pl(0x1d14)];
+    let aa_width = unsafe { *((ORIG.lock().unwrap()[0] - STROKE + 0x100c_8068) as *const f32) };
+    let r = unsafe { f(player, p2, sh, mat, p5, sx, sy, p8, p9, p10, out) };
+    let params = Params {
+        matrix: Matrix {
+            a: m[0],
+            b: m[1],
+            c: m[2],
+            d: m[3],
+            tx: m[4],
+            ty: m[5],
+        },
+        p5,
+        sx,
+        sy,
+        tolerance: tol,
+        aa_level: aa,
+        aa_width,
+    };
+    // The SWF shape whose records Iggy built this from.
+    let movie = MOVIE.lock().unwrap();
+    let found: Option<(String, Shape)> = movie
+        .iter()
+        .find(|(_, s)| crate::swfshape::same_edges(&s.edges, &cap.edges))
+        .cloned();
+    let mut note = String::new();
+    let res = if p9 != 0 || cull[0] != 0 {
+        Err(format!("path not ported: p9 {p9} p10 {p10} cull {cull:?}"))
+    } else if let Some((label, s)) = &found {
+        note.clone_from(label);
+        if s.fill_types != cap.fill_types {
+            use std::fmt::Write as _;
+            let _ = write!(
+                note,
+                " fill types swf {:?} iggy {:?}",
+                s.fill_types, cap.fill_types
+            );
+        }
+        ffx_iggy_draw::shape::tessellate(s, &params).map_err(|e| e.to_string())
+    } else {
+        // Nearest: the same record count, first differing record.
+        let near = movie
+            .iter()
+            .filter(|(_, s)| s.edges.len() == cap.edges.len())
+            .map(|(l, s)| {
+                let k = s
+                    .edges
+                    .iter()
+                    .zip(&cap.edges)
+                    .position(|(a, b)| crate::swfshape::first_diff(a, b).is_some())
+                    .unwrap_or(0);
+                (k, l, s)
+            })
+            .max_by_key(|e| e.0);
+        Err(match near {
+            Some((k, l, s)) => format!(
+                "no SWF shape matches; nearest {l} differs at record {k} ({:?}): swf {:?} iggy {:?}",
+                crate::swfshape::first_diff(&s.edges[k], &cap.edges[k]),
+                s.edges[k],
+                cap.edges[k]
+            ),
+            None => format!(
+                "no SWF shape has {} records; first {:?}",
+                cap.edges.len(),
+                cap.edges.first()
+            ),
+        })
+    };
+    drop(movie);
+    if found.is_none() || res.is_err() {
+        use ffx_iggy_draw::shape::EdgeKind;
+        let recs: Vec<String> = cap
+            .edges
+            .iter()
+            .map(|e| match e.kind {
+                EdgeKind::Move => format!("M {} {} [{} {}]", e.x, e.y, e.fill0, e.fill1),
+                EdgeKind::Line => format!("L {} {} [{} {}]", e.x, e.y, e.fill0, e.fill1),
+                EdgeKind::Curve => {
+                    format!(
+                        "Q {} {} {} {} [{} {}]",
+                        e.cx, e.cy, e.x, e.y, e.fill0, e.fill1
+                    )
+                }
+            })
+            .collect();
+        line(format!(
+            "{{\"f\":\"iggy-shape\",\"fills\":{:?},\"recs\":{:?}}}",
+            cap.fill_types, recs
+        ));
+    }
+    line(format!(
+        "{{\"f\":\"buildFills\",\"m\":[{}],\"p5\":{p5:?},\"sx\":{sx:?},\"sy\":{sy:?},\"p8\":{p8:?},\"p9\":{p9},\"p10\":{p10},\"aa\":{aa},\"tol\":{tol:?},\"styles\":{styles},\"records\":{},\"swf\":{note:?},\"err\":{:?}}}",
+        fl(&m),
+        cap.edges.len(),
+        res.as_ref().err().cloned().unwrap_or_default()
+    ));
+    FROM_SWF.lock().unwrap().push(res);
+    r
+}
+
+/// The end-to-end check: the buffer the port builds from the SWF for the
+/// buildFills calls since the last buffer, against `MakeVertexBufferEnd`.
+fn compare_from_swf(vb: u32, vtx: &[u8], idx: &[u8]) {
+    let calls = std::mem::take(&mut *FROM_SWF.lock().unwrap());
+    if calls.is_empty() {
+        return;
+    }
+    let mut meshes = Vec::new();
+    let mut err = None;
+    for c in calls {
+        match c {
+            Ok(m) => meshes.extend(m),
+            Err(e) => err = Some(e),
+        }
+    }
+    let verdict = if let Some(e) = err {
+        e
+    } else {
+        let (mv, mi) = ffx_iggy_draw::shape::buffer(&meshes);
+        if mv == vtx && mi == idx {
+            "match".to_owned()
+        } else if mv == vtx {
+            format!("indices: {}", first_diff(&mi, idx))
+        } else {
+            let k = mv
+                .chunks_exact(16)
+                .zip(vtx.chunks_exact(16))
+                .position(|(a, b)| a != b);
+            let show = |b: &[u8], k: Option<usize>| {
+                k.and_then(|k| b.chunks_exact(16).nth(k))
+                    .map_or_else(|| "-".to_owned(), |c| StrokeVertex::from_bytes(c).json())
+            };
+            format!(
+                "vertices: {} vs {}, first diff vertex {k:?}: mine {} orig {}",
+                mv.len() / 16,
+                vtx.len() / 16,
+                show(&mv, k),
+                show(vtx, k)
+            )
+        }
+    };
+    tally("from-swf", verdict == "match");
+    line(format!(
+        "{{\"f\":\"from-swf\",\"vb\":{vb},\"port\":{verdict:?}}}"
+    ));
 }

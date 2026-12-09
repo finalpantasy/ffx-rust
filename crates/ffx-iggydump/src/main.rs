@@ -31,6 +31,8 @@
 )]
 
 mod shapes;
+#[cfg(all(windows, target_arch = "x86"))]
+mod swfshape;
 
 #[cfg(all(windows, target_arch = "x86"))]
 mod dump;

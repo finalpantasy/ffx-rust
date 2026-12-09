@@ -903,6 +903,7 @@ pub fn main(args: &[String]) -> Result<()> {
         ("box_ch.swf", "_ch"),
     ] {
         let data = crate::movie(name)?;
+        crate::hooks::set_movie(&data);
         let dir = out.join(name.trim_end_matches(".swf"));
         std::fs::create_dir_all(&dir)?;
         with(|s| {

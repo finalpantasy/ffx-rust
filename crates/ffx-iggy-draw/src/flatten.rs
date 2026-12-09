@@ -83,7 +83,8 @@ pub fn quad(
         mx = nx;
         my = ny;
         if d > 0x21 {
-            break;
+            // `inc esi; cmp esi, 0x21; jle` then `ret`: no chord at all.
+            return;
         }
     }
     b.line(style, [x0, y0], [x2, y2]);

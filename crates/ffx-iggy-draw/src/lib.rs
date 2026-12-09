@@ -4,6 +4,8 @@
 //!
 //! - [`flatten`]: `swf_polygonalize_quad_10048c50` and the point appender
 //!   `0x100488d0` (edges and quadratic curves to polylines).
+//! - [`shape`]: the front stage, `swf_polygonalize_10048e60` and the per-fill
+//!   driver `swf_drawable_buildFills_10027aa0`: edge records to vertex buffer.
 //! - [`stroke`]: the AA edge band (`gr_strokepath_build_10058bb0`,
 //!   `iggy_compute_aa_mesh`) and the map back to shape space done by
 //!   `swf_drawable_buildFills_10027aa0`.
@@ -14,6 +16,7 @@
 #![allow(clippy::manual_midpoint)]
 
 pub mod flatten;
+pub mod shape;
 pub mod stroke;
 pub mod triangulate;
 

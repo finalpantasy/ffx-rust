@@ -1,6 +1,6 @@
 # Iggy's player-side drawing (`iggy_w32.dll`)
 
-Status: first pass (2026-12-09), plus ground truth from `ffx-iggydump`. Stages are located and named with
+Status: first pass (2026-12-09), plus ground truth from `ffx-iggydump`; the pipeline from SWF records to vertex buffer is ported and byte-exact for box* ("Front stage"). Stages are located and named with
 evidence; the triangulator and the fringe writer are not yet read, and the
 worked example against a recorded vertex buffer is not done (see
 "Worked example"). Names: `symbols/iggy_w32.sym`.
@@ -78,8 +78,8 @@ profiler and assert hooks, which places functions by file:
    - Default tolerance 0.25 (`0x3e800000` at player `+0x192c`, set by
      `IggyPlayer_initDefaults_10001c80` when `+0x1dc == 0`). With the
      division by scale this is a quarter of a pixel on screen.
-   - `0x10048990` (701 bytes) is a second curve path (likely cubic or the
-     stroked variant): **not read**.
+   - `0x10048990` (701 bytes) chains each style's polylines (see
+     "Front stage").
 5. **Triangulation** (`swf_triangulate_10048170`, 1,543 bytes; workers
    `0x10046ab0` 3,643 bytes, `0x10047da0`, `0x10047f90`). Method (sweep,
    monotone, ear clipping), fill rule handling and vertex order:
@@ -203,9 +203,9 @@ distinct at 0.01 px). The SWF edges flattened by the rule in step 4
 0.01 only, rounding), so the shape was tessellated for a scale near 8.6
 (`0.25 / 8.6`). The interior vertex order walks the polylines (from
 `(34, 5)` with points spaced at uniform t, as the power-of-two
-subdivision predicts). **Divergence**: the 8 points of one curve,
-`Q 30.05 35.2 32 30` from `(23, 35)`, are predicted and absent from the
-buffer: the triangulator input already lacks them (see "Port status").
+subdivision predicts). The 8 points of the curve `Q 30.05 35.2 32 30`
+from `(23, 35)` looked absent here; they are not (see "Front stage":
+the scale is 8.372093, not 8.6).
 
 **Text**: no `UpdateTextureRect` in 60 frames: in this run the tip's
 glyphs are tessellated outlines (`vb42`..`vb48`, in em units, bounds about
@@ -262,7 +262,7 @@ Settled by the capture (box.swf, shape 3, the tip background):
   walked backwards unless `flip` xor `det < 0`.
 - Flattening: `0x10048c50` emits nothing at depth 33 and beyond;
   `0x100488d0` drops a point when the fill style word is 0 or the point
-  repeats. Both ported (`ffx_iggy_draw::flatten`), not yet oracle-checked.
+  repeats. Both ported (`ffx_iggy_draw::flatten`, `shape`); checked end to end ("Front stage").
 
 Ported (`stroke::aa_mesh`): the whole AA mesh for closed polylines with
 the default join. **Every stroke call of box, box_kr and box_ch matches
@@ -381,11 +381,70 @@ mapped back through the inverse 2x2, interior points as AA 32, offset 0)
 and checks them against every `MakeVertexBufferEnd` (`buffer` tally,
 `"f":"buffer"` lines). Layout: per stage call in call order, the fringe
 segments then the interior, each block's indices rebased on the vertices
-before it; one fill per buffer in box*. **Shape 10's 8 points** are not
-dropped by the triangulator: its input already lacks them (6 polylines,
-219 + 24 + 122 + 28 + 16 + 32 = 441 points; 451 interior = 441 + 2 per
-bridged hole x 5), so they go in the polygonalizer (`0x10048e60`) or the
-tolerance assumed in "Worked example"; not read.
+before it; one fill per buffer in box*. Shape 10: 6 polylines, 441 points;
+451 interior = 441 + 2 per bridged hole x 5.
+
+
+### Front stage (`crates/ffx-iggy-draw/src/shape.rs`)
+
+`shape::tessellate(shape, params)` goes from Iggy's edge list to the
+fill meshes and `shape::buffer` to the bytes `MakeVertexBufferEnd` gets;
+`ffx-iggydump` builds each buffer from the SWF alone (records parsed with
+the `swf` crate, converted in `crates/ffx-iggydump/src/swfshape.rs`; the
+matrix, `p5`, the scales and the AA level come from the hooked
+`swf_drawable_buildFills_10027aa0` call) and byte-compares it:
+`from-swf 46/46 match` in box, box_kr and box_ch (10 frames, every shape
+and glyph those movies draw). Read from the disassembly:
+
+- **Iggy's shape** (buildFills argument 3): `+0x10` records of 0x18 bytes
+  (end point, control point, kind byte `+0x10`: 1 move, 2 line, 3 curve;
+  fill 0 at `+0x12`, fill 1 at `+0x14`), `+0x14` their count, `+0x18` the
+  fill styles (count first, 0x3c bytes each, type byte at `+4`).
+  Coordinates are `twips as f32 * 0.05` (not `/ 20.0`: shape 3 differs).
+  Iggy splits a SWF shape at every `new_styles` record: each style table
+  is a shape of its own, and that record's move ends the previous one.
+  Glyphs (DefineFont3) are in em, `twips / 20480`, with SWF fill 0 moved
+  to side 1; buildFills gets them with argument 10 = 1 (one fill record)
+  and `p5` = 32.
+- **`swf_polygonalize_10048e60`**: two open polylines, side 0 (fill at
+  `+0x12`) and side 1 (`+0x14`, reversed when flushed). A move, or a line
+  or curve with the same fill on both sides, flushes both. A line goes
+  to both sides (`0x100488d0`: a style change flushes the side; style 0
+  adds nothing; the end point is dropped when equal to the last). A curve
+  first opens both sides at the current point, then flattens
+  (`0x10048c50`) on each side whose fill is not 0. Flushed polylines go to
+  their style's list; at the end `0x10048990` chains each list (first
+  polyline, then any whose start equals the chain's end, swap-removing as
+  it goes) into 16-byte records whose last word is the point capacity (4,
+  doubling): the `extra` the stroker and triangulator receive.
+- **`0x10048c50`**: past depth 33 inside the split loop it returns with no
+  chord at all (the earlier port emitted one; box* never gets that deep).
+- **`0x100480b0`** (winding, run per record before the stroker): drops each
+  polyline's closing duplicate in place and sums `y[i] x[i-1] - x[i]
+  y[i-1]` in x87 double (AT&T `fsubrp %st, %st(1)` is `st(1) - st`, so
+  the sign is the reverse of the shoelace term); the stroker's `flip` is
+  `sum > 0`.
+- **buildFills**: `inv = 1 / (max(sx, sy) * p5)`, tolerance `0.25 * inv`,
+  one 0x40-byte record per fill style: no polylines, nothing; else the AA
+  band (level 8 or more, skipped for a bitmap fill whose one polyline is
+  an axis-aligned rectangle), mapped back through the inverse 2x2, then
+  the triangulation with `inv`. `makeVertexBuffer` lays the records out
+  in order, each fringe then interior.
+
+**Shape 10's 8 points are not missing.** The curve `Q 30.05 35.2 32 30`
+from `(23, 35)` is in the triangulator input and in `vb41` (its 8 chords
+on the side-1 polyline, which is reversed, so they run from `(32, 30)` back
+to `(23, 35)`). The "absent" reading came from the `f64` prediction in
+"Worked example" at an assumed scale near 8.6; the real one is
+`max(0.711, 8.372) = 8.372093`, and the port at that tolerance gives
+the same 441 points as the original.
+
+Not ported (not reached by box*): the culling path (player `+0x1d0c`,
+`+0x1d10`, `+0x1d14` set) and the path for a nonzero 7th argument of
+`0x10048e60`; buildFills' rectangle test when `DAT_100ccd30` or
+`DAT_100ccd38` is set; the bitmap test there checks only the fill type,
+not the bitmap's character (`+0x3c`, type 4); line styles (strokes of
+SWF lines are drawn elsewhere).
 
 
 ## Port plan (box*.swf first)
