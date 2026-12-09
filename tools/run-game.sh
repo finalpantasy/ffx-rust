@@ -68,12 +68,13 @@ repo="$(cd "$(dirname "$0")/.." && pwd)"
 game="${FFX_GAME_DIR:-$HOME/steam-games/FFX-X2-HD}"
 hooks=1
 lang="${FFX_LANG:-en}"
+lang_given="${FFX_LANG:+1}"
 instance=""
 mods=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-hooks) hooks=0 ;;
-        --lang) lang="$2"; shift ;;
+        --lang) lang="$2"; lang_given=1; shift ;;
         --log-opens) export FFX_HOOK_LOG_OPENS=1; export WSLENV="${WSLENV:+$WSLENV:}FFX_HOOK_LOG_OPENS" ;;
         --harness) export FFX_HARNESS="$2"; export WSLENV="${WSLENV:+$WSLENV:}FFX_HARNESS:FFX_HARNESS_CLOTH_ORDER"; shift ;;
         --background) export FFX_HARNESS_BACKGROUND=1; export WSLENV="${WSLENV:+$WSLENV:}FFX_HARNESS_BACKGROUND" ;;
@@ -196,7 +197,11 @@ else
 fi
 settings="$docs/Square Enix/FINAL FANTASY X&X-2 HD Remaster/GameSetting.ini"
 if [[ -f "$settings" ]]; then
-    sed -i "s/^Language=.*/Language=$lang/" "$settings"
+    # a harness home (--home) arrives with its own Language (tools/sandbox/*.ini,
+    # a replay's `settings lang-kr`): only an explicit --lang or FFX_LANG replaces it
+    if [[ -n "$lang_given" || -z "${home:-}" ]]; then
+        sed -i "s/^Language=.*/Language=$lang/" "$settings"
+    fi
 else
     mkdir -p "$(dirname "$settings")"
     printf 'Language=%s\n' "$lang" > "$settings"
