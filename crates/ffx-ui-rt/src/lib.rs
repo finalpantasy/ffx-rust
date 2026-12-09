@@ -1631,9 +1631,18 @@ impl Rt {
     }
 
     /// `findproperty`: the innermost scope object with `name`, else the global.
+    /// A name that resolves on the global and belongs to a script whose
+    /// initializer has not run runs it first (AVM2 initializes a script on
+    /// the first lookup of one of its traits from outside it), so a class
+    /// named in another script's initializer or in a method exists, with its
+    /// statics, before it is read. The global is always in a script
+    /// initializer's scope and reports every script trait as present, so it
+    /// cannot stop the search early.
     pub fn find_prop(&mut self, scope: &[Value], name: &str) -> Value {
+        let g = Value::Object(ObjRef(self.global));
         for s in scope.iter().rev() {
             if let Value::Object(r) = s
+                && *s != g
                 && self.has_prop(r.0, name)
             {
                 return s.clone();

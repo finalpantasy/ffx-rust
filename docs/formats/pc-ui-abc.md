@@ -753,13 +753,47 @@ Added:
 
 Result: the 17 earlier runs stay at 0 differences;
 `pausemenu.swf show/hide: 147 steps compared, 151 differences, 143 native
-errors` (TOTAL 294). The root fails to build on every tick with
+errors` (TOTAL 294). The root failed to build on every tick with
 `ReferenceError #1065: Variable STATE_INVALID is not defined` in
-`commen_script.Panel`'s constructor, so `showPause` is never registered.
-The class objects and static defaults are in place; why `Panel`'s class
-object is not in the constructor's scope at that point (a script not yet
-run when the root's child is built, or the lookup missing the class
-object) is not established yet. Not built yet: `ENTER_FRAME` listeners,
+`commen_script.Panel`'s constructor, so `showPause` was never registered.
+
+Root cause (fixed): `Panel`'s script initializer never ran, so its class
+object did not exist when the first `Panel` subclass was constructed and
+`rt.class_scope` left it out. A script runs lazily when `find_prop` falls
+through every scope object without finding the name. Inside a script
+initializer the global object is always on the scope stack, and
+`has_prop(global, name)` answers true for every script trait (traits exist
+on the global from load). So `getlex Panel` in `Container`'s initializer
+(the base classes pushed before `newclass`) stopped at the global, read an
+unset dynamic property (undefined: the base passed to `newclass` is not
+used) and never ran `Panel`'s script. Instance methods saw it fail later,
+because their scope (`class_scope`) has no global. AVM2 initializes a
+script on the first lookup of one of its traits from outside it; the fix
+skips the global in `find_prop`'s scope walk so the fall-through path, the
+one that runs the defining script, is taken for global names. A script's
+own traits do not re-run it: `scripts_run` is set before its initializer
+starts.
+
+After the fix: the 17 earlier runs stay at 0; `pausemenu` still has 151
+differences and 143 native errors, now all `ReferenceError #1069:
+Property ADDED_TO_STAGE not found.` (the next line of `Panel`'s
+constructor: `addEventListener(Event.ADDED_TO_STAGE, onLoaded)`). The
+runtime has no event dispatcher at all yet: `Event` knows only
+`ENTER_FRAME` and `COMPLETE`, and nothing implements `addEventListener` /
+`dispatchEvent`. The framework is event-driven (`Panel` goes from
+`STATE_CTOR` to `STATE_LOAD` only through `addedToStage`), so the next
+step is an `EventDispatcher` on every display object and on movie classes
+that extend it: listener lists per type with priority and capture flag,
+`addedToStage` dispatched when a child joins the stage tree (in Flash's
+order: the parent before its children), `ENTER_FRAME` broadcast on the
+tick in Ruffle's order, then `Timer`/`setTimeout`/`Tween` on the tick
+clock, `MouseEvent`/`KeyboardEvent` constants and `Keyboard`/`Mouse`.
+Constants `pausemenu` reads (`get_prop` on a class): `ENTER_FRAME` (10),
+`MOUSE_MOVE`, `KEY_DOWN`, `TIMER`, `ROLL_OVER`/`ROLL_OUT`, `MOUSE_WHEEL`,
+`MOUSE_OVER`/`MOUSE_OUT`/`MOUSE_DOWN`, `CLICK`, `IO_ERROR`, `COMPLETE`,
+the `Keyboard` keys and the framework's own `DPAD_*`/`BUTTON_*`.
+
+Also not built yet: `ENTER_FRAME` listeners,
 `Timer`, `setTimeout`, `Tween` timing on the tick clock, events with
 capture/bubble, `Mouse`, interface tests in `is`/`as`.
 
