@@ -741,6 +741,34 @@ point counts per curve in the `screen-call`/`screen-draw` pairs, then
 port the corner and curve-body emission in `ffx_iggy_draw::screen`
 (closed outlines first; every captured call is one closed outline).
 
+**Curve edges (2026-12-09, from the disassembly; partly ported).** The
+join `0x100516d0` emits the corner, then the edge into it: straight, the
+four quads; a curve (record `+0x3c`), `0x10050b20` when state `+8` is set
+(`0x1005432e`), else `0x10050160` (`0x10054368`). When state `+0x60` is
+set (the first edge) the curve is stored at `+0x164` and emitted at the
+close by `0x10054d20` (called from `0x10056619`, `0x10056a58`).
+`0x10050b20` (ported as `screen::curve`, without the corner-region reuse)
+recurses: the quadratic's midpoint `(c * 2 + p2 + p0) * 0.25`, error
+squared against the chord midpoint; state `+0x14` set: split while it
+exceeds state `+0x38`; clear: also when state `+0x64 > [0x100b4318]` and
+`0x1004fee0` says so. A leaf whose end handles are still -1 emits its
+midpoint: `p - n` (AA `+0x74`, slot 0xe), `p + n` (AA `+0x70`, slot 0x10),
+centre (AA `+0x6c`, slot 0x12), normal of `mid - (p0 + c) * 0.5` through
+`0x1004e750`; then the quads `(P.m, N.c, P.c) ...` from its start handles.
+So a curve split to depth 3 gives 7 interior points at odd sixteenths.
+Not ported: an offset point inside the next corner's region (planes at
+state `+0x140..+0x160`, `+0x11c..+0x13c`, set up at `0x100541e8`) reuses
+that corner's handle (`+0x150`/`+0x12c`) instead of a new vertex.
+
+**Corners next to a curve** use `0x1004fd60` instead of `0x1004e880`
+(`0x100519d4`): both neighbours curves, an offset-curve intersection
+(`0x1004eb60` on each, then `0x1004f800`); one curve, `0x1004e880` with
+one direction negated (`0x1004fe74`), so a nearly straight corner still
+gets a miter. Unported, and the first miss of both movies (chocobo call 1
+draw 3, openingscreen call 1 draw 3: the original's first corner is a
+miter where the port finds none). Replay: `cargo run --release -p
+ffx-iggydump --example sharness -- <out>/<movie>/stages.jsonl [shown]`.
+
 
 ## Port plan (box*.swf first)
 

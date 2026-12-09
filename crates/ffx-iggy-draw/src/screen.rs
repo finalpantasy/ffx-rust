@@ -6,9 +6,9 @@
 //! at `[ebp - 0x140]` and translation at `[ebp - 0x130]` of the caller, the
 //! scale table (state `+0x78`) and the line styles (0x4c bytes each).
 
-use crate::{Segment, StrokeVertex};
 use crate::shape::{self, Edge, EdgeKind, Shape};
 use crate::stroke::{self, NotPorted};
+use crate::{Segment, StrokeVertex};
 
 /// One line style record (0x4c bytes, shape `+0x1c`, count first).
 #[derive(Clone, Debug, PartialEq)]
@@ -73,7 +73,12 @@ pub struct ScreenPath {
 pub fn stroke(p: &ScreenPath) -> Result<Vec<Segment>, NotPorted> {
     let sh = shape::morph(&p.start, &p.end, p.ratio);
     let m = p.m;
-    let screen = |e: &Edge| [m[1] * e.y + p.t[0] + m[0] * e.x, m[3] * e.y + p.t[1] + m[2] * e.x];
+    let screen = |e: &Edge| {
+        [
+            m[1] * e.y + p.t[0] + m[0] * e.x,
+            m[3] * e.y + p.t[1] + m[2] * e.x,
+        ]
+    };
     let tol = p.tol * p.tol;
     let mut out = Vec::new();
     let mut i = 0;
@@ -141,7 +146,7 @@ fn quads(s: &mut Segment, xc: usize, xm: usize, xp: usize, yc: usize, ym: usize,
     tri(s, xc, yc, yp);
 }
 
-#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+#[allow(clippy::too_many_lines, clippy::many_single_char_names, clippy::float_cmp)]
 fn closed_outline(
     p: &ScreenPath,
     style: &LineStyle,
@@ -149,9 +154,6 @@ fn closed_outline(
     screen: &dyn Fn(&Edge) -> [f32; 2],
     tol: f32,
 ) -> Result<Segment, NotPorted> {
-    if edges[1..].iter().any(|e| e.kind != EdgeKind::Line) {
-        return Err(NotPorted("curve in a screen path"));
-    }
     let first = (edges[0].x, edges[0].y);
     let last = edges[edges.len() - 1];
     if (last.x, last.y) != first || edges.len() < 4 {
@@ -173,10 +175,38 @@ fn closed_outline(
     };
     let pts: Vec<[f32; 2]> = edges[..edges.len() - 1].iter().map(screen).collect();
     let n = pts.len();
+    // Edge k runs from pts[k] to pts[k + 1]; its control point when it is a
+    // curve whose control is off both ends (`0x10054ac0` drops it otherwise).
+    let ctrl: Vec<Option<[f32; 2]>> = (0..n)
+        .map(|k| {
+            let e = &edges[k + 1];
+            if e.kind != EdgeKind::Curve {
+                return None;
+            }
+            let c = screen(&Edge {
+                x: e.cx,
+                y: e.cy,
+                ..*e
+            });
+            (c != pts[k] && c != pts[(k + 1) % n]).then_some(c)
+        })
+        .collect();
     let dir = |k: usize| {
         let a = pts[k % n];
         let b = pts[(k + 1) % n];
         [b[0] - a[0], b[1] - a[1]]
+    };
+    // Tangents leaving pts[k] along edge k and arriving at pts[k + 1].
+    let dir_out = |k: usize| match ctrl[k % n] {
+        Some(c) => [c[0] - pts[k % n][0], c[1] - pts[k % n][1]],
+        None => dir(k),
+    };
+    let dir_in = |k: usize| match ctrl[k % n] {
+        Some(c) => {
+            let b = pts[(k + 1) % n];
+            [b[0] - c[0], b[1] - c[1]]
+        }
+        None => dir(k),
     };
     if (0..n).any(|k| dir(k) == [0.0, 0.0]) {
         return Err(NotPorted("zero-length edge"));
@@ -185,8 +215,8 @@ fn closed_outline(
     let mut corners: Vec<Corner> = Vec::with_capacity(n);
     for k in (1..n).chain(std::iter::once(0)) {
         let pt = pts[k];
-        let din = dir(k + n - 1);
-        let dout = dir(k);
+        let din = dir_in(k + n - 1);
+        let dout = dir_out(k);
         let (m_in, p_in) = stroke::offsets(pt, din[0], din[1], hw);
         let (m_out, p_out) = stroke::offsets(pt, dout[0], dout[1], hw);
         // Turn test as in the fill band: the arc goes on the `p - n` side
@@ -197,12 +227,54 @@ fn closed_outline(
         } else {
             (m_in, m_out, p_out, p_in)
         };
-        let c = put(&mut seg, pt, aa_c);
         let miter = if miter_on {
             stroke::intersect(s_in, din, s_out, dout, 1.0)
         } else {
             None
         };
+        if miter_on && miter.is_none() && ctrl[k % n].is_none() && ctrl[(k + n - 1) % n].is_none() {
+            return Err(NotPorted("nearly straight corner"));
+        }
+        if miter_on && miter.is_none() {
+            // A curve neighbour: the join calls `0x1004fd60`, not
+            // `0x1004e880` (0x100519d4). Both curves: offset-curve
+            // intersection (`0x1004eb60`, `0x1004f800`); one curve:
+            // `0x1004e880` with one direction negated (0x1004fe74). Neither
+            // is ported, so this branch (midpoints, then the centre) is a
+            // placeholder that does not match the capture.
+            let mid = |u: [f32; 2], v: [f32; 2]| [(u[0] + v[0]) * 0.5, (u[1] + v[1]) * 0.5];
+            let hm = put(&mut seg, mid(m_in, m_out), aa_e);
+            let hp = put(&mut seg, mid(p_in, p_out), aa_e);
+            let c = put(&mut seg, pt, aa_c);
+            let corner = Corner {
+                c,
+                m_in: hm,
+                m_out: hm,
+                p_in: hp,
+                p_out: hp,
+            };
+            if let Some(pc) = corners.last().copied() {
+                let e = (k + n - 1) % n;
+                let (a, b) = ((pc.c, pc.m_out, pc.p_out), (c, hm, hp));
+                match ctrl[e] {
+                    Some(cp) => {
+                        curve(
+                            &mut seg,
+                            tol,
+                            hw,
+                            (aa_c, aa_e),
+                            a,
+                            [pts[e], cp, pts[k]],
+                            Some(b),
+                        );
+                    }
+                    None => quads(&mut seg, a.0, a.1, a.2, b.0, b.1, b.2),
+                }
+            }
+            corners.push(corner);
+            continue;
+        }
+        let c = put(&mut seg, pt, aa_c);
         let (hs_in, hs_out) = if let Some(mp) = miter {
             let h = put(&mut seg, mp, aa_e);
             (h, h)
@@ -243,12 +315,43 @@ fn closed_outline(
             }
         };
         if let Some(pc) = corners.last().copied() {
-            quads(&mut seg, pc.c, pc.m_out, pc.p_out, corner.c, corner.m_in, corner.p_in);
+            let e = (k + n - 1) % n;
+            let (a, b) = (
+                (pc.c, pc.m_out, pc.p_out),
+                (corner.c, corner.m_in, corner.p_in),
+            );
+            match ctrl[e] {
+                Some(cp) => {
+                    curve(
+                        &mut seg,
+                        tol,
+                        hw,
+                        (aa_c, aa_e),
+                        a,
+                        [pts[e], cp, pts[k]],
+                        Some(b),
+                    );
+                }
+                None => quads(&mut seg, a.0, a.1, a.2, b.0, b.1, b.2),
+            }
         }
         corners.push(corner);
     }
     let (f, l) = (corners[0], corners[n - 1]);
-    quads(&mut seg, f.c, f.m_in, f.p_in, l.c, l.m_out, l.p_out);
+    match ctrl[0] {
+        Some(cp) => {
+            curve(
+                &mut seg,
+                tol,
+                hw,
+                (aa_c, aa_e),
+                (f.c, f.m_in, f.p_in),
+                [pts[1 % n], cp, pts[0]],
+                Some((l.c, l.m_out, l.p_out)),
+            );
+        }
+        None => quads(&mut seg, f.c, f.m_in, f.p_in, l.c, l.m_out, l.p_out),
+    }
     Ok(seg)
 }
 
@@ -350,4 +453,45 @@ fn cubic(s: &mut Segment, tol: f32, hc: usize, q: [[f32; 2]; 4], ha: usize, hb: 
             None => break,
         }
     }
+}
+
+/// `0x10050b20`: the body of a curve edge between two corners. Splits the
+/// quadratic at t = 1/2 while its midpoint `(c * 2 + p2 + p0) / 4` is more
+/// than `tol` (squared) from the chord's; each leaf whose end has no handle
+/// yet emits its midpoint (the `p - n` and `p + n` offsets of the tangent
+/// `mid - (p0 + c) / 2`, AA edge, then the centre), and every leaf ends
+/// with the edge quads from its start handles to its end handles. Handles
+/// are `(centre, p - n, p + n)`.
+#[allow(clippy::many_single_char_names)]
+fn curve(
+    s: &mut Segment,
+    tol: f32,
+    hw: f32,
+    aa: (i16, i16),
+    a: (usize, usize, usize),
+    q: [[f32; 2]; 3],
+    b: Option<(usize, usize, usize)>,
+) -> (usize, usize, usize) {
+    let [p0, c, p2] = q;
+    let mx = (c[0] * 2.0 + p2[0] + p0[0]) * 0.25;
+    let my = (c[1] * 2.0 + p2[1] + p0[1]) * 0.25;
+    let ey = (p2[1] + p0[1]) * 0.5 - my;
+    let ex = (p2[0] + p0[0]) * 0.5 - mx;
+    if ey * ey + ex * ex > tol {
+        let l = [(p0[0] + c[0]) * 0.5, (p0[1] + c[1]) * 0.5];
+        let r = [(c[0] + p2[0]) * 0.5, (c[1] + p2[1]) * 0.5];
+        let m = curve(s, tol, hw, aa, a, [p0, l, [mx, my]], None);
+        return curve(s, tol, hw, aa, m, [[mx, my], r, p2], b);
+    }
+    let b = b.unwrap_or_else(|| {
+        let tx = mx - (p0[0] + c[0]) * 0.5;
+        let ty = my - (p0[1] + c[1]) * 0.5;
+        let (m, p) = stroke::offsets([mx, my], tx, ty, hw);
+        let hm = put(s, m, aa.1);
+        let hp = put(s, p, aa.1);
+        let hc = put(s, [mx, my], aa.0);
+        (hc, hm, hp)
+    });
+    quads(s, a.0, a.1, a.2, b.0, b.1, b.2);
+    b
 }
