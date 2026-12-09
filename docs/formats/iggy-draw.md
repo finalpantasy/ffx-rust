@@ -635,7 +635,8 @@ scales. With AA (state `+0x10`), `k` = state `+0x7c`:
 - `hw * k <= 1`: `hw = 1 / k` (a hairline);
 - `k * hw >= 1`: `hw += 0.7 / k`, centre AA `trunc(hw * k * 0.35714287 *
   32)`; a hairline at `k = 1` gives `hw = 1.7`, AA 19, the values seen in the
-  `screen-path` draw (edge vertices exactly 1.7 px from the centre line);
+  `screen-path` draws (the tally keys on AA 19; in the one draw measured,
+  chocobo frame 1 draw 3, edge vertices sit 1.7 px from the centre);
 - between 0.5 and 1 (only when `k * (1 / k)` rounds below 1): a blend,
   `t = (k hw - 0.5) * 2`; below 0.5 an x87 `pow(2 k hw, 0.75)` path
   (`0x100972f0`, `_ftol2` `0x10095ec0`), out of reach after the clamp;
