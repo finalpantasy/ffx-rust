@@ -16,6 +16,7 @@
 #![allow(clippy::manual_midpoint)]
 
 pub mod flatten;
+pub mod screen;
 pub mod shape;
 pub mod stroke;
 pub mod triangulate;

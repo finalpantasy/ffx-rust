@@ -30,11 +30,11 @@ static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Per-movie tallies: (stage, matched, total).
 static TALLY: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
 
-fn line(s: String) {
+pub(crate) fn line(s: String) {
     LINES.lock().unwrap().push(s);
 }
 
-fn tally(stage: &str, ok: bool) {
+pub(crate) fn tally(stage: &str, ok: bool) {
     let mut t = TALLY.lock().unwrap();
     if let Some(e) = t.iter_mut().find(|e| e.0 == stage) {
         e.1 += u32::from(ok);
@@ -109,12 +109,12 @@ pub unsafe fn install(module: *mut c_void) {
     }
 }
 
-unsafe fn f32s(p: W, n: usize) -> Vec<f32> {
+pub(crate) unsafe fn f32s(p: W, n: usize) -> Vec<f32> {
     // SAFETY: caller passes a live array of n floats.
     unsafe { std::slice::from_raw_parts(p as *const f32, n).to_vec() }
 }
 
-unsafe fn bytes(p: W, n: usize) -> Vec<u8> {
+pub(crate) unsafe fn bytes(p: W, n: usize) -> Vec<u8> {
     if p == 0 || n == 0 {
         return Vec::new();
     }
@@ -548,7 +548,7 @@ type FillsFn = unsafe extern "C" fn(W, W, W, W, f32, f32, f32, f32, W, W, W) -> 
 /// Iggy's edge records of the shape `swf_drawable_buildFills_10027aa0` gets
 /// (argument 3: `+0x10` records, `+0x14` count, `+0x18` the fill styles,
 /// count first, 0x3c bytes each, type byte at `+4`).
-unsafe fn iggy_shape(sh: W) -> (ffx_iggy_draw::shape::Shape, usize) {
+pub(crate) unsafe fn iggy_shape(sh: W) -> (ffx_iggy_draw::shape::Shape, usize) {
     use ffx_iggy_draw::shape::{Edge, EdgeKind, Shape};
     let w = unsafe { std::slice::from_raw_parts((sh as usize + 0x10) as *const W, 3) };
     let (recs, n, styles) = (w[0], w[1] as usize, w[2]);
@@ -795,18 +795,20 @@ fn flush_orphans() {
 /// An inline draw (buffer 0) against the inline pool: tallies `inline`
 /// when the pool has an entry with these exact vertex and index bytes.
 pub fn compare_inline(n: u32, fmt: i32, vtx: &[u8], idx: &[u8]) {
-    let pool = INLINE.lock().unwrap();
-    if pool.is_empty() {
-        return;
-    }
     // Screen-space draws (AA 8 and 19, offsets 0, from `0x1007d019` ->
-    // `gr_strokepath_10057eb0`) are not buildFills meshes: tallied apart.
+    // `gr_strokepath_10057eb0`) are not buildFills meshes: compared with
+    // the screen-path port's queue (`crate::screen`).
     if fmt == 1
         && vtx
             .chunks_exact(16)
             .any(|c| i16::from_le_bytes([c[8], c[9]]) == 19)
     {
-        tally("screen-path", false);
+        let ok = crate::screen::compare(n, vtx, idx);
+        tally("screen-path", ok);
+        return;
+    }
+    let pool = INLINE.lock().unwrap();
+    if pool.is_empty() {
         return;
     }
     let hit = pool.iter().find(|(_, v, i)| v == vtx && i == idx);
@@ -886,7 +888,7 @@ fn compare_from_swf(vb: u32, vtx: &[u8], idx: &[u8]) {
 /// Iggy's end shape for a morph (buildFills argument 9): arrays 0x28 bytes
 /// apart from `+0x10` (records, count), read as far as the start records
 /// walk them (`ffx_iggy_draw::shape::morph`).
-unsafe fn iggy_morph_end(
+pub(crate) unsafe fn iggy_morph_end(
     p9: W,
     start: &ffx_iggy_draw::shape::Shape,
 ) -> Vec<Vec<ffx_iggy_draw::shape::Edge>> {

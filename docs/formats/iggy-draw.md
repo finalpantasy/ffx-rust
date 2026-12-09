@@ -673,15 +673,70 @@ corner two quads per side of the centre line. That is the
 `0x100516d0` join with a centre vertex (state `+0x14` set; `stroke.rs`
 ports only the `+0x14` clear case, the fill AA band).
 
-Not ported, so `screen-path` stays 0/79 and 0/369: the point adder
-`0x10054ac0` (5,744 bytes, with curve flattening) and the closer
-`0x10056130` with state `+0x14` set, i.e. the centre-line variant of
-`0x100516d0` (12,960 bytes) and the open-path caps; `0x1004e440` (path
-start) and `0x1004e570` (output flush). Next: hook `0x10057eb0` in
-`ffx-iggydump` (args: player, matrix, translation, shape, ratio, end
-shape, the scale table, callback) to record each call's edge list and
-output nodes, then port the centre-line join from `0x100516d0` against
-those records, starting with closed outlines like the one above.
+**Capture (2026-12-09, `crates/ffx-iggydump/src/screen.rs`).** The call at
+`0x1007d019` is redirected to a cdecl forwarder. Arguments, from the
+push sequence at `0x1007cfcf..0x1007d018` and the reads in `0x10057eb0`:
+1 `[[ebp-0x124]+8]`, 2 the player, 3 the 2x2 `[ebp-0x140]` (player
+`+0x19ec * (+0x19f4, +0x19f8)`, `+0x19f0 * (+0x19fc, +0x1a00)`), 4 the
+translation `[ebp-0x130]` (`+0x1a04 * +0x19ec`, `+0x1a08 * +0x19f0`), 5
+the scale table `[ebp-0x150]` (stored at state `+0x78`), 6 the start
+shape (records `+0x10`, count `+0x14`, line styles `+0x1c`: count, then
+0x4c bytes each; edge line style word `+0x16`), 7 the ratio (`f32`), 8 the
+end shape, 9 state `+0x10` (AA on), 10 state `+0xc` (0 here), 11 the
+callback, 12 its context. The return is the output list (node `+0x18` =
+argument 9); the caller drops it: the callback draws each node while the
+call runs. Each call writes a `"f":"screen-call"` line (matrix,
+translation, table, ratio, edges with their line style, end arrays, raw
+line styles) and each draw a `"f":"screen-draw"` line (vertices and
+indices); the tally pairs each draw with the port's next queued node
+(`ffx_iggy_draw::screen::stroke`, still `NotPorted`).
+
+What the capture shows (chocobo, 120 frames, 79 calls):
+
+- Every call has one line style, all 0x4c bytes zero (width 0: a
+  hairline), matrix `[16, 0, 0, 9]`, table `[12.5, 9, 16, 1]`, AA 1;
+  ratios 0 to 0.8, translations `(166.4..192, 0..7.2)`. Points are the
+  morphed edges through the 2x2 and translation (`x' = 16 x + 192`,
+  `y' = 9 y` for the first call); the first output vertex is the end of
+  edge 1, i.e. the start point is joined last, as in the fill band.
+- **All offsets are 0**: the AA width is in the positions. Edge
+  vertices sit `hw = 1.7` px from the centre (AA 19); measured on the
+  draw: `|(949.2444, 659.6287) - (947.58185, 659.2738)| = 1.700`.
+- **Curves are not flattened before the join.** `0x10054ac0` (it ends at
+  `0x10054d1f`, about 600 bytes; `0x10054d20` is a separate function of
+  about 5,000 bytes, not part of it) keeps the previous point at state
+  `+0x50`, stores the segment (start `+0xa8`, control `+0xc4`, curve flag
+  `+0xc0` / `+0x108`, control `+0x10c`), takes the edge normal
+  (`0x1004e750`) and joins the corner through `0x100516d0` with the
+  segment record at `+0xcc` and the output slot `+0x114`. The curve body
+  comes later: in a draw the corner at the curve's end is emitted before
+  the curve's interior points. `0x10054d20` dispatches on `edx` (0:
+  `0x1004f040`, which scales state `+0x64` by `+0x7c`, compares with
+  `0x100b1074`, scales by 1.5 `0x100b4308` or `0x100b4304` and emits
+  offset vertices: role not fully read; 2: a midpoint path).
+- **Interior curve points are not the fill flattener's.** Curve 2 of the
+  first call (screen `(362.72, 632.7)`, control `(463.2, 622.35)`, end
+  `(605.28, 622.35)`) gets 7 interior points, the first two at t close to
+  1/16 and 3/16 (odd sixteenths, not the chord ends of a t = 1/8
+  split); a nearly straight morph-made curve (control at the chord's
+  middle) still gets 3. Each interior point is two edge vertices, then
+  the centre (AA 8, 8, 19); each corner is the centre first, then three
+  edge vertices (miter, then the two bevel points), or two edge vertices
+  then the centre when nearly straight.
+- Triangles: per corner the bevel fan `(c, b1, b2)` (`0,2,3`), then per
+  step along the path two quads per side of the centre line
+  (`2,10,0  2,8,10  0,9,1  0,10,9`: previous outer, next centre, previous
+  centre; previous outer, next outer, next centre; and the mirror on the
+  other side).
+
+Not ported, so `screen-path` is 0/79 and 0/369. Each miss is in one of:
+the curve body (`0x10054d20` and `0x1004f040`: subdivision count and the
+point placement), the centre-line join of `0x100516d0` (state `+0x14`
+set) and the close `0x10056130`. Next: find where the curve is subdivided
+(`0x10054d20`, `0x1004f040` or `0x100516d0`; not the fill flattener) and check it against the interior
+point counts per curve in the `screen-call`/`screen-draw` pairs, then
+port the corner and curve-body emission in `ffx_iggy_draw::screen`
+(closed outlines first; every captured call is one closed outline).
 
 
 ## Port plan (box*.swf first)
