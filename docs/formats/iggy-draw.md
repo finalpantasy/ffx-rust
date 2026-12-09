@@ -465,6 +465,7 @@ speed_2.swf port: triangulate 1/1 match, from-swf 1/1 match, buffer 1/1 match
 speed_4, invincible, enemy_0, enemy_1, autobattle, autobattle_disable, freecamera, time_stop: the same
 chocobo.swf port: stroke 133/133 match, triangulate 133/133 match, morph-built 79/79 match, inline 158/158 match, screen-path 0/79 match, from-swf 46/46 match, buffer 46/46 match
 openingscreen.swf (900 frames) port: stroke 425/425 match, triangulate 425/425 match, from-swf 48/48 match, buffer 48/48 match, morph-built 369/369 match, inline 738/738 match, screen-path 0/369 match
+box.swf, box_kr.swf, box_ch.swf (10 frames): also screen-path 0/18 each (their outline strokes go through 0x10057eb0 too; tallied since the capture hook)
 ```
 
 (120 frames, except where noted.) The capture now moves what a
