@@ -1,0 +1,337 @@
+# PC UI: the movies' AS3 and the ABC translator
+
+The coverage list and design for the native UI (`docs/rewrite-plan.md`,
+"Iggy: native UI, Ruffle goes", 2026-12-09): the 19 movies' ABC is compiled
+to Rust at build time by our own translator; the drawing is Iggy's own
+(another track). This page has what the movies' AS3 actually uses, measured,
+and how each piece maps to Rust. Names below are class and method names from
+the movies, as evidence; no code from them.
+
+## The inventory tool
+
+`cargo run --release -p ffx-swf --example abc-inventory` (`FFX_GAME_DIR`
+or `--vbf <FFX_Data.vbf>`; `--movie <name.swf>` for one movie in full,
+`--locations` for every `Class/method` of a dynamic feature). It reads the
+`DoABC` blocks with the `swf` crate (as `ffx_swf::abc` does) and the
+`SymbolClass`/`DefineSprite` tags, and per method body runs a linear stack
+simulation that types the receiver of each property access: locals from
+parameter types, `this`, slot/getter/method return types of the movie's
+own classes, `coerce`, `getlex` of a class. An access whose receiver chain
+reaches a builtin class is listed under that class; one whose receiver it
+cannot type is listed under `?`; a scope lookup it cannot place under
+`<global>` (true globals such as `trace`, `parseInt`, plus members reached
+through closures or statics of other classes) or `<scope, unresolved>`
+(uppercase names: static constants of other classes such as `KEY_F1`,
+`ANCHOR_TOP_LEFT`, `JPN`). Branch merges are not modelled, so the per-class
+member lists are a lower bound for builtins and contain some timeline
+instance names (below); the opcode, class, handler and feature counts are
+exact.
+
+Total line (2026-12-09, Steam build):
+
+```
+TOTAL 19 movies: 4043 scripts, 4043 classes, 15041 methods (14918 bodies), 224678 ops (90 distinct opcodes), 76 builtin classes, 3 exception handlers, 66 addFrameScript, 85 offered / 20 called external names
+```
+
+("76 builtin classes" counts every non-movie name the tool saw as a class,
+including the `[expr]` receivers of the movies' own classes when they were
+typed but the name was runtime; the real Flash/AS3 set is the 33 below.)
+
+## Per movie
+
+| Movie | Classes | Methods | Ops | Distinct ops | Frame scripts | Timeline | Dynamic features |
+|---|---|---|---|---|---|---|---|
+| `autobattle`, `autobattle_disable`, `enemy_0`, `enemy_1`, `invincible`, `freecamera`, `time_stop` | 0 | 0 | 0 | 0 | 0 | 1 frame, no sprites | none: no ABC at all |
+| `box`, `box_kr`, `box_ch` | 2 | 12 | 154 | 23 | 2 | 30 frames, 7 sprites, 1 label | none (2 dynamic classes) |
+| `chocobo` | 1 | 4 | 45 | 12 | 1 | 70 frames, 9 sprites | none |
+| `speed_2`, `speed_4` | 1 | 6 | 69 | 16 | 1 | 1 frame, 2 sprites | none |
+| `openingscreen` | 143 | 486 | 6,565 | 66 | 2 | 263 frames, 150 sprites | 4 closures, 2 activations, 13 runtime names |
+| `pausemenu` | 123 | 598 | 9,942 | 81 | 2 | 1 frame, 107 sprites, 4 labels | 6 closures, 3 activations, 8 for-in, 87 runtime names |
+| `saveload_jp` / `_kr` / `_ch` | 902 / 755 / 862 | 3,265 / 2,824 / 3,145 | 47,605 / 42,313 / 46,165 | 90 | 10 | 1 frame, 890 / 743 / 850 sprites, 59 labels | 15 closures, 11 activations, 12 for-in, 236 runtime names, the only `try` |
+| `escmenu` | 1,249 | 4,671 | 71,443 | 87 | 23 | 1 frame, 1,239 sprites, 144 labels | 17 closures, 12 activations, 12 for-in, 495 runtime names |
+
+Seven of the 19 movies have no AS3: they are a timeline only. Most classes
+are code-less: 2,789 one-frame sprites bound to direct `MovieClip`
+subclasses, mostly the bitmap glyphs of the text (`32_s` .. `12416_s`,
+`36_kr`, `36_ch`: the character code and the language), looked up by name
+through `getDefinitionByName` (20 call sites). Of the 4,043 classes, 3,879
+are dynamic (the Flash IDE's timeline classes), 19 are interfaces
+(`commen_script.IContainer`, `IContainerItem`, `IDisposable` ...).
+
+`pausemenu`, `saveload_*` and `escmenu` share one framework: packages
+`commen_script` (`Screen`, `Panel`, `Container`, `Environment`, `Input`,
+`MouseHandler`, `Bind`, `ClipLoader`) and `components` (`Button`, `List`,
+`ListItemBase`, `Scrollbar`, `Spinner*`, `BitmapTextField`,
+`ScrollingTextField`, `KeyBindingList`). Translating it once covers most of
+the three.
+
+`SymbolClass` bindings worth noting: `escmenu` binds `mainscreen extends
+Main`, `EscScreen extends EscPage`, the pages (`homePageMC`,
+`videoPageMC` ... `extends commen_script.Screen`), the widgets
+(`escButton extends components.Button`, `list extends components.List`,
+`ScrollBar extends components.Scrollbar`, `bar extends components.Bar`, 101
+frames) and the timelines of the button states (`Menus_X_fla.escButtonMC_26`,
+75 frames, 56-argument `addFrameScript`: a stop on every state frame).
+`box` binds `BOX_fla.MainTimeline` (document) and `BOX_fla.Symbol1_1`.
+
+## Opcodes (all 19 movies, 90 distinct)
+
+| Opcode | Count | Opcode | Count | Opcode | Count |
+|---|---|---|---|---|---|
+| PushScope | 43,012 | GetLex | 42,481 | PopScope | 28,129 |
+| GetLocal | 27,448 | ReturnVoid | 14,431 | InitProperty | 5,705 |
+| GetProperty | 4,799 | PushByte | 4,192 | GetScopeObject | 4,119 |
+| NewClass | 4,043 | ConstructSuper | 4,024 | PushString | 3,836 |
+| CallPropVoid | 3,393 | SetProperty | 3,235 | FindPropStrict | 3,207 |
+| FindProperty | 2,925 | SetLocal | 2,916 | Jump | 2,442 |
+| Add | 2,195 | CallProperty | 2,123 | IfFalse | 1,051 |
+| PushNull | 1,039 | ConvertD | 1,037 | Dup | 880 |
+| Label | 851 | ReturnValue | 786 | Coerce | 616 |
+| IfEq | 545 | IfStrictNe | 538 | AsTypeLate | 526 |
+| PushFalse | 524 | IfNe | 481 | PushShort | 463 |
+| Kill | 437 | PushTrue | 428 | CoerceS | 426 |
+| Subtract | 378 | Pop | 376 | Equals | 364 |
+| Not | 307 | Multiply | 281 | ConstructProp | 259 |
+| IfTrue | 225 | ConvertB | 207 | Divide | 202 |
+| IfNgt | 183 | PushNaN | 181 | Modulo | 180 |
+| Decrement | 151 | SetSlot | 151 | PushDouble | 146 |
+| CallSuperVoid | 145 | IfLt | 136 | NewArray | 136 |
+| GetSlot | 135 | ConvertI | 109 | Increment | 105 |
+| LookupSwitch | 105 | IfNlt | 84 | Negate | 79 |
+| IncLocalI | 78 | NewObject | 74 | NewFunction | 72 |
+| CoerceA | 64 | NewActivation | 50 | GreaterThan | 42 |
+| LessThan | 39 | Construct | 35 | HasNext2 | 28 |
+| NextName | 28 | IncrementI | 27 | IfGe | 25 |
+| IfNge | 24 | Call | 20 | CallSuper | 19 |
+| IfGt | 19 | DecrementI | 17 | IfNle | 16 |
+| LShift | 16 | DeleteProperty | 10 | GetGlobalScope | 10 |
+| BitOr | 8 | LessEquals | 8 | PushInt | 8 |
+| RShift | 8 | TypeOf | 8 | IsTypeLate | 6 |
+| GreaterEquals | 5 | NewCatch | 3 | Swap | 3 |
+
+Not used anywhere: `throw`, `pushwith` (`with`), every E4X op
+(`getdescendants`, `dxns`, `esc_x*`, `checkfilter`), `applytype`
+(`Vector.<T>`), the domain-memory ops (`li*`/`si*`/`sxi*`), `pushnamespace`,
+`in`, `instanceof`, `callmethod`/`callstatic`, `getglobalslot`,
+`hasnext`/`nextvalue` (only `hasnext2` + `nextname`: for-in, no for-each),
+`bitand`/`bitxor`/`bitnot`/`urshift`, `pushuint`, `addi`/`subtracti`/
+`multiplyi`, `coerce_i/u/d/b/o`, `convert_s/u/o`. Half of the volume
+(`pushscope`/`getlex`/`popscope`/`newclass`/`getscopeobject`) is the
+compiler's class-creation boilerplate in the 4,043 script initializers:
+the translator replaces it with a static class table and emits no code for
+it.
+
+## Builtins used (by class, members seen)
+
+| Class | Members |
+|---|---|
+| `flash.display.MovieClip` (and inherited through it from `Sprite`, `DisplayObjectContainer`, `InteractiveObject`, `DisplayObject`) | `addFrameScript`, `gotoAndPlay` (191), `gotoAndStop`, `stop` (204), `framesLoaded`, `addChild`, `addChildAt`, `removeChild`, `removeChildAt`, `getChildAt`, `getChildByName`, `numChildren`, `parent` (403), `stage`, `name`, `visible` (322), `x`, `y`, `width`, `height`, `scaleX`, `scaleY`, `alpha`, `mask`, `filters`, `getBounds`, `hitTestPoint`, `mouseEnabled`, `mouseChildren`, `mouseX`, `mouseY`, `addEventListener`, `removeEventListener`, `hasEventListener`, `dispatchEvent` |
+| `flash.events.EventDispatcher` | `addEventListener`, `removeEventListener`, `dispatchEvent` (subclassed by 6 movie classes) |
+| `flash.events.Event` | `ENTER_FRAME` (103), `ADDED_TO_STAGE`, `COMPLETE`, `type`, `bubbles`, `cancelable` (subclassed: custom events) |
+| `flash.events.MouseEvent` | `CLICK`, `MOUSE_DOWN/UP/MOVE/OUT/OVER/WHEEL`, `ROLL_OVER/OUT`, `currentTarget`, `delta` |
+| `flash.events.KeyboardEvent`, `flash.ui.Keyboard` | `KEY_DOWN`, `KEY_UP`, `keyCode`; `UP/DOWN/LEFT/RIGHT/SPACE/ESCAPE/DELETE/INSERT/CAPS_LOCK`, `capsLock` |
+| `flash.events.TimerEvent`, `flash.utils.Timer` | `TIMER`, `updateAfterEvent`; `new`, `delay`, `start`, `stop` |
+| `flash.events.IOErrorEvent`, `flash.display.Loader`, `flash.net.URLRequest` | `IO_ERROR`; `new Loader`, `new URLRequest` (5 each: `ClipLoader/load`) |
+| `flash.utils` functions | `getTimer` (84), `setTimeout` (28), `clearTimeout` (16), `getDefinitionByName` (20) |
+| `flash.external.ExternalInterface` | `addCallback` (85 sites), `call` (29 sites) |
+| `flash.text.TextField`, `TextFormat`, `TextFieldAutoSize` | `new TextField` (4), `text`, `htmlText`, `textColor`, `textWidth`, `defaultTextFormat`, `autoSize`, `selectable`, `type`, geometry; `new TextFormat`; `NONE` |
+| `flash.filters.ColorMatrixFilter` | `new` (12), through `filters` |
+| `flash.geom` | `Point` (`x`, `y`), `Rectangle` (`new`), `ColorTransform` (`color`), `Transform` (`colorTransform`) |
+| `flash.ui.Mouse` | `hide`, `show` |
+| `Math` | `abs`, `max` |
+| `String` | `charCodeAt`, `indexOf`, `slice`, `split`, `substr`, `toLowerCase`, `toUpperCase`, `length` |
+| `Array` | literals (136), `new`, `push`, `concat`, `splice`, `length`, `[i]` |
+| `Number`, `int`, `Boolean`, `Object`, `Function`, `Class` | `Number.toString`, `Function.call`, conversions, object literals (74) |
+| globals | `trace` (183), `parseInt`, `Infinity`, `undefined` |
+
+Not used: `Graphics` (no vector drawing from code), `BitmapData`/`Bitmap`
+from code, `Stage` members beyond `stage` itself (unknown: the members read
+on `stage` are not typed by the tool), `Vector`, `XML`, `Dictionary`
+(`dictionary` appears only as a movie field name), `RegExp`, `Date`,
+`SharedObject`, sound, `prototype`.
+
+Some names the tool lists under `MovieClip` are not Flash API: `bgbgbg`,
+`bgbgbgunderline`, `textbox`, `text1`, `cho`, `resizeBg` are timeline
+instance names (children placed by `PlaceObject`) read as properties of a
+dynamic timeline class (`BOX_fla.MainTimeline` reads `textbox`, `bgbgbg`).
+`trace` (92) is a global the tool attributes to the superclass.
+
+## Dynamic features (all movies)
+
+| Feature | Uses | Where (examples) |
+|---|---|---|
+| runtime property names `o[e]` | 1,155 get, 138 set, 10 delete | `BitmapTextField/text`, `BitmapTextField/realizeAlign`, `Screen/NotifyInputChange`, `MouseHandler/getNextChildHandler`, `Bind/movie` |
+| dynamic classes (not sealed) | 3,879 classes | every IDE timeline class |
+| closures (`newfunction`) | 72 | `BitmapTextField/animate`, `ClipLoader/load`, `Container/BatchUpdateListItems` |
+| activations (`newactivation`) | 50 | the same methods: closures capture locals |
+| for-in (`hasnext2`/`nextname`) | 28 ops in 12 methods per framework movie | `Bind/movie`, `Button/realizeStyle`, `ClipLoader/load$closure` |
+| late type tests (`astypelate`, `istypelate`) | 532 | frame scripts of every button timeline (`ArrowButtonLMC_62/frame1`) |
+| call/construct of a value | 20 / 35 | `Environment/NotifyResolutionChange`, `Input/handle`; `Environment/instance`, `Bind/movie` |
+| `delete o[e]` | 10 | `Screen/Remove` |
+| `typeof` | 8 | `Button/realizeStyle`, `ListItemBase/realizeStyle` |
+| exception handlers | 3 | `SaveLoadItem/onLoaded` `catch (Error)` in each `saveload_*` |
+| namespace-set lookups | 523 | ordinary unqualified names; resolved at translation time |
+| `with`, E4X, `throw`, `Vector`, namespaces at run time | 0 | |
+
+## Design
+
+### Values
+
+```rust
+enum Value { Undefined, Null, Bool(bool), Int(i32), Number(f64), Str(AsStr), Object(ObjRef) }
+```
+
+`Int` is a fast path only: AS3 has one numeric value space (`int`,
+`uint`, `Number`), so `Int(3) == Number(3.0)` and arithmetic follows
+ECMA-262 3rd ed. (`Add` concatenates when either side is a string or an
+object whose default value is one). `uint` (no `pushuint`, no
+`convert_u`) is stored as `Number`. `ConvertI` (109) is ToInt32;
+`ConvertD` (1,037) ToNumber; `Modulo` is `f64 %`. Number to string must be
+ECMAScript's shortest round-trip form (`1e21`, `-0` -> `"0"`); Rust's
+`Display` differs, so the runtime carries its own (from the ECMA algorithm;
+`ryu` gives the digits). `AsStr` is UTF-16 (`Rc<[u16]>`), because
+`charCodeAt`, `slice`, `substr`, `indexOf` count UTF-16 units and the
+glyph lookup (`BitmapTextField`) builds `"<code>_s"` names from
+`charCodeAt`.
+
+### Objects, classes, lookup
+
+`ObjRef` is a `u32` handle into a per-movie arena:
+`Object { class: ClassId, slots: Box<[Value]>, dynamic: Option<Map<AsStr, Value>>, native: Native }`.
+`Native` carries the builtin part (`MovieClip` display node, `TextField`,
+`Array` storage, `Function` closure, `Timer`, `Event` fields ...).
+Collection is a mark-sweep at tick boundaries only (roots: the stage tree,
+class statics, timers, timeouts, listeners, the `addCallback` table), so
+generated code never holds a root across a collection and needs no stack
+maps.
+
+Classes become a static table generated per movie: name, super, slot
+layout, method table (vtable by trait index), static slots, the bound
+symbol id, `is_dynamic`, interfaces. Lookups:
+
+- Receiver type known at translation time (a movie class or a builtin) and
+  the name a sealed trait: direct slot index or direct call. The tool's
+  stack typing shows this is the common case in the framework classes.
+- Otherwise: a runtime lookup by name: trait hash of the class chain (a
+  generated `match` on the name), then the object's `dynamic` map (timeline
+  instance names such as `textbox`), then the builtin's native properties.
+  No `prototype` use was found, so no prototype chain beyond class traits
+  (Object/Function prototypes only for `toString`, `call`).
+- `o[e]` (`MultinameL`, 1,303 uses): `Array` index when `o` is an `Array`
+  and `e` a number, else ToString(`e`) and the lookup above.
+- `findpropstrict`/`getlex` are resolved statically against the lexical
+  scope (no `with` anywhere): own traits, outer class statics, script
+  globals, builtins. A name none of those define is a dynamic property of
+  `this` (timeline children) and falls back to the runtime lookup.
+
+Timeline classes (`addFrameScript`, 66 sites; 2-56 arguments) register
+frame methods with the runtime's `MovieClip`, which runs them in Flash's
+order on frame entry. `astypelate`/`istypelate` are a class-id chain test.
+
+### Methods, closures, exceptions
+
+Each method body becomes `fn(rt: &mut Rt, this: Value, args: &[Value]) -> AsResult<Value>`.
+The translator turns the stack into Rust locals (the ABC verifier
+guarantees fixed stack depth per offset), the branches into a
+`loop { match block { .. } }` state machine (or structured control flow
+where the CFG is reducible, which compiler output is), and `lookupswitch`
+(105) into `match`. A method with `newactivation` (50) keeps its captured
+locals in an activation object (`getslot`/`setslot` on it); a closure is a
+`Function` object holding the method id and its scope chain. `call`/
+`construct` on values go through `rt.call(value, this, args)`.
+
+`throw` never appears; errors come only from the runtime (null receiver
+TypeError #1009, missing callback). `AsResult = Result<Value, AsError>`,
+`?` at every call; the 3 `catch (Error)` blocks become `match`. What Iggy
+does with an uncaught error in a callback or a frame script is unknown;
+the first guess is: abandon that handler, log, keep ticking.
+
+### Runtime library (`ffx-ui-rt`, new crate)
+
+Only the API above: the display list (`MovieClip`/`Sprite` with the
+timeline: `PlaceObject`/`RemoveObject` per frame, frame labels, `stop`,
+`gotoAndPlay/Stop`, `addFrameScript`), `TextField` (text, `htmlText`, color,
+auto-size: 4 created from code, the rest placed on timelines), filters
+(`ColorMatrixFilter`), `ColorTransform`, `Point`/`Rectangle`, events with
+capture/bubble for mouse events and the frame events (`ENTER_FRAME`,
+`ADDED_TO_STAGE`), `Timer`/`setTimeout`/`getTimer` on the tick clock (not
+wall time: deterministic, as the Ruffle fork's `getTimer`), `Loader` (what
+`ClipLoader/load` loads under Iggy is unknown), `Keyboard`, `Mouse`,
+`String`/`Array`/`Math`/`Number` members listed above, and
+`ExternalInterface`: `addCallback` fills a name -> function table that the
+host calls for `IggyPlayerCallFunctionRS`, and `call` goes to the game's
+callback (`IggyMenuManager_callback_00a260f0`, the same interface as
+`stage::Answers::live`). The drawing reads the display list; its
+rasterizer is the port of Iggy's player side (the other track).
+
+### Build: generated from the player's files, never in git
+
+A `build.rs` in `ffx-ui-native` reads the movies from `FFX_GAME_DIR`'s
+`FFX_Data.vbf` (through `ffx_swf::flash_movies` and the `swf` crate) and
+writes the generated Rust to `OUT_DIR`, `include!`d by the crate. Nothing
+generated is in the source tree, so no game code reaches git, and the
+build reruns when the archive changes (`rerun-if-changed`). Without
+`FFX_GAME_DIR` the crate builds with an empty registry: every movie falls
+back to Ruffle (while it exists), and CI without the game still compiles
+the translator and runtime and runs their unit tests on hand-written ABC.
+The translator is a library in `ffx-swf` (or its own crate) so its output
+can also be dumped to a git-ignored directory for review. The released
+binary would contain code derived from the game's AS3: whether that may be
+shipped is an open question below.
+
+### Switching a movie between Ruffle and native
+
+One trait, `UiPlayer` (`call`, `tick`, `dispatch_mouse`, `set_display_size`,
+`draw`), implemented by the Ruffle stage and the native player. The host's
+Iggy layer picks per movie at creation: `FFX_UI_NATIVE=box,chocobo` (or
+`all` / `none`) overrides a built-in default list that grows as each movie
+passes its gate. A movie missing from the generated registry is Ruffle.
+The gate per movie: the iggy-* replays within the spread between two
+original runs (the plan's rule); then the next movie flips by default.
+
+### Milestones
+
+1. `box`, `box_kr`, `box_ch`: 23 opcodes, 2 classes, a 30-frame timeline,
+   `addFrameScript`, `gotoAndPlay`, timeline children by name (`textbox`,
+   `bgbgbg`), `TextField.text`/`textWidth`/`width`, `addCallback("OnPlay")`,
+   `call("Hide")`. Proves the translator end to end, the class table, the
+   dynamic property fallback and the timeline. Gate: iggy-hud's tip.
+2. The seven code-less icons and `speed_2`/`speed_4` (`visible`, `OnEnable`
+   / `OnDisable`) and `chocobo` (70 frames, `stop`): timeline playback
+   only. Gate: iggy-hud, event-besaid.
+3. `openingscreen`: 66 opcodes, 143 classes, closures, `getLocByStr` /
+   `getFontBitmapSuffix` answers, `Finish`. Gate: boot, menu-browse.
+4. The shared framework (`commen_script`, `components`) with `pausemenu`
+   (81 opcodes): for-in, events with bubbling, timers, `Mouse`, input
+   routing. Gate: a pause replay (none recorded yet: one is needed).
+5. `saveload_jp`/`_kr`/`_ch`: 90 opcodes (the full set), the only
+   `try`/`catch`, `Loader`, list scrolling. Gate: menu-save, iggy-lang-kr/ch.
+6. `escmenu`: 1,249 classes, 71k ops, every settings page. Gate: iggy-menus
+   (all pages), iggy-lang-kr/ch.
+7. Remove the switch and the Ruffle dependency.
+
+### Risks
+
+1. **Iggy's own semantics where Flash leaves room**: the order of frame
+   scripts, constructors and `ENTER_FRAME`/`ADDED_TO_STAGE` on a frame;
+   for-in order (12 methods: `Bind/movie`, `Button/realizeStyle`); number
+   formatting; what an uncaught error does. Ruffle follows Flash; the
+   replays are against Iggy. Each has to be read from `iggy_w32.dll`'s
+   behaviour (call logs, replays) rather than assumed.
+2. **The dynamic object model is not optional**: 1,303 runtime-name
+   accesses and 3,879 dynamic classes (timeline children by name) mean
+   every object needs the slow path; the fast path is an optimisation the
+   static typing earns per site.
+3. **Size and build time**: 225k ops (escmenu 71k) of generated Rust; the
+   glyph classes (2,789) must be table entries, not code, and the
+   class-creation boilerplate must be dropped, or the crate's compile time
+   grows past what the edit loop can bear. The estimate is unknown until
+   milestone 1 measures generated lines per op.
+
+### Unknown
+
+- What `ClipLoader/load` loads under Iggy (`Loader` + `URLRequest`): the
+  save thumbnails (`m<n>`) or nothing.
+- The `stage` members the movies read (the tool cannot type them).
+- Iggy's behaviour on uncaught AS3 errors and its for-in order.
+- Where the 4 `new TextField` sites are and whether any is drawn.
