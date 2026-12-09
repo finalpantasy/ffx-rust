@@ -328,6 +328,280 @@ pub enum FrameTag {
     },
 }
 
+/// A fill or gradient matrix as the SWF carries it: `Fixed16` raw scale and
+/// skew (full precision, unlike [`Matrix`]), twip translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FillMatrix {
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+    pub d: i32,
+    pub tx: i32,
+    pub ty: i32,
+}
+
+/// A fill style (colours r, g, b, a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillDef {
+    Solid([u8; 4]),
+    Gradient {
+        /// 0 linear, 1 radial, 2 focal.
+        kind: u8,
+        matrix: FillMatrix,
+        /// 0 pad, 1 reflect, 2 repeat.
+        spread: u8,
+        /// 0 RGB, 1 linear RGB.
+        interpolation: u8,
+        /// (ratio 0..255, colour).
+        records: &'static [(u8, [u8; 4])],
+        /// `Fixed8` raw (focal gradients; 0 otherwise).
+        focal: i16,
+    },
+    Bitmap {
+        id: u16,
+        matrix: FillMatrix,
+        smoothed: bool,
+        repeating: bool,
+    },
+}
+
+/// A line style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineDef {
+    /// Twips.
+    pub width: i32,
+    pub fill: FillDef,
+    /// 0 round, 1 none, 2 square.
+    pub start_cap: u8,
+    pub end_cap: u8,
+    /// 0 round, 1 bevel, 2 miter.
+    pub join: u8,
+    /// `Fixed8` raw miter limit (miter joins; 0 otherwise).
+    pub miter: i16,
+    /// Bit 0 pixel hinting, 1 no vertical scale, 2 no horizontal scale,
+    /// 3 no close.
+    pub flags: u8,
+}
+
+/// One shape record (twips; edges are deltas from the pen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeRecord {
+    Style {
+        move_to: Option<(i32, i32)>,
+        fill0: Option<u32>,
+        fill1: Option<u32>,
+        line: Option<u32>,
+    },
+    Line {
+        dx: i32,
+        dy: i32,
+    },
+    Curve {
+        cdx: i32,
+        cdy: i32,
+        adx: i32,
+        ady: i32,
+    },
+}
+
+/// `DefineMorphShape`/`DefineMorphShape2`: the start and end shapes; the
+/// fill and line styles in (start, end) pairs.
+#[derive(Debug)]
+pub struct MorphDef {
+    pub start_bounds: Rect,
+    pub end_bounds: Rect,
+    pub start_edge_bounds: Rect,
+    pub end_edge_bounds: Rect,
+    pub fills: &'static [(FillDef, FillDef)],
+    pub lines: &'static [(LineDef, LineDef)],
+    pub start: &'static [ShapeRecord],
+    pub end: &'static [ShapeRecord],
+}
+
+impl MorphDef {
+    /// The shape at `ratio` (0 start .. 65535 end) as records, built the way
+    /// Ruffle's `MorphShapeStatic::build_morph_frame` builds it (points
+    /// lerped in `f32` and rounded to the twip, a straight edge paired with
+    /// a curve taken as a curve with its control at the midpoint).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn records_at(&self, ratio: u16) -> Vec<ShapeRecord> {
+        let b = f32::from(ratio) / 65535.0;
+        let a = 1.0 - b;
+        let lerp = |s: i32, e: i32| (s as f32 * a + e as f32 * b).round() as i32;
+        let lp = |s: (i32, i32), e: (i32, i32)| (lerp(s.0, e.0), lerp(s.1, e.1));
+        let mv = |r: &ShapeRecord, m: Option<(i32, i32)>| match *r {
+            ShapeRecord::Style {
+                fill0, fill1, line, ..
+            } => ShapeRecord::Style {
+                move_to: m,
+                fill0,
+                fill1,
+                line,
+            },
+            other => other,
+        };
+        let mut out = Vec::with_capacity(self.start.len());
+        let (mut sp, mut ep) = ((0, 0), (0, 0));
+        let (mut i, mut j) = (0, 0);
+        while let (Some(s), Some(e)) = (self.start.get(i), self.end.get(j)) {
+            match (s, e) {
+                (
+                    ShapeRecord::Style { move_to: sm, .. },
+                    ShapeRecord::Style { move_to: em, .. },
+                ) => {
+                    let mut m = *sm;
+                    if sm.is_some() || em.is_some() {
+                        if let Some(p) = sm {
+                            sp = *p;
+                        }
+                        if let Some(p) = em {
+                            ep = *p;
+                        }
+                        m = Some(lp(sp, ep));
+                    }
+                    out.push(mv(s, m));
+                    i += 1;
+                    j += 1;
+                }
+                (ShapeRecord::Style { move_to: sm, .. }, _) => {
+                    let mut m = None;
+                    if let Some(p) = sm {
+                        sp = *p;
+                        m = Some(lp(sp, ep));
+                    }
+                    out.push(mv(s, m));
+                    i += 1;
+                }
+                (_, ShapeRecord::Style { move_to: em, .. }) => {
+                    let mut m = None;
+                    if let Some(p) = em {
+                        ep = *p;
+                        m = Some(lp(sp, ep));
+                    }
+                    out.push(mv(e, m));
+                    // Ruffle advances the end pen by the start's edge here
+                    ep = pen_after(ep, s);
+                    j += 1;
+                }
+                _ => {
+                    let pen = lp(sp, ep);
+                    // (control, anchor) of each side, absolute
+                    let ends = |p: (i32, i32), r: &ShapeRecord| match *r {
+                        ShapeRecord::Line { dx, dy } => {
+                            ((p.0 + dx / 2, p.1 + dy / 2), (p.0 + dx, p.1 + dy))
+                        }
+                        ShapeRecord::Curve { cdx, cdy, adx, ady } => {
+                            let c = (p.0 + cdx, p.1 + cdy);
+                            (c, (c.0 + adx, c.1 + ady))
+                        }
+                        ShapeRecord::Style { .. } => (p, p),
+                    };
+                    let (sc, sa) = ends(sp, s);
+                    let (ec, ea) = ends(ep, e);
+                    let anchor = lp(sa, ea);
+                    if let (ShapeRecord::Line { .. }, ShapeRecord::Line { .. }) = (s, e) {
+                        out.push(ShapeRecord::Line {
+                            dx: anchor.0 - pen.0,
+                            dy: anchor.1 - pen.1,
+                        });
+                    } else {
+                        let control = lp(sc, ec);
+                        out.push(ShapeRecord::Curve {
+                            cdx: control.0 - pen.0,
+                            cdy: control.1 - pen.1,
+                            adx: anchor.0 - control.0,
+                            ady: anchor.1 - control.1,
+                        });
+                    }
+                    sp = pen_after(sp, s);
+                    ep = pen_after(ep, e);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// The bounds at `ratio` (Ruffle's engine bounds of a morph shape).
+    #[must_use]
+    pub fn bounds(&self, ratio: u16) -> Rect {
+        shape_bounds(&self.records_at(ratio))
+    }
+}
+
+fn pen_after(p: (i32, i32), r: &ShapeRecord) -> (i32, i32) {
+    match *r {
+        ShapeRecord::Line { dx, dy } => (p.0 + dx, p.1 + dy),
+        ShapeRecord::Curve { cdx, cdy, adx, ady } => (p.0 + cdx + adx, p.1 + cdy + ady),
+        ShapeRecord::Style { move_to, .. } => move_to.unwrap_or(p),
+    }
+}
+
+/// Ruffle's `calculate_shape_bounds`: the pen positions, and per curve
+/// the bounds `quadratic_curve_bounds` gives (in pixels, back to twips by
+/// truncation; Ruffle passes the curve's anchor as its start, so the
+/// extremum is the anchor-control midpoint). No stroke widths.
+/// [`Rect::INVALID`] when empty.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn shape_bounds(records: &[ShapeRecord]) -> Rect {
+    fn px(t: i32) -> f64 {
+        f64::from(t) / 20.0
+    }
+    fn tw(p: f64) -> i32 {
+        (p * 20.0) as i32
+    }
+    let mut r = Rect::INVALID;
+    let mut add = |x: i32, y: i32| {
+        r.x_min = r.x_min.min(x);
+        r.x_max = r.x_max.max(x);
+        r.y_min = r.y_min.min(y);
+        r.y_max = r.y_max.max(y);
+    };
+    let mut cur = (0, 0);
+    for rec in records {
+        match *rec {
+            ShapeRecord::Style { move_to, .. } => {
+                if let Some(p) = move_to {
+                    cur = p;
+                    add(cur.0, cur.1);
+                }
+            }
+            ShapeRecord::Line { dx, dy } => {
+                cur = (cur.0 + dx, cur.1 + dy);
+                add(cur.0, cur.1);
+            }
+            ShapeRecord::Curve { cdx, cdy, adx, ady } => {
+                let c = (cur.0 + cdx, cur.1 + cdy);
+                cur = (c.0 + adx, c.1 + ady);
+                let axis = |from: i32, control: i32, anchor: i32| {
+                    let (f, c, a) = (px(from), px(control), px(anchor));
+                    let (mut lo, mut hi) = (f.min(a), f.max(a));
+                    if c < lo || c > hi {
+                        let t = ((f - c) / (f - c * 2.0 + a)).clamp(0.0, 1.0);
+                        let s = 1.0 - t;
+                        let q = s * s * f + (s * 2.0) * t * c + t * t * a;
+                        lo = lo.min(q);
+                        hi = hi.max(q);
+                    }
+                    (tw(lo), tw(hi))
+                };
+                let (x0, x1) = axis(cur.0, c.0, cur.0);
+                let (y0, y1) = axis(cur.1, c.1, cur.1);
+                add(x0, y0);
+                add(x1, y1);
+            }
+        }
+    }
+    if r.x_max < r.x_min || r.y_max < r.y_min {
+        Rect::INVALID
+    } else {
+        r
+    }
+}
+
 #[derive(Debug)]
 pub struct TimelineDef {
     pub frames: &'static [&'static [FrameTag]],
@@ -382,6 +656,8 @@ pub struct MovieDef {
     pub sprites: &'static [(u16, TimelineDef)],
     /// Shapes, static text and bitmaps: their bounds.
     pub statics: &'static [(u16, Rect)],
+    /// Morph shapes: bounds at the object's ratio.
+    pub morphs: &'static [(u16, MorphDef)],
     pub texts: &'static [(u16, EditTextDef)],
     pub fonts: &'static [(u16, FontDef)],
     /// `SymbolClass`: character id -> class name (0: the document class).
@@ -1149,7 +1425,14 @@ impl Rt {
 
     fn local_bounds(&self, o: u32) -> Rect {
         match self.disp(o).map(|d| &d.kind) {
-            Some(DKind::Static(r)) => *r,
+            Some(DKind::Static(r)) => {
+                let d = self.disp(o).expect("display");
+                self.movie
+                    .morphs
+                    .iter()
+                    .find(|(k, _)| *k == d.id)
+                    .map_or(*r, |(_, m)| m.start_bounds)
+            }
             Some(DKind::Text { bounds, .. }) => *bounds,
             Some(DKind::Clip(c)) => c.children.values().fold(Rect::INVALID, |acc, &k| {
                 let m = self.disp(k).map_or(Matrix::IDENTITY, |d| d.matrix);
@@ -1918,6 +2201,7 @@ mod tests {
         },
         sprites: &[],
         statics: &[],
+        morphs: &[],
         texts: &[],
         fonts: &[],
         symbols: &[],
@@ -1963,6 +2247,7 @@ mod tests {
                 y_max: 200,
             },
         )],
+        morphs: &[],
         texts: &[],
         fonts: &[],
         symbols: &[(0, "Main")],
@@ -1979,6 +2264,56 @@ mod tests {
         scripts: &[],
     };
 
+    static LINE_START: &[ShapeRecord] = &[
+        ShapeRecord::Style {
+            move_to: Some((0, 0)),
+            fill0: None,
+            fill1: None,
+            line: Some(1),
+        },
+        ShapeRecord::Line { dx: 200, dy: 0 },
+    ];
+    static LINE_END: &[ShapeRecord] = &[
+        ShapeRecord::Style {
+            move_to: Some((0, 0)),
+            fill0: None,
+            fill1: None,
+            line: None,
+        },
+        ShapeRecord::Curve {
+            cdx: 100,
+            cdy: 100,
+            adx: 100,
+            ady: -100,
+        },
+    ];
+
+    #[test]
+    fn morph_bounds() {
+        let m = MorphDef {
+            start_bounds: Rect::INVALID,
+            end_bounds: Rect::INVALID,
+            start_edge_bounds: Rect::INVALID,
+            end_edge_bounds: Rect::INVALID,
+            fills: &[],
+            lines: &[],
+            start: LINE_START,
+            end: LINE_END,
+        };
+        let r = |x0, x1, y0, y1| Rect {
+            x_min: x0,
+            x_max: x1,
+            y_min: y0,
+            y_max: y1,
+        };
+        assert_eq!(m.bounds(0), r(0, 200, 0, 0));
+        // the end curve, measured from its anchor as Ruffle does: the
+        // anchor-control midpoint (150, 50), not the curve's apex (100, 50)
+        assert_eq!(m.bounds(65535), r(0, 200, 0, 50));
+        // halfway: control lerped from the line's midpoint (100, 0) to
+        // (100, 100), so (100, 50); anchor (200, 0); midpoint y 25
+        assert_eq!(m.bounds(32768), r(0, 200, 0, 25));
+    }
     #[test]
     fn hand_written_movie() {
         let mut rt = Rt::new(&HAND);

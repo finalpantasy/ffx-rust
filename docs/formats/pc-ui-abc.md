@@ -450,8 +450,8 @@ Built (no drawing, `ffx-host` untouched):
 - `ffx-ui-native` now translates the 13 movies: `box*`, the seven
   code-less icons, `speed_2`, `speed_4` (6 methods, 69 ops each:
   `addCallback("OnEnable"/"OnDisable")`, the `LogoNormal`/`LogoDisable`
-  children's `visible`) and `chocobo` (4 methods, 45 ops). Translation of
-  all 13: 1.5 s.
+  children's `visible`) and `chocobo` (4 methods, 45 ops; its morph
+  shapes tabled, below). Translation of all 13: 1.5 s.
 
 Fields the movies use (tags carrying them): `box.swf` 32 colour
 transforms (the tip's fades), 2 clip depths (masks), 1 blend mode, 1
@@ -486,21 +486,38 @@ freecamera.swf shown: 31 steps compared, 0 differences, 0 native errors
 time_stop.swf shown: 31 steps compared, 0 differences, 0 native errors
 speed_2.swf OnEnable/OnDisable: 65 steps compared, 0 differences, 0 native errors
 speed_4.swf OnEnable/OnDisable: 65 steps compared, 0 differences, 0 native errors
-chocobo.swf autosave: 161 steps compared, 181 differences, 0 native errors
-TOTAL: 181 differences
+chocobo.swf autosave: 161 steps compared, 0 differences, 0 native errors
+TOTAL: 0 differences
 ```
 
-The 181 `chocobo` differences are all `width` of the two morph shapes in
-`_bird` (`root/_bird/@1` 80 steps, `@2` 101 steps; native 0, Ruffle 6.85
-to 46 px). Everything else agrees, the frames, ids (after the replace
-fix), colour transforms, ratios and filters included. This is a gap of the
-native tables, not a Ruffle-vs-Iggy difference: `DefineMorphShape` is not
-tabled, so a morph has no bounds. Ruffle's engine bounds of a morph are the
-bounds of the interpolated shape (`build_morph_frame`: each edge's points
-lerped with `b = ratio / 65535`, then `calculate_shape_bounds`, curves by
-their extrema), which needs the morph's edge records. `chocobo`'s AS3 never
-reads `width`, so playback is already identical; the bounds come with the
-shape geometry the drawing track tables (milestone 1b).
+**Morph shapes.** `chocobo`'s bird is two `DefineMorphShape`s (ratios
+on 10 tags, one replace from character 12 to 17). They are tabled as
+`MorphDef`: the declared start and end shape and edge bounds, the fill
+styles (solid, gradient with its `Fixed16` matrix, records and focal
+point, bitmap) and line styles (width, fill, caps, join and miter limit,
+scale/hint/close flags) in (start, end) pairs, and both shapes' records
+(`ShapeRecord`: style change with move-to and style indices, line, curve;
+twips). That is what the drawing port needs.
+
+Two kinds of bounds, as Ruffle has them:
+
+- `width` (and any script bounds, a parent's included) uses the
+  declared **start** shape bounds whatever the ratio (`self_bounds` with
+  `BoundsMode::Script`). The first run measured the interpolated shape
+  instead and differed on 160 steps (`@2` stayed 46 px in Ruffle while
+  the native width shrank to 33.2 px).
+- The drawing's bounds at a ratio (`MorphDef::bounds`, from
+  `records_at`) follow `build_morph_frame` and `calculate_shape_bounds`:
+  points lerped in `f32` with `b = ratio / 65535`, rounded to the twip; a
+  line paired with a curve becomes a curve with its control at the
+  line's midpoint (integer halving); when only the end side has a style
+  change, Ruffle advances the end pen by the start's edge (kept). Curve
+  bounds come from `quadratic_curve_bounds` called with the anchor as the
+  start point, so a curve adds the anchor-control midpoint, not the apex,
+  converted through pixels and truncated back to twips. A unit test
+  (`morph_bounds`) pins the three cases. Nothing in the comparison reads
+  these bounds yet (Ruffle's engine bounds are not probed); they are for
+  milestone 1b's drawing.
 
 Iggy-vs-Flash questions added (each for an original run's Iggy log):
 
@@ -510,7 +527,10 @@ Iggy-vs-Flash questions added (each for an original run's Iggy log):
    and Ruffle: no)?
 3. `speed_*` with `OnEnable()` twice or `OnDisable()` twice: the game's
    `SpdCtrl_Tick` may never do this; the Iggy log would show.
+4. A morph's `width` under Iggy: the start bounds (Flash) or the shape
+   at the ratio? `chocobo`'s AS3 never asks, so it only matters to
+   later movies.
 
-Next: table `DefineMorphShape` (start and end edges, line widths) and port
-Ruffle's interpolation and bounds, which closes `chocobo`'s widths; then
-milestone 1b (the `UiPlayer` switch and drawing) can take all 13 movies.
+Next: milestone 3, `openingscreen` (66 opcodes, 143 classes, closures,
+the `getLocByStr`/`getFontBitmapSuffix` answers, `Finish`). Milestone 1b (the `UiPlayer` switch and
+drawing) can take all 13 movies now.

@@ -202,6 +202,7 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
 struct Tables {
     sprites: BTreeMap<u16, String>,
     statics: BTreeMap<u16, [i32; 4]>,
+    morphs: BTreeMap<u16, String>,
     texts: BTreeMap<u16, String>,
     fonts: BTreeMap<u16, String>,
     symbols: BTreeMap<u16, String>,
@@ -230,7 +231,11 @@ impl Tables {
                 r[0], r[1], r[2], r[3]
             );
         }
-        s.push_str("],\n  texts: &[\n");
+        s.push_str("],\n  morphs: &[\n");
+        for (id, m) in &self.morphs {
+            let _ = writeln!(s, "    ({id}, {m}),");
+        }
+        s.push_str("  ],\n  texts: &[\n");
         for (id, t) in &self.texts {
             let _ = writeln!(s, "    ({id}, {t}),");
         }
@@ -251,6 +256,151 @@ impl Tables {
 
 fn f32_lit(v: f32) -> String {
     format!("f32::from_bits({:#x})", v.to_bits())
+}
+
+fn rect_lit(r: &swf::Rectangle<swf::Twips>) -> String {
+    let [x0, x1, y0, y1] = rect(r);
+    format!("Rect {{ x_min: {x0}, x_max: {x1}, y_min: {y0}, y_max: {y1} }}")
+}
+
+fn fill_matrix_lit(m: &swf::Matrix) -> String {
+    format!(
+        "FillMatrix {{ a: {}, b: {}, c: {}, d: {}, tx: {}, ty: {} }}",
+        m.a.get(),
+        m.b.get(),
+        m.c.get(),
+        m.d.get(),
+        m.tx.get(),
+        m.ty.get()
+    )
+}
+
+fn fill_lit(f: &swf::FillStyle) -> String {
+    let gradient = |kind: u8, g: &swf::Gradient, focal: i16| {
+        let records: Vec<String> = g
+            .records
+            .iter()
+            .map(|r| format!("({}, {})", r.ratio, color_lit(r.color)))
+            .collect();
+        format!(
+            "FillDef::Gradient {{ kind: {kind}, matrix: {}, spread: {}, interpolation: {}, records: &[{}], focal: {focal} }}",
+            fill_matrix_lit(&g.matrix),
+            g.spread as u8,
+            g.interpolation as u8,
+            records.join(", ")
+        )
+    };
+    match f {
+        swf::FillStyle::Color(c) => format!("FillDef::Solid({})", color_lit(*c)),
+        swf::FillStyle::LinearGradient(g) => gradient(0, g, 0),
+        swf::FillStyle::RadialGradient(g) => gradient(1, g, 0),
+        swf::FillStyle::FocalGradient {
+            gradient: g,
+            focal_point,
+        } => gradient(2, g, focal_point.get()),
+        swf::FillStyle::Bitmap {
+            id,
+            matrix,
+            is_smoothed,
+            is_repeating,
+        } => format!(
+            "FillDef::Bitmap {{ id: {id}, matrix: {}, smoothed: {is_smoothed}, repeating: {is_repeating} }}",
+            fill_matrix_lit(matrix)
+        ),
+    }
+}
+
+fn line_lit(l: &swf::LineStyle) -> String {
+    let (join, miter) = match l.join_style() {
+        swf::LineJoinStyle::Round => (0, 0),
+        swf::LineJoinStyle::Bevel => (1, 0),
+        swf::LineJoinStyle::Miter(m) => (2, m.get()),
+    };
+    let flags = u8::from(l.is_pixel_hinted())
+        | u8::from(!l.allow_scale_y()) << 1
+        | u8::from(!l.allow_scale_x()) << 2
+        | u8::from(!l.allow_close()) << 3;
+    format!(
+        "LineDef {{ width: {}, fill: {}, start_cap: {}, end_cap: {}, join: {join}, miter: {miter}, flags: {flags} }}",
+        l.width().get(),
+        fill_lit(l.fill_style()),
+        l.start_cap() as u8,
+        l.end_cap() as u8
+    )
+}
+
+fn records_lit(rs: &[swf::ShapeRecord]) -> std::result::Result<String, String> {
+    let opt = |v: Option<u32>| v.map_or_else(|| "None".to_owned(), |v| format!("Some({v})"));
+    let mut s = String::new();
+    for r in rs {
+        match r {
+            swf::ShapeRecord::StyleChange(c) => {
+                if c.new_styles.is_some() {
+                    return Err("new styles in a morph shape".into());
+                }
+                let m = c.move_to.map_or_else(
+                    || "None".to_owned(),
+                    |p| format!("Some(({}, {}))", p.x.get(), p.y.get()),
+                );
+                let _ = write!(
+                    s,
+                    "ShapeRecord::Style {{ move_to: {m}, fill0: {}, fill1: {}, line: {} }}, ",
+                    opt(c.fill_style_0),
+                    opt(c.fill_style_1),
+                    opt(c.line_style)
+                );
+            }
+            swf::ShapeRecord::StraightEdge { delta } => {
+                let _ = write!(
+                    s,
+                    "ShapeRecord::Line {{ dx: {}, dy: {} }}, ",
+                    delta.dx.get(),
+                    delta.dy.get()
+                );
+            }
+            swf::ShapeRecord::CurvedEdge {
+                control_delta: c,
+                anchor_delta: a,
+            } => {
+                let _ = write!(
+                    s,
+                    "ShapeRecord::Curve {{ cdx: {}, cdy: {}, adx: {}, ady: {} }}, ",
+                    c.dx.get(),
+                    c.dy.get(),
+                    a.dx.get(),
+                    a.dy.get()
+                );
+            }
+        }
+    }
+    Ok(s)
+}
+
+/// A `DefineMorphShape` as an `ffx_ui_rt::MorphDef` literal.
+fn morph_lit(m: &swf::DefineMorphShape) -> std::result::Result<String, String> {
+    let pairs = |a: Vec<String>, b: Vec<String>| {
+        a.into_iter().zip(b).fold(String::new(), |mut s, (a, b)| {
+            let _ = write!(s, "({a}, {b}), ");
+            s
+        })
+    };
+    let fills = pairs(
+        m.start.fill_styles.iter().map(fill_lit).collect(),
+        m.end.fill_styles.iter().map(fill_lit).collect(),
+    );
+    let lines = pairs(
+        m.start.line_styles.iter().map(line_lit).collect(),
+        m.end.line_styles.iter().map(line_lit).collect(),
+    );
+    Ok(format!(
+        "MorphDef {{ start_bounds: {}, end_bounds: {}, start_edge_bounds: {}, end_edge_bounds: {}, fills: &[{fills}], lines: &[{lines}], start: &[{}], end: &[{}] }}",
+        rect_lit(&m.start.shape_bounds),
+        rect_lit(&m.end.shape_bounds),
+        rect_lit(&m.start.edge_bounds),
+        rect_lit(&m.end.edge_bounds),
+        records_lit(&m.start.shape)?,
+        records_lit(&m.end.shape)?
+    ))
 }
 
 fn color_lit(c: swf::Color) -> String {
@@ -403,6 +553,12 @@ fn timeline(tags: &[swf::Tag<'_>], tables: &mut Tables) -> String {
             swf::Tag::DefineShape(s) => {
                 tables.statics.insert(s.id, rect(&s.shape_bounds));
             }
+            swf::Tag::DefineMorphShape(m) => match morph_lit(m) {
+                Ok(s) => {
+                    tables.morphs.insert(m.id, s);
+                }
+                Err(e) => tables.unsupported.push(e),
+            },
             swf::Tag::DefineText(t) | swf::Tag::DefineText2(t) => {
                 tables.statics.insert(t.id, rect(&t.bounds));
             }
