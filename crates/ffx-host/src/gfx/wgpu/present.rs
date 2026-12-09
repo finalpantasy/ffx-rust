@@ -148,6 +148,18 @@ pub(super) fn latency(mode: w::PresentMode) -> u32 {
     }
 }
 
+/// The surface's alpha mode: `Opaque` when the surface offers it (the
+/// game's back buffer is not meant to be see-through, and its alpha byte
+/// holds whatever the last blend left there), else the first it offers,
+/// else `Auto`.
+pub(super) fn alpha_mode(modes: &[w::CompositeAlphaMode]) -> w::CompositeAlphaMode {
+    if modes.contains(&w::CompositeAlphaMode::Opaque) {
+        w::CompositeAlphaMode::Opaque
+    } else {
+        modes.first().copied().unwrap_or(w::CompositeAlphaMode::Auto)
+    }
+}
+
 /// The surface on `win`, made on the thread that owns the window.
 pub(super) fn create_surface(
     instance: &w::Instance,
@@ -835,11 +847,7 @@ mod window_tests {
                     height: 360,
                     present_mode: w::PresentMode::Fifo,
                     desired_maximum_frame_latency: 2,
-                    alpha_mode: caps
-                        .alpha_modes
-                        .first()
-                        .copied()
-                        .unwrap_or(w::CompositeAlphaMode::Auto),
+                    alpha_mode: alpha_mode(&caps.alpha_modes),
                     view_formats: vec![],
                 },
             );

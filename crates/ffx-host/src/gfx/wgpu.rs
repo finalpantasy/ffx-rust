@@ -4174,11 +4174,7 @@ impl Wgpu {
             height: wh,
             present_mode: mode,
             desired_maximum_frame_latency: present::latency(mode),
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(w::CompositeAlphaMode::Auto),
+            alpha_mode: present::alpha_mode(&caps.alpha_modes),
             view_formats: vec![],
         };
         surface.configure(&dev.device, &config);
