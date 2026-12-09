@@ -564,14 +564,69 @@ Added:
   builtin display classes; `new` of a non-display movie class, `Object`,
   `Array`; `Array` `length`/index/`push`/`pop`/`join`/`indexOf`.
 
-The survey now lists nothing for `openingscreen`'s ABC. Not done yet:
-`openingscreen.swf` is not in `ffx-ui-native`'s `NATIVE` list (the
-runtime's builtins for it are the next work list: `Tween`'s timer and
-`ENTER_FRAME`, `getLocByStr`/`getFontBitmapSuffix` through `Rt::answer`, the
-1920x1080 stage), and `ui-native-compare` has no `openingscreen` run.
-Earlier runs: TOTAL 0 differences.
-
+The survey now lists nothing for `openingscreen`'s ABC.
 Iggy-vs-Flash questions added: a getter reached through a scope lookup
 (`getlex`) runs once in Flash; the runtime's `find_prop` + `get_prop` runs
 it twice (harmless for `Tween`'s pure getters, to fix before any getter with
 side effects).
+
+### Milestone 3, second step: `openingscreen` native
+
+`openingscreen.swf` is in `NATIVE`. Generated: 486 methods, 6,565 ops,
+11,182 lines of method code (1.70 lines/op), 519,090 bytes of source;
+translating all 14 movies takes 1.5 s in the build script, and an
+incremental release build of `ui-native-compare` after a runtime change
+23-24 s.
+
+Runtime added for it:
+
+- Scripts initialize as AVM2 does: the last script at load, every other
+  one when one of its names is first looked up (`MovieDef::scripts` now
+  carries each script's trait names; the global object answers those
+  names from load). Before this, script order gave `Linear`/`Tween`/
+  `BitmapTextField` ReferenceErrors.
+- A getter reached through `getlex` runs once (`has_prop` for the scope
+  search does not call it).
+- Globals `getDefinitionByName`, `getTimer` (sum of tick times,
+  1000 / frame rate each, the Ruffle fork's deterministic clock), `int`,
+  `uint`, `String`, `Number`, `Boolean`; `Class`, `Event` (`ENTER_FRAME`,
+  `COMPLETE`); `new` of a symbol-bound display class (the glyphs);
+  `addChild`, `getChildAt`, `removeChildAt`, `numChildren`, `height`,
+  `scaleX`/`scaleY`; the `String` methods (`charCodeAt`, `charAt`,
+  `indexOf`, `lastIndexOf`, `substr`, `substring`, `slice`, case, `split`).
+- `ui-native-compare` runs `openingscreen` at 1920x1080, ticking until
+  both players call `Finish`, with the game's answers on both sides
+  (`getFontBitmapSuffix` -> `_s`, `getLocByStr` -> its key, as
+  `ffx-iggydump`'s): no input, because pc-ui.md lists no calls into this
+  movie.
+
+Result: `openingscreen.swf until Finish: 265 steps compared, 109
+differences, 0 native errors`; earlier runs still 0. Ticks 1-154 and the
+`Finish` call match; every difference is at ticks 155-262, inside the
+`autosave` text that frame 156 lays out with `BitmapTextField`:
+
+    tick 155: calls native ["getLocByStr(Loc_Texture_Saveload_Attention_Before_Game)",
+      "getFontBitmapSuffix()", "getFontBitmapSuffix()", ... one per glyph]
+      / Ruffle ["getLocByStr(...)", "getFontBitmapSuffix()", "getFontBitmapSuffix()"]
+
+The text is the `getLocByStr` key itself (the harness echoes it), so its
+glyphs (`76_s` for `L` ...) mostly do not exist in the movie. Flash throws
+ReferenceError #1065 from `getDefinitionByName` on a missing name; the
+native runtime answers `null` because Ruffle evidently does for the first
+lookup (only the `as Class == null` branch calls `getFontBitmapSuffix`
+again, and Ruffle makes that second call). Ruffle then stops after one
+glyph, the native runtime goes on per glyph: one guess is that Ruffle
+throws on the retry and abandons the frame script. Not yet explained with
+evidence; the next step is Ruffle's AVM log for frame 156, or a real
+`getLocByStr` answer (the English string from the game's table) so the
+glyphs exist and the missing-name path is not taken. `ENTER_FRAME`
+listeners, `Timer` and `Tween`'s own timing are not modelled yet; the
+title screen never reached them before `Finish` in this run.
+
+Iggy-vs-Flash questions added:
+
+1. `getDefinitionByName` on a missing class: Iggy null or an error?
+   `BitmapTextField`'s retry (`as Class == null`, ask the suffix again)
+   reads as written for null.
+2. What `getLocByStr` returns at boot for this key (the replay logs have
+   it): the comparison should use it.

@@ -105,6 +105,9 @@ impl Rt {
         match self.objs[r.0 as usize].kind {
             Kind::MovieClass(c) => {
                 if self.display_class(c) {
+                    if let Some(o) = self.new_display(c)? {
+                        return Ok(o);
+                    }
                     return Err(AsError(format!(
                         "unsupported: new {} (a display class) from code",
                         self.movie.classes[c].name
@@ -260,6 +263,12 @@ impl Rt {
                 .class
                 .is_some_and(|k| self.chain(k).contains(&c)),
             (Value::Object(_), Err("Object")) => true,
+            (Value::Object(r), Err("Class")) => {
+                matches!(
+                    self.objs[r.0 as usize].kind,
+                    Kind::MovieClass(_) | Kind::BuiltinClass(_)
+                )
+            }
             (Value::Object(r), Err(n)) => {
                 let ob = &self.objs[r.0 as usize];
                 match &ob.kind {
@@ -309,6 +318,9 @@ impl Rt {
         {
             return Some(f(self, this, &[]));
         }
+        if let Some(v) = self.display_get(o, name) {
+            return Some(Ok(v));
+        }
         match &self.objs[o as usize].kind {
             Kind::MovieClass(c) => {
                 let f = self.movie.classes[*c]
@@ -347,6 +359,9 @@ impl Rt {
         {
             return Some(f(self, Value::Object(ObjRef(o)), &[v]).map(|_| ()));
         }
+        if let Some(r) = self.display_set(o, name, &v) {
+            return Some(r);
+        }
         match &self.objs[o as usize].kind {
             Kind::Activation(s) => {
                 let (i, ty) = s
@@ -371,6 +386,22 @@ impl Rt {
             }
             _ => None,
         }
+    }
+
+    /// Whether `o` has `name` (scope lookups): a getter counts without
+    /// running it, so `getlex` runs a getter once, as Flash does.
+    pub(super) fn has_prop(&mut self, o: u32, name: &str) -> bool {
+        // script traits are on the global object from load, before their
+        // initializer has run
+        if o == self.global && self.movie.scripts.iter().any(|(_, n)| n.contains(&name)) {
+            return true;
+        }
+        if let Some(c) = self.objs[o as usize].class
+            && self.accessor(c, name, false).is_some()
+        {
+            return true;
+        }
+        self.lookup(o, name).is_some()
     }
 
     fn accessor(&self, c: usize, name: &str, set: bool) -> Option<MethodFn> {
@@ -439,4 +470,329 @@ fn null_ref() -> AsError {
         1009,
         "Cannot access a property or method of a null object reference.",
     )
+}
+
+impl Rt {
+    /// Runs script `i`'s initializer once, on the global object.
+    pub(super) fn run_script(&mut self, i: usize) {
+        if std::mem::replace(&mut self.scripts_run[i], true) {
+            return;
+        }
+        let g = Value::Object(ObjRef(self.global));
+        if let Err(e) = (self.movie.scripts[i].0)(self, g, &[]) {
+            self.errors.push(format!("script init: {e}"));
+        }
+    }
+}
+
+/// A `String` position argument: `ToInteger`, clamped to `0..=len`; a
+/// negative one counts from the end when `from_end`.
+fn pos(rt: &mut Rt, v: &Value, len: usize, default: usize, from_end: bool) -> AsResult<usize> {
+    if matches!(v, Value::Undefined) {
+        return Ok(default);
+    }
+    let n = rt.to_number(v)?;
+    let n = if n.is_nan() { 0.0 } else { n.trunc() };
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let r = if n < 0.0 {
+        if from_end {
+            (len as f64 + n).max(0.0) as usize
+        } else {
+            0
+        }
+    } else {
+        (n as usize).min(len)
+    };
+    Ok(r)
+}
+
+impl Rt {
+    /// The `String` methods the movies call (`docs/formats/pc-ui-abc.md`,
+    /// "Builtins used"); `None` for any other name.
+    pub(super) fn string_method(
+        &mut self,
+        s: &super::AsStr,
+        name: &str,
+        args: &[Value],
+    ) -> Option<AsResult<Value>> {
+        let a0 = super::arg(args, 0);
+        let a1 = super::arg(args, 1);
+        let len = s.len();
+        let int = |i: usize| Value::Int(i32::try_from(i).unwrap_or(i32::MAX));
+        let r = (|| -> AsResult<Value> {
+            Ok(match name {
+                "charCodeAt" | "charAt" => {
+                    let n = self.to_number(&a0)?;
+                    let n = if n.is_nan() { 0.0 } else { n.trunc() };
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let c = (n >= 0.0).then(|| s.get(n as usize)).flatten();
+                    match (name, c) {
+                        ("charCodeAt", Some(c)) => Value::Int(i32::from(*c)),
+                        ("charCodeAt", None) => Value::Number(f64::NAN),
+                        (_, Some(c)) => Value::Str(vec![*c].into()),
+                        _ => Value::Str(Vec::new().into()),
+                    }
+                }
+                "indexOf" | "lastIndexOf" => {
+                    let needle = self.to_string(&a0);
+                    let hay: Vec<u16> = s.to_vec();
+                    let found = if name == "indexOf" {
+                        let from = pos(self, &a1, len, 0, false)?;
+                        (from..=len.saturating_sub(needle.len()))
+                            .find(|&i| hay[i..].starts_with(&needle))
+                    } else {
+                        let from = pos(self, &a1, len, len, false)?;
+                        (0..=from.min(len.saturating_sub(needle.len())))
+                            .rev()
+                            .find(|&i| hay[i..].starts_with(&needle))
+                    };
+                    found.map_or(Value::Int(-1), int)
+                }
+                "substr" => {
+                    let start = pos(self, &a0, len, 0, true)?;
+                    let n = pos(self, &a1, len - start, len - start, false)?;
+                    Value::Str(s[start..start + n].into())
+                }
+                "substring" => {
+                    let a = pos(self, &a0, len, 0, false)?;
+                    let b = pos(self, &a1, len, len, false)?;
+                    Value::Str(s[a.min(b)..a.max(b)].into())
+                }
+                "slice" => {
+                    let a = pos(self, &a0, len, 0, true)?;
+                    let b = pos(self, &a1, len, len, true)?;
+                    Value::Str(s[a..b.max(a)].into())
+                }
+                "toUpperCase" | "toLowerCase" => {
+                    let t = String::from_utf16_lossy(s);
+                    let t = if name == "toUpperCase" {
+                        t.to_uppercase()
+                    } else {
+                        t.to_lowercase()
+                    };
+                    Value::str(&t)
+                }
+                "split" => {
+                    let sep = self.to_string(&a0);
+                    let parts: Vec<Value> = if matches!(a0, Value::Undefined) {
+                        vec![Value::Str(s.clone())]
+                    } else if sep.is_empty() {
+                        s.iter().map(|c| Value::Str(vec![*c].into())).collect()
+                    } else {
+                        let mut out = Vec::new();
+                        let mut start = 0;
+                        let mut i = 0;
+                        while i + sep.len() <= len {
+                            if s[i..].starts_with(&sep) {
+                                out.push(Value::Str(s[start..i].into()));
+                                i += sep.len();
+                                start = i;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        out.push(Value::Str(s[start..].into()));
+                        out
+                    };
+                    self.new_array(parts)
+                }
+                "toString" | "valueOf" => Value::Str(s.clone()),
+                _ => return Err(AsError(String::new())),
+            })
+        })();
+        match r {
+            Err(e) if e.0.is_empty() => None,
+            r => Some(r),
+        }
+    }
+}
+
+const GLOBAL_FNS: &[&str] = &[
+    "getDefinitionByName",
+    "getTimer",
+    "int",
+    "uint",
+    "String",
+    "Number",
+    "Boolean",
+];
+const CONTAINER_FNS: &[&str] = &["addChild", "getChildAt", "removeChildAt"];
+
+impl Rt {
+    /// `new C()` of a display class bound to a symbol: the symbol placed
+    /// nowhere (no parent) with its constructor run, as `instantiate` does
+    /// for timeline objects. `None` when no symbol carries the class.
+    fn new_display(&mut self, c: usize) -> AsResult<Option<Value>> {
+        let name = self.movie.classes[c].name;
+        let Some(&(id, _)) = self.movie.symbols.iter().find(|(_, n)| *n == name) else {
+            return Ok(None);
+        };
+        let o = self.instantiate(id, None, 0, 0, None, &super::Fields::default())?;
+        Ok(Some(Value::Object(ObjRef(o))))
+    }
+
+    /// Global functions, the container methods and the display getters
+    /// milestone 3 adds (`height`, `scaleX`/`scaleY`, `numChildren`).
+    fn display_get(&mut self, o: u32, name: &str) -> Option<Value> {
+        let this = Value::Object(ObjRef(o));
+        match &self.objs[o as usize].kind {
+            Kind::Global => {
+                let n = *GLOBAL_FNS.iter().find(|k| **k == name)?;
+                Some(self.obj(None, Kind::Builtin { name: n, this }))
+            }
+            Kind::BuiltinClass("Event") => match name {
+                "ENTER_FRAME" => Some(Value::str("enterFrame")),
+                "COMPLETE" => Some(Value::str("complete")),
+                _ => None,
+            },
+            Kind::Display(d) => {
+                let m = d.matrix;
+                let is_clip = matches!(d.kind, super::DKind::Clip(_));
+                match name {
+                    "height" => {
+                        let r = m.rect(self.local_bounds(o));
+                        Some(Value::Number(f64::from(r.height()) / 20.0))
+                    }
+                    "scaleX" => Some(Value::Number(f64::from(m.a).hypot(f64::from(m.b)))),
+                    "scaleY" => Some(Value::Number(f64::from(m.c).hypot(f64::from(m.d)))),
+                    "numChildren" if is_clip => Some(Value::Int(
+                        i32::try_from(self.clip(o).map_or(0, |c| c.children.len())).unwrap_or(0),
+                    )),
+                    n if is_clip && CONTAINER_FNS.contains(&n) => {
+                        let n = *CONTAINER_FNS.iter().find(|k| **k == n)?;
+                        Some(self.obj(None, Kind::Builtin { name: n, this }))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `scaleX`/`scaleY` (rotation kept) and `height` (Flash's `set_height`,
+    /// the mirror of `set_width`, through scaleY only when unrotated).
+    #[allow(clippy::cast_possible_truncation)]
+    fn display_set(&mut self, o: u32, name: &str, v: &Value) -> Option<AsResult<()>> {
+        if !matches!(name, "scaleX" | "scaleY" | "height") || self.disp(o).is_none() {
+            return None;
+        }
+        let x = match self.to_number(v) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let lb = self.local_bounds(o);
+        let d = self.disp_mut(o)?;
+        let m = &mut d.matrix;
+        let (ax, ay) = (
+            f64::from(m.b).atan2(f64::from(m.a)),
+            (-f64::from(m.c)).atan2(f64::from(m.d)),
+        );
+        let sy = if name == "height" {
+            let h = f64::from(lb.height()) / 20.0;
+            if h == 0.0 { 0.0 } else { x / h }
+        } else {
+            x
+        };
+        if name == "scaleX" {
+            m.a = (ax.cos() * x) as f32;
+            m.b = (ax.sin() * x) as f32;
+        } else {
+            m.c = (-ay.sin() * sy) as f32;
+            m.d = (ay.cos() * sy) as f32;
+        }
+        d.script = true;
+        Some(Ok(()))
+    }
+
+    /// The global functions and container methods (`None`: not one of them).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(super) fn lang_builtin(
+        &mut self,
+        name: &str,
+        o: u32,
+        args: &[Value],
+    ) -> Option<AsResult<Value>> {
+        let a0 = super::arg(args, 0);
+        Some(match name {
+            "getTimer" => Ok(Value::Int(self.clock_ms as i32)),
+            "int" => self.to_int32(&a0).map(Value::Int),
+            "uint" => self.coerce(a0, "uint"),
+            "Number" => self.to_number(&a0).map(Value::Number),
+            "Boolean" => Ok(Value::Bool(a0.to_bool())),
+            "String" => Ok(Value::Str(self.to_string(&a0).into())),
+            "getDefinitionByName" => {
+                let n = String::from_utf16_lossy(&self.to_string(&a0));
+                let local = n.rsplit(['.', ':']).next().unwrap_or(&n).to_owned();
+                if let Some(i) = (0..self.movie.scripts.len())
+                    .find(|&i| self.movie.scripts[i].1.contains(&local.as_str()))
+                {
+                    self.run_script(i);
+                }
+                let c = self
+                    .movie
+                    .classes
+                    .iter()
+                    .position(|c| c.name == n || c.local == n);
+                match c.and_then(|c| self.class_objs[c]) {
+                    Some(k) => Ok(Value::Object(ObjRef(k))),
+                    // Flash throws ReferenceError #1065; the Ruffle the comparison
+                    // runs answers null (BitmapTextField's `as Class == null`
+                    // retry asks getFontBitmapSuffix again there), see
+                    // pc-ui-abc.md "Milestone 3"
+                    None => Ok(Value::Null),
+                }
+            }
+            "addChild" => {
+                let Value::Object(ObjRef(k)) = a0 else {
+                    return Some(Err(null_ref()));
+                };
+                if let Some(p) = self.disp(k).and_then(|d| d.parent)
+                    && let Some(c) = self.clip_mut(p)
+                {
+                    c.children.retain(|_, v| *v != k);
+                }
+                let depth = self
+                    .clip(o)
+                    .and_then(|c| c.children.keys().next_back().copied())
+                    .map_or(0, |d| d + 1);
+                if let Some(c) = self.clip_mut(o) {
+                    c.children.insert(depth, k);
+                }
+                if let Some(d) = self.disp_mut(k) {
+                    d.parent = Some(o);
+                    d.depth = depth;
+                }
+                Ok(a0)
+            }
+            "getChildAt" | "removeChildAt" => {
+                let i = match self.to_int32(&a0) {
+                    Ok(i) => i,
+                    Err(e) => return Some(Err(e)),
+                };
+                let found = usize::try_from(i).ok().and_then(|i| {
+                    self.clip(o)
+                        .and_then(|c| c.children.iter().nth(i).map(|(d, k)| (*d, *k)))
+                });
+                let Some((depth, k)) = found else {
+                    return Some(Err(AsError(
+                        "RangeError: Error #2006: The supplied index is out of bounds.".to_owned(),
+                    )));
+                };
+                if name == "removeChildAt" {
+                    if let Some(c) = self.clip_mut(o) {
+                        c.children.remove(&depth);
+                    }
+                    if let Some(d) = self.disp_mut(k) {
+                        d.parent = None;
+                    }
+                }
+                Ok(Value::Object(ObjRef(k)))
+            }
+            _ => return None,
+        })
+    }
 }

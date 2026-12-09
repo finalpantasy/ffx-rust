@@ -21,6 +21,7 @@ const NATIVE: &[&str] = &[
     "speed_2.swf",
     "speed_4.swf",
     "chocobo.swf",
+    "openingscreen.swf",
 ];
 
 #[allow(clippy::cast_precision_loss)]

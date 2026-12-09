@@ -672,7 +672,9 @@ pub struct MovieDef {
     /// In ABC class order (`newclass` indices).
     pub classes: &'static [ClassDef],
     /// Script initializers, in order.
-    pub scripts: &'static [MethodFn],
+    /// Script initializers and the names each defines: the last runs at
+    /// load, the others when one of their names is first looked up (AVM2).
+    pub scripts: &'static [(MethodFn, &'static [&'static str])],
 }
 
 /// An `ExternalInterface.call` the movie made.
@@ -791,6 +793,9 @@ const BUILTIN_CLASSES: &[&str] = &[
     "Shape",
     "TextField",
     "ExternalInterface",
+    "Array",
+    "Class",
+    "Event",
 ];
 const CLIP_METHODS: &[&str] = &[
     "addFrameScript",
@@ -827,6 +832,10 @@ pub struct Rt {
     /// Errors that ended a frame script or callback (logged, play goes on:
     /// the first guess at Iggy's behaviour, docs "Methods").
     pub errors: Vec<String>,
+    /// `getTimer`: the sum of the tick times (the Ruffle fork's deterministic clock).
+    clock_ms: f64,
+    /// Scripts whose initializer has started.
+    scripts_run: Vec<bool>,
     /// The scope chain of the closure being entered (`take_closure_scope`).
     closure_scope: Vec<Value>,
 }
@@ -848,6 +857,8 @@ impl Rt {
             in_script: false,
             instances: 0,
             errors: Vec::new(),
+            clock_ms: 0.0,
+            scripts_run: vec![false; movie.scripts.len()],
             closure_scope: Vec::new(),
         };
         rt.global = rt.alloc(None, Kind::Global);
@@ -963,12 +974,10 @@ impl Rt {
     /// One frame (`IggyPlayerTickRS`); the first builds the root and runs
     /// its first frame's scripts (`IggyPlayerInitializeAndTickRS`).
     pub fn tick(&mut self) {
+        self.clock_ms += 1000.0 / self.movie.frame_rate;
         if self.root.is_none() {
-            for s in self.movie.scripts {
-                let g = Value::Object(ObjRef(self.global));
-                if let Err(e) = s(self, g, &[]) {
-                    self.errors.push(format!("script init: {e}"));
-                }
+            if let Some(last) = self.movie.scripts.len().checked_sub(1) {
+                self.run_script(last);
             }
             match self.instantiate(0, None, 0, 1, Some("root1"), &Fields::default()) {
                 Ok(r) => self.root = Some(r),
@@ -1602,10 +1611,15 @@ impl Rt {
     pub fn find_prop(&mut self, scope: &[Value], name: &str) -> Value {
         for s in scope.iter().rev() {
             if let Value::Object(r) = s
-                && self.lookup(r.0, name).is_some()
+                && self.has_prop(r.0, name)
             {
                 return s.clone();
             }
+        }
+        if let Some(i) = (0..self.movie.scripts.len())
+            .find(|&i| !self.scripts_run[i] && self.movie.scripts[i].1.contains(&name))
+        {
+            self.run_script(i);
         }
         Value::Object(ObjRef(self.global))
     }
@@ -1616,7 +1630,7 @@ impl Rt {
     /// `ReferenceError` #1065 when no scope has `name`.
     pub fn find_prop_strict(&mut self, scope: &[Value], name: &str) -> AsResult<Value> {
         let o = self.find_prop(scope, name);
-        if o == Value::Object(ObjRef(self.global)) && self.lookup(self.global, name).is_none() {
+        if o == Value::Object(ObjRef(self.global)) && !self.has_prop(self.global, name) {
             return Err(reference_error(
                 1065,
                 &format!("Variable {name} is not defined."),
@@ -1863,6 +1877,11 @@ impl Rt {
     /// # Errors
     /// The callee's, or `TypeError` #1006 for a value that is not a function.
     pub fn call_prop(&mut self, v: &Value, name: &str, args: &[Value]) -> AsResult<Value> {
+        if let Value::Str(s) = v
+            && let Some(r) = self.string_method(s, name, args)
+        {
+            return r;
+        }
         if let Value::Object(r) = v
             && let Some(c) = self.objs[r.0 as usize].class
             && let Some(f) = self.method_of(c, name)
@@ -1870,7 +1889,13 @@ impl Rt {
             return f(self, v.clone(), args);
         }
         let f = self.get_prop(v, name)?;
-        self.call_value(&f, v, args)
+        self.call_value(&f, v, args).map_err(|e| {
+            if e.0.contains("#1006") {
+                type_error(1006, &format!("{name} is not a function."))
+            } else {
+                e
+            }
+        })
     }
 
     fn call_value(&mut self, f: &Value, this: &Value, args: &[Value]) -> AsResult<Value> {
@@ -1903,6 +1928,9 @@ impl Rt {
         let Value::Object(ObjRef(o)) = *this else {
             return Ok(Value::Undefined);
         };
+        if let Some(r) = self.lang_builtin(name, o, args) {
+            return r;
+        }
         if matches!(self.objs[o as usize].kind, Kind::Array(_)) {
             return self.array_builtin(name, o, args);
         }

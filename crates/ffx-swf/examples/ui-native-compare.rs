@@ -31,6 +31,9 @@ enum Step {
     /// `OnPlay(0, tip)`, `IggyPlayerGotoFrameRS(0, 0)`, ticks until 2
     /// after `Hide` (`TipSystem::PlayTip`).
     Tip(&'static str),
+    /// Ticks until both players have called this external function (at
+    /// most the count given).
+    UntilCall(&'static str, usize),
 }
 
 const TIP_MOVIES: &[&str] = &["box.swf", "box_kr.swf", "box_ch.swf"];
@@ -78,6 +81,9 @@ const SPEED: &[Step] = &[
 ];
 /// 70 frames and a `stop`: past the end twice over.
 const CHOCOBO: &[Step] = &[Step::Tick(160)];
+/// The title screen: created at boot (`PhyreScene_beginRenderOpeningScreen`),
+/// ticked until it calls `Finish` (pc-ui.md, "The 19 movies"); no input.
+const OPENING: &[Step] = &[Step::UntilCall("Finish", 3000), Step::Tick(2)];
 const MAX_TICKS: usize = 400;
 
 fn native_value(v: &Value) -> String {
@@ -284,6 +290,10 @@ struct Run {
 struct Pair<'a> {
     rt: Rt,
     st: Stage,
+    /// Ruffle's live-answered calls (`Answers::live` does not record them).
+    live: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    /// Every call either side made, `n:` or `r:` and the name.
+    seen: Vec<String>,
     out: Run,
     name: &'a str,
 }
@@ -312,6 +322,12 @@ impl Pair<'_> {
                 format!("{}({})", c.name, args.join(","))
             })
             .collect();
+        let b: Vec<String> = std::mem::take(&mut *self.live.borrow_mut())
+            .into_iter()
+            .chain(b)
+            .collect();
+        self.seen.extend(a.iter().map(|c| format!("n:{c}")));
+        self.seen.extend(b.iter().map(|c| format!("r:{c}")));
         let t = self.out.ticks;
         if a.iter().any(|c| c.starts_with("Hide(")) && self.out.hide.0.is_none() {
             self.out.hide.0 = Some(t);
@@ -358,6 +374,24 @@ impl Pair<'_> {
                     .collect();
                 self.call(f, &n, r)?;
             }
+            Step::UntilCall(f, max) => {
+                let done = |s: &Vec<String>| {
+                    ['n', 'r']
+                        .iter()
+                        .all(|p| s.iter().any(|c| c.starts_with(&format!("{p}:{f}("))))
+                };
+                for _ in 0..max {
+                    if done(&self.seen) {
+                        break;
+                    }
+                    self.tick();
+                }
+                if !done(&self.seen) {
+                    self.out
+                        .diffs
+                        .push(format!("no {f} from both after {max} ticks"));
+                }
+            }
             Step::Tip(tip) => {
                 self.call(
                     "OnPlay",
@@ -390,16 +424,38 @@ fn run(gpu: &Gpu, font: Option<&GameFont>, swf: &[u8], name: &str, steps: &[Step
         gpu,
         swf,
         &format!("file:///{name}"),
-        (1280, 720),
+        if name == "openingscreen.swf" {
+            (1920, 1080)
+        } else {
+            (1280, 720)
+        },
         font,
         &Render::default(),
     )?;
+    let live = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = live.clone();
+    st.answers.borrow_mut().live = Some(Box::new(move |n: &str, args: &[RValue]| {
+        let a: Vec<String> = args.iter().map(ruffle_value).collect();
+        log.borrow_mut().push(format!("{n}({})", a.join(",")));
+        match answer(n, &args.iter().map(ruffle_value).collect::<Vec<_>>()) {
+            Some(s) => RValue::String(s),
+            None => RValue::Undefined,
+        }
+    }));
     let mut p = Pair {
         rt: Rt::new(def),
         st,
+        live,
+        seen: Vec::new(),
         out: Run::default(),
         name,
     };
+    p.rt.answer = Some(Box::new(|n: &str, args: &[Value]| {
+        match answer(n, &args.iter().map(native_value).collect::<Vec<_>>()) {
+            Some(s) => Value::str(&s),
+            None => Value::Undefined,
+        }
+    }));
     p.rt.tick();
     p.st.tick();
     p.check("init");
@@ -429,6 +485,7 @@ fn main() -> Result<()> {
         plays.push((name, "OnEnable/OnDisable".into(), SPEED.to_vec()));
     }
     plays.push(("chocobo.swf", "autosave".into(), CHOCOBO.to_vec()));
+    plays.push(("openingscreen.swf", "until Finish".into(), OPENING.to_vec()));
     let mut total = 0;
     for (name, what, steps) in &plays {
         let (_, swf) = movies.iter().find(|(n, _)| n == name).context("movie")?;
@@ -465,4 +522,16 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// The game's answers to a movie's external calls, as `ffx-iggydump`'s
+/// (`IggyPlayer_resultLanguageSuffix_006e9510` for the suffix; `getLocByStr`
+/// returns its key, English): `None` is `undefined`. Arguments come as the
+/// comparison prints them (strings quoted).
+fn answer(name: &str, args: &[String]) -> Option<String> {
+    match name {
+        "getFontBitmapSuffix" => Some("_s".to_owned()),
+        "getLocByStr" => args.first().map(|a| a.trim_matches('"').to_owned()),
+        _ => None,
+    }
 }

@@ -190,7 +190,11 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
                 usize::MAX,
             )?;
             methods += 1;
-            let _ = write!(scripts, "m{}, ", s.init_method.0);
+            let names: String = s.traits.iter().fold(String::new(), |mut a, tr| {
+                let _ = write!(a, "{:?}, ", t.bare(tr.name));
+                a
+            });
+            let _ = write!(scripts, "(m{}, &[{names}]), ", s.init_method.0);
         }
         // `newfunction` bodies (closures), and the ones they name in turn
         loop {
