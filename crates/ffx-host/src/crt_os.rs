@@ -71,7 +71,7 @@ pub const NO_DLL: &[(&str, &str, Conv, usize, ImportFn)] = &[
     (CRT, "strerror", Conv::Cdecl, 1, strerror),
     (CRT, "clock", Conv::Cdecl, 0, clock),
     (CRT, "_gmtime64", Conv::Cdecl, 1, gmtime64),
-    (CRT, "_localtime64", Conv::Cdecl, 1, gmtime64),
+    (CRT, "_localtime64", Conv::Cdecl, 1, localtime64),
     (CRT, "_mktime64", Conv::Cdecl, 1, mktime64),
     (CRT, "_difftime64", Conv::Cdecl, 4, difftime64),
     (CRT, "strftime", Conv::Cdecl, 4, strftime),
@@ -295,10 +295,56 @@ fn write_tm(e: &Exec, at: u32, fields: &[i64; 9]) {
     }
 }
 
-/// `_gmtime64(t)` / `_localtime64(t)` (the run's local time is UTC): the
-/// thread's `tm`, or NULL (`EINVAL`) for a negative time or one past
-/// 3000.
+/// The host zone's offset from UTC at UTC time `t` in seconds (east
+/// positive) and whether it is daylight time, as Windows' CRT gets them
+/// (`tz`: a zone record, `None` the host's active zone).
+pub(crate) fn local_offset(t: i64, tz: Option<&[u8; 172]>) -> (i64, bool) {
+    let f = tm_fields(t);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // calendar fields
+    let utc = [
+        (f[5] + 1900) as u16,
+        (f[4] + 1) as u16,
+        f[6] as u16,
+        f[3] as u16,
+        f[2] as u16,
+        f[1] as u16,
+        f[0] as u16,
+        0,
+    ];
+    let l = crate::stand_ins::local_from_utc(tz, utc);
+    let days = days_from_civil(i64::from(l[0]), i64::from(l[1]) - 1, i64::from(l[3]));
+    let local = days * 86_400 + i64::from(l[4]) * 3600 + i64::from(l[5]) * 60 + i64::from(l[6]);
+    let off = local - t;
+    let zone = tz
+        .copied()
+        .unwrap_or_else(|| crate::stand_ins::host_time_zone().0);
+    let bias = |at: usize| {
+        i64::from(i32::from_le_bytes([
+            zone[at],
+            zone[at + 1],
+            zone[at + 2],
+            zone[at + 3],
+        ]))
+    };
+    let std_off = -(bias(0) + bias(84)) * 60;
+    (
+        off,
+        off != std_off && zone[152..168].iter().any(|b| *b != 0),
+    )
+}
+
+/// `_gmtime64(t)`: the thread's `tm` of UTC, or NULL (`EINVAL`) for a
+/// negative time or one past 3000.
 fn gmtime64(e: &mut Exec, args: &Args) -> Ret {
+    tm64(e, args, false)
+}
+
+/// `_localtime64(t)`: as `_gmtime64` in the host's time zone.
+fn localtime64(e: &mut Exec, args: &Args) -> Ret {
+    tm64(e, args, true)
+}
+
+fn tm64(e: &mut Exec, args: &Args, local: bool) -> Ret {
     let p = a(args, 0);
     if p == 0 {
         set_errno(e, EINVAL);
@@ -313,11 +359,17 @@ fn gmtime64(e: &mut Exec, args: &Args) -> Ret {
         e.crt.tm_at = e.alloc(36);
     }
     let at = e.crt.tm_at;
-    write_tm(e, at, &tm_fields(t));
+    let mut f = tm_fields(t);
+    if local {
+        let (off, dst) = local_offset(t, None);
+        f = tm_fields(t + off);
+        f[8] = i64::from(dst);
+    }
+    write_tm(e, at, &f);
     Ret::eax(at)
 }
 
-/// `_mktime64(tm)`: the time of the local (= UTC) fields, normalized;
+/// `_mktime64(tm)`: the time of the local (host zone) fields, normalized;
 /// the fields rewritten normalized with `wday`/`yday`; -1 outside the
 /// range.
 fn mktime64(e: &mut Exec, args: &Args) -> Ret {
@@ -336,11 +388,16 @@ fn mktime64(e: &mut Exec, args: &Args) -> Ret {
     let y = 1900 + year + mon.div_euclid(12);
     let m = mon.rem_euclid(12);
     let days = days_from_civil(y, m, 1) + mday - 1;
-    let t = days * 86_400 + hour * 3600 + min * 60 + sec;
+    let lt = days * 86_400 + hour * 3600 + min * 60 + sec;
+    let t = lt - local_offset(lt, None).0;
+    let t = lt - local_offset(t, None).0;
     if !(0..=MAX_TIME).contains(&t) {
         return Ret::u64(u64::MAX);
     }
-    write_tm(e, p, &tm_fields(t));
+    let (off, dst) = local_offset(t, None);
+    let mut nf = tm_fields(t + off);
+    nf[8] = i64::from(dst);
+    write_tm(e, p, &nf);
     Ret::u64(t.cast_unsigned())
 }
 
@@ -487,4 +544,22 @@ fn beginthreadex(e: &mut Exec, args: &Args) -> Ret {
         e.mem().write(a(args, 5), id);
     }
     Ret::eax(handle)
+}
+
+#[cfg(test)]
+mod tz_tests {
+    use super::local_offset;
+
+    #[test]
+    fn utc_minus_five_zone_offsets_localtime_back() {
+        // Bias = 300 minutes (UTC-5), no daylight rule
+        let mut tz = [0u8; 172];
+        tz[..4].copy_from_slice(&300i32.to_le_bytes());
+        // 2026-12-08 04:02:03 UTC
+        let t = 1_796_702_523;
+        #[cfg(windows)]
+        assert_eq!(local_offset(t, Some(&tz)), (-5 * 3600, false));
+        #[cfg(not(windows))]
+        assert_eq!(local_offset(t, Some(&tz)).0, 0);
+    }
 }

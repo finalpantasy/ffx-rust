@@ -262,7 +262,7 @@ mod host_tz {
 
 /// The host's time zone record and its id (0 unknown, 1 standard, 2
 /// daylight); UTC with no daylight time off Windows.
-fn host_time_zone() -> ([u8; 172], u32) {
+pub(crate) fn host_time_zone() -> ([u8; 172], u32) {
     let mut tzi = [0u8; 172];
     #[cfg(windows)]
     // SAFETY: `tzi` is the 172 bytes the call writes.
@@ -274,7 +274,7 @@ fn host_time_zone() -> ([u8; 172], u32) {
 
 /// The local time of a UTC `SYSTEMTIME` in `tz` (the host's active zone
 /// for `None`), as Windows computes it; unchanged if the call fails.
-fn local_from_utc(tz: Option<&[u8; 172]>, utc: [u16; 8]) -> [u16; 8] {
+pub(crate) fn local_from_utc(tz: Option<&[u8; 172]>, utc: [u16; 8]) -> [u16; 8] {
     #[cfg(windows)]
     {
         let mut local = utc;
@@ -325,7 +325,10 @@ mod tz_tests {
         tz[..4].copy_from_slice(&300i32.to_le_bytes());
         // 2026-12-08 04:02:03 UTC -> 2026-12-07 23:02:03
         let utc = [2026, 12, 2, 8, 4, 2, 3, 0];
-        assert_eq!(local_from_utc(Some(&tz), utc), [2026, 12, 1, 7, 23, 2, 3, 0]);
+        assert_eq!(
+            local_from_utc(Some(&tz), utc),
+            [2026, 12, 1, 7, 23, 2, 3, 0]
+        );
         // zero bias: unchanged
         assert_eq!(local_from_utc(Some(&[0u8; 172]), utc), utc);
     }
