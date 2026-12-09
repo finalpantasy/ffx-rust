@@ -143,6 +143,7 @@ type StrokeFn = unsafe extern "C" fn(W, W, W, W, f32, W, W, W, W) -> W;
 type TriFn = unsafe extern "C" fn(W, W, W, W, W, W, W, W, f32) -> W;
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 unsafe extern "C" fn hook_stroke(
     player: W,
     player2: W,
@@ -200,8 +201,28 @@ unsafe extern "C" fn hook_stroke(
         ty: t[1],
     };
     let port = ffx_iggy_draw::stroke::aa_mesh(&mat, p5, aa_width, &polys, flip != 0);
+    let mut mine_json = String::new();
     let verdict = match port {
         Ok(segs) => {
+            mine_json = segs
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{{\"v\":[{}],\"i\":[{}]}}",
+                        s.vertices
+                            .iter()
+                            .map(StrokeVertex::json)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        s.indices
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
             let mine: Vec<(Vec<u8>, Vec<u8>)> = segs
                 .iter()
                 .map(|s| (s.vertex_bytes(), s.index_bytes()))
@@ -229,7 +250,7 @@ unsafe extern "C" fn hook_stroke(
         }
     };
     line(format!(
-        "{{\"f\":\"stroke\",\"m\":[{}],\"t\":[{}],\"p5\":{p5:?},\"tol\":{tol:?},\"p8\":{p8},\"flip\":{flip},\"polys\":[{}],\"out\":[{}],\"port\":{verdict:?}}}",
+        "{{\"f\":\"stroke\",\"m\":[{}],\"t\":[{}],\"p5\":{p5:?},\"tol\":{tol:?},\"p8\":{p8},\"flip\":{flip},\"polys\":[{}],\"out\":[{}],\"port\":{verdict:?},\"mine\":[{mine_json}]}}",
         fl(&m),
         fl(&t),
         polys

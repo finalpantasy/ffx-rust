@@ -265,25 +265,48 @@ Settled by the capture (box.swf, shape 3, the tip background):
   `0x100488d0` drops a point when the fill style word is 0 or the point
   repeats. Both ported (`ffx_iggy_draw::flatten`), not yet oracle-checked.
 
-Ported (`stroke::aa_mesh`): closed polylines whose corners are all convex
-right angles between axis-aligned edges. **Shape 3 matches byte for
-byte** (vertices and indices), as do the two other such outlines: `stroke
-3/45 match` in each of box, box_kr, box_ch. Details: `DAT_100c8068` is
-1.35 (AA band width in px, `.data`), so half-width 0.675 and offset scale
-`32 / 0.675`. Offset points come from `0x1004e750` (`f = (1 / sqrt(dy^2 +
-dx^2)) * hw`, `n = (-(dy f), f dx)`, points `p - n` (outside, AA 8) and
-`p + n` (fill side, AA 24)); the `31`s are `(int)(((p + n) - p) * scale)`
-where `p` near y = 763 loses the low bits of `n` in `f32`. Per joined
-corner: inner miter, outer of the outgoing edge, outer of the incoming
-edge; triangle `(outer_out, outer_in, inner)`, then the quad of the edge
-before it. The start corner is not joined (4 vertices) and its two edges
-come last.
+Ported (`stroke::aa_mesh`): the whole AA mesh for closed polylines with
+the default join. **Every stroke call of box, box_kr and box_ch matches
+byte for byte** (vertices and indices): `stroke 45/45 match` in each.
+What it takes, from the machine code:
 
-Remaining per movie: 31 stroke calls have diagonal edges (curves and
-slanted outlines; join branches of `0x100516d0` beyond the right-angle
-case, with `0x10054d20` choosing the join from byte `+0x49` of the
-style), 11 have a collinear or concave corner (the other side of the
-same branches). The triangulator is not ported.
+- `DAT_100c8068` is 1.35 (AA band width in px, `.data`): half-width
+  `hw = (1.35 / p5) * 0.5`, offset scale `32 / hw`.
+- `0x1004e750` (edge normal) is **x87 code**: `f = hw * (1 / sqrt(dx^2 +
+  dy^2))` in double precision (Win32's default precision control), only
+  `n = (-(dy f), dx f)` rounded to `f32`; then `p - n` (outside, AA 8) and
+  `p + n` (fill side, AA 24) in SSE `f32`. Doing it in `f32` leaves one
+  offset in box.swf off by one.
+- Offsets are `(int)((q - p) * scale)` clamped to int16 (`cvttss2si`):
+  truncation. The `31`s come from `p` near y = 763 losing low bits of `n`.
+- Style bytes (built on the stroker's stack): `+0x4a` = 1 (bevel join),
+  `+0x49` = 0, `+0x4b` = 8. The miter-join (`+0x4a` = 2, with the limit at
+  state `+0x80`) and round paths of `0x100516d0` are not used here.
+- Per joined corner (`0x100516d0`): the side test
+  `out.x * in.y <= out.y * in.x`; on the fill side the two `p + n` offset
+  lines are intersected, else the two `p - n` lines (`0x1004e880`). A
+  miter gives three vertices (miter, then the other side's outgoing and
+  incoming points) and the corner triangle (`b+1, b+2, b` on the fill
+  side, `b, b+1, b+2` on the other); no intersection gives two vertices at
+  the midpoints `(a + b) * 0.5` (outside first) and no triangle. Then the
+  quad of the edge into the corner: `(A.out_out, B.fill_in, A.fill_out)`,
+  `(A.out_out, B.out_in, B.fill_in)`. The start point is not joined (4
+  vertices) and its two edges come last. All polylines of a call share one
+  output node (indices continue).
+- `0x1004e880` (line intersection), read from the disassembly (Ghidra's
+  decompile of it is wrong): no result when `dot > 0` and `dot^2 >=
+  |d1|^2 |d2|^2 * 0.999694023409` (x87; `0x100b42f0`), when the cross
+  product is 0, or when the two start points are within 0.125 px (times
+  `p5`) on both axes; else `t`, `u` along each line and, if `t > -1`, the
+  point `a + d1 t`; else if `u < 1`, `b + d2 u`; else `b + 0.999 d2` when
+  `|d2| <= |d1|`, `a - 0.999 d1` otherwise.
+
+Not ported: the miter and round joins, caps and open paths (unused by
+box*), `0x1004fd60` (the intersection variant used when a neighbouring
+segment is a curve record; not hit by box*), the node split when the
+vertex buffer fills (`0x1004e680`; one node suffices for box*), and the
+triangulator (`0x10048170`), whose calls are recorded only.
+
 
 ## Port plan (box*.swf first)
 
