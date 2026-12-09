@@ -38,7 +38,7 @@ pub struct Polyline {
     pub extra: u32,
 }
 
-/// GDraw vertex format 1: `float2` position and `int16x4` (AA level,
+/// `GDraw` vertex format 1: `float2` position and `int16x4` (AA level,
 /// offset x, offset y, pad).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StrokeVertex {

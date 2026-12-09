@@ -158,6 +158,8 @@ unsafe extern "C" fn hook_stroke(
     let m = unsafe { f32s(m2, 4) };
     let t = unsafe { f32s(tr, 2) };
     let tol = unsafe { *((player as usize + 0x192c) as *const f32) };
+    // DAT_100c8068, the AA band width (.data), read live.
+    let aa_width = unsafe { *((ORIG.lock().unwrap()[0] - STROKE + 0x100c_8068) as *const f32) };
     let polys = unsafe { polylines(lines, n) };
     let r = unsafe { f(player, player2, m2, tr, p5, lines, n, p8, flip) };
     // Output: a list of nodes: word 0 next, 2 indices (u16), 3 vertices
@@ -197,7 +199,7 @@ unsafe extern "C" fn hook_stroke(
         tx: t[0],
         ty: t[1],
     };
-    let port = ffx_iggy_draw::stroke::aa_mesh(&mat, p5, tol, &polys, flip != 0);
+    let port = ffx_iggy_draw::stroke::aa_mesh(&mat, p5, aa_width, &polys, flip != 0);
     let verdict = match port {
         Ok(segs) => {
             let mine: Vec<(Vec<u8>, Vec<u8>)> = segs

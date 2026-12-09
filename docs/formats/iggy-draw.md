@@ -265,10 +265,25 @@ Settled by the capture (box.swf, shape 3, the tip background):
   `0x100488d0` drops a point when the fill style word is 0 or the point
   repeats. Both ported (`ffx_iggy_draw::flatten`), not yet oracle-checked.
 
-Not ported: the stroker's join state machine (`0x10054ac0` point adder ->
-`0x100516d0`, 2,064 decompiled lines, writes AA level and offsets;
-`0x10056130` close, with `0x10054d20`, `0x1004e750` the per-edge normal)
-and the triangulator. All 45 stroke calls per box* movie mismatch there.
+Ported (`stroke::aa_mesh`): closed polylines whose corners are all convex
+right angles between axis-aligned edges. **Shape 3 matches byte for
+byte** (vertices and indices), as do the two other such outlines: `stroke
+3/45 match` in each of box, box_kr, box_ch. Details: `DAT_100c8068` is
+1.35 (AA band width in px, `.data`), so half-width 0.675 and offset scale
+`32 / 0.675`. Offset points come from `0x1004e750` (`f = (1 / sqrt(dy^2 +
+dx^2)) * hw`, `n = (-(dy f), f dx)`, points `p - n` (outside, AA 8) and
+`p + n` (fill side, AA 24)); the `31`s are `(int)(((p + n) - p) * scale)`
+where `p` near y = 763 loses the low bits of `n` in `f32`. Per joined
+corner: inner miter, outer of the outgoing edge, outer of the incoming
+edge; triangle `(outer_out, outer_in, inner)`, then the quad of the edge
+before it. The start corner is not joined (4 vertices) and its two edges
+come last.
+
+Remaining per movie: 31 stroke calls have diagonal edges (curves and
+slanted outlines; join branches of `0x100516d0` beyond the right-angle
+case, with `0x10054d20` choosing the join from byte `+0x49` of the
+style), 11 have a collinear or concave corner (the other side of the
+same branches). The triangulator is not ported.
 
 ## Port plan (box*.swf first)
 
