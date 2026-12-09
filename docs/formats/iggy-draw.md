@@ -1,6 +1,6 @@
 # Iggy's player-side drawing (`iggy_w32.dll`)
 
-Status: first pass (2026-12-09). Stages are located and named with
+Status: first pass (2026-12-09), plus ground truth from `ffx-iggydump`. Stages are located and named with
 evidence; the triangulator and the fringe writer are not yet read, and the
 worked example against a recorded vertex buffer is not done (see
 "Worked example"). Names: `symbols/iggy_w32.sym`.
@@ -119,23 +119,119 @@ Whether FFX.exe calls `IggyPlayerSetAntialiasing`: check the Iggy call
 log (`crates/ffx-hook/src/iggy_log.rs` wraps the imports); if not, level
 10 applies.
 
+## Ground truth: `ffx-iggydump`
+
+`crates/ffx-iggydump` loads the game's own `iggy_w32.dll` (from
+`FFX_GAME_DIR`, never copied), hands it a GDraw table of recording stubs
+and plays `box.swf`, `box_kr.swf` and `box_ch.swf` the way the game does:
+`IggyInit` with an allocator block (as `Iggy_init_00a3e6d0`), warning and
+trace callbacks, `IggySetGDraw`, the AS3 callback (answers
+`getFontBitmapSuffix` with `_s` / `_kr` / `_ch` and `getLocByStr` with its
+argument), `IggyPlayerCreateFromMemory`, `InitializeAndTickRS`, `Play`,
+`Properties`, `SetDisplaySize(1280, 720)`, `OnPlay(0, text)`,
+`GotoFrameRS(0, 0)`, then per frame `SetDisplaySize`, `ReadyToTick`
+(logged), one `TickRS`, `IggyPlayerDraw`.
+
+The table is `FFX.exe`'s: the 35 slots `gdraw_createContext_00a35780`
+stores at `0x01a85828` (slot 12 `MakeVertexBufferBegin` is the `+0x30`
+above; slots 28 and 29, the mask callbacks, are null there and here),
+argument counts from each function's `ret n`; `GetInfo` answers as
+`0x00a39900` (8 stencil bits, max id `0x1ffe`, max texture `0x2000`).
+
+```text
+# i686 only (cmd, after vcvarsall x86; no unicorn, no bindgen):
+cargo build --release --target i686-pc-windows-msvc -p ffx-iggydump
+set FFX_GAME_DIR=<game dir>
+ffx-iggydump [<out dir, default iggydump-out>] [<frames, 60>] [<text, "Turbo x2">]
+ffx-iggydump shapes <movie> [<shape id>] [<tolerance>]   # the SWF's edges (swf crate), flattened by Iggy's rule
+```
+
+Output (git-ignored `iggydump-out/`, game data: never commit):
+`<movie>/setup.jsonl`, `frameNNN.jsonl` (one JSON object per GDraw call;
+`MakeVertexBufferEnd` with every vertex and index, `DrawIndexedTriangles`
+with the primitive words, the render state's first 0x80 bytes and the
+vertices it draws), raw `vbN.vtx` / `vbN.idx`, `texN_WxH_fF.raw`, and
+`summary.txt`. `IGGYDUMP_TRACE=1` echoes each call to stderr; a crash
+prints its address. Summary for `box.swf` (all three movies alike):
+
+```text
+box.swf frame 0: 0 draws, 0 vertex buffers made, 0 textures made, 0 texture updates, 0 buffers live
+box.swf frame 1: 47 draws, 45 vertex buffers made, 2 textures made, 0 texture updates, 45 buffers live
+box.swf frame 59: 48 draws, 0 vertex buffers made, 0 textures made, 0 texture updates, 46 buffers live
+```
+
+Shapes are tessellated once (frame 1) and the buffers reused; the two
+textures are the AA ramp's companions (a 64x1 gradient ramp for shape 3's
+linear gradient). Calls per draw: `GetInfo`, `SetViewSizeAndWorldScale(1280,
+720, 1, 1)`, `RenderingBegin` (twice, nested), `RenderTileBegin(0, 0, 1280,
+720, pad 0)`, the draws, `RenderTileEnd`, `RenderingEnd` twice.
+`SetAntialiasTexture(2, [0, 0xffffffff])` once at player creation.
+
 ## Worked example
 
-**Not done.** No recording with `gdrawVertexBuffer` lines exists on this
-machine (searched `A:/dev/ffx-rust-claude` and `~/ffx-work` for `*.iggy`,
-`*.jsonl`, `*.log`), and `tools/swf-pilot/record.sh` is written for the
-Linux harness (`~/steam-games`, `timeout`, WSL paths). Two ways to get
-ground truth, cheapest first:
+**Shape 3, the tip's background** (SWF edges, `shapes box.swf 3`): two
+closed rectangles; the inner one (1.2..205.2 x 3.55..151.55) has fill 1 on
+both sides, so it is no fill boundary; the outer one, `move 206.15 155,
+L 0 155, L 0 0, L 206.15 0, L 206.15 155`, with fill 1 inside. Dumped
+`vb1` (17 vertices, 39 indices, begin format 5, drawn as primitive
+format 1):
 
-1. A throwaway i686 Rust program that `LoadLibrary`s `iggy_w32.dll`,
-   installs a stub GDraw table whose `MakeVertexBuffer_Begin/End` copy out
-   the bytes, opens `box.swf` from memory and draws one frame. No game,
-   exact output of the original code, any scale.
-2. `FFX_SWF_PILOT_RUST=1 tools/swf-pilot/record.sh` on the harness
-   machine: the first 64 vertex buffers of a real run.
+- **Positions are in shape space**, pixels (twips / 20) as `f32`, not
+  screen: the four interior vertices (AA 32, offset 0) are exactly the
+  SWF corners `(206.15, 155) (206.15, 0) (0, 0) (0, 155)`. Match.
+- **Fringe**: 13 vertices, all before the interior ones. Each corner gets
+  outer copies (AA 8, offset `+/-32` = half a pixel in the shader's `/64`)
+  along each adjacent edge's normal (two per corner) and one inner copy
+  (AA 24) with the diagonal miter offset (`(32, 32)` at `(0, 0)`), except
+  the path's start/close corner `(206.15, 155)`, which gets two inner
+  copies, `(-32, 0)` and `(0, -31)`: the outline is not joined where it
+  closes.
+- **The fringe goes through the matrix and back**: fringe positions read
+  `155.00002` where the interior has `155`, and two offsets are 31, not
+  32: the stroker works in screen space (`gr_strokepath_build_10058bb0`)
+  and maps back through the inverse 2x2, so the port must do the same
+  arithmetic in `f32` to match bit for bit.
+- **Triangle order**: indices `1,2,0 4,5,3 1,3,0 1,5,3 7,8,6 4,6,3 4,8,6
+  7,10,6 7,9,10 11,0,12 11,2,0` (11 fringe triangles, corner by corner),
+  then the interior `14,13,16 14,16,15` (two triangles, last).
 
-Then compare one `box.swf` shape: its SWF edges, the polyline predicted
-by the rule in step 4 at the logged scale, and the logged positions.
+**Shape 10** (a curved fill, 0..37.55 x 0..38.1, 3 subpaths, 41
+quadratic and straight edges): `vb41`, 1,425 vertices, 451 interior (441
+distinct at 0.01 px). The SWF edges flattened by the rule in step 4
+(`shapes box.swf 10 <tol>`) give the same point set at `tol` between
+0.0285 and 0.0295 shape px (424 of 441 equal to 0.01; 17 more differ by
+0.01 only, rounding), so the shape was tessellated for a scale near 8.6
+(`0.25 / 8.6`). The interior vertex order walks the polylines (from
+`(34, 5)` with points spaced at uniform t, as the power-of-two
+subdivision predicts). **Divergence**: the 8 points of one curve,
+`Q 30.05 35.2 32 30` from `(23, 35)`, are predicted and absent from the
+buffer (the edge lies on another subpath's boundary or is dropped by the
+triangulator; not read).
+
+**Text**: no `UpdateTextureRect` in 60 frames: in this run the tip's
+glyphs are tessellated outlines (`vb42`..`vb48`, in em units, bounds about
+0..0.69 x -0.8..0), not the font cache. The game may differ (the
+bitmap-font suffix and caching calls the game makes elsewhere were not
+reproduced).
+
+**Settled by the dump**:
+
+- AA 8 / 24 / 32 vertices are written by Iggy into the vertex buffer (no
+  GDraw involvement); layout above.
+- Triangulation order: fringe triangles first, interior last; interior
+  vertices follow the polylines.
+- `MakeVertexBufferBegin`'s format argument is 5 for shapes while the
+  draw's primitive says 1; the primitive's words `+0x14..+0x1c` are not
+  uniforms (`0x11`, `1.7f`, `0x12` in a non-buffered draw).
+- `p5`: still open. `SetViewSizeAndWorldScale` passes scale 1, 1 here; the
+  effective `max(sx, sy) * p5` for shape 10 is about 8.6. The world
+  matrix is not in the render state's first 0x80 bytes as plain floats
+  (it is likely behind the pointers at `+0x28`, `+0x2c`).
+
+First port step: the fringe for a straight-edged fill (shape 3, `vb1`):
+outline offsets, corner copies and the triangle order above, checked bit
+for bit against `vb1.vtx` / `vb1.idx`; then flattening (step 4) against
+`vb41`'s interior points.
 
 ## Port plan (box*.swf first)
 

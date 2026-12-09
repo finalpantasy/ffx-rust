@@ -20,3 +20,5 @@ __pycache__/
 # the mods' .NET builds (mods/*/bin, obj)
 mods/**/bin/
 mods/**/obj/
+# ffx-iggydump output: GDraw call dumps of the game's own Iggy (game data).
+/iggydump-out/

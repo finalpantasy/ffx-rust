@@ -1,0 +1,16 @@
+[package]
+name = "ffx-iggydump"
+description = "Plays box.swf through the game's own iggy_w32.dll with a recording GDraw table (i686 Windows only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+ffx-vbf = { path = "../ffx-vbf" }
+swf = { git = "https://github.com/yutamago/ruffle", rev = "88ad6cf47337648eaac744fb38d87b066c50b27c" }
+
+[lints]
+workspace = true
