@@ -447,6 +447,101 @@ not the bitmap's character (`+0x3c`, type 4); line styles (strokes of
 SWF lines are drawn elsewhere).
 
 
+### Other movies (2026-12-09)
+
+`ffx-iggydump` now plays every movie the native translator plays, each
+driven as the game drives it (`MOVIES` in `dump.rs`; `IGGYDUMP_MOVIES=a,b`
+keeps names starting with those prefixes): `box*` `OnPlay(0, text)` then
+`GotoFrameRS(0, 0)`; `speed_2`, `speed_4` `OnEnable()`; the seven other
+icons (`invincible`, `enemy_0`, `enemy_1`, `autobattle`,
+`autobattle_disable`, `freecamera`, `time_stop`), `chocobo` and
+`openingscreen` created and ticked only (`getFontBitmapSuffix` answers
+`_s`, `getLocByStr` its argument). All at `SetDisplaySize(1280, 720)`;
+the game's 50x50 chocobo viewport is not reproduced. Tallies, 10 frames:
+
+```text
+box.swf port: stroke 46/46 match, triangulate 46/46 match, from-swf 46/46 match, buffer 46/46 match
+box_kr.swf, box_ch.swf: the same
+speed_2.swf port: triangulate 1/1 match, from-swf 1/1 match, buffer 1/1 match
+speed_4, invincible, enemy_0, enemy_1, autobattle, autobattle_disable, freecamera, time_stop: the same
+chocobo.swf port: stroke 66/66 match, triangulate 66/66 match, morph-built 12/12 match, from-swf 46/46 match, buffer 43/46 match
+openingscreen.swf port: stroke 1/1 match, triangulate 1/1 match, from-swf 0/1 match, buffer 0/1 match
+```
+
+Newly ported or settled:
+
+- **Bitmaps placed directly** (the icons): Iggy builds the shape
+  `M 0 0, L w 0, L w h, L 0 h, L 0 0` in pixels, fill 1 on side 1 (the
+  move too), one fill of type `0x41` (clipped, smoothed bitmap). It is an
+  axis-aligned bitmap rectangle, so the AA band is skipped
+  (`swfshape::bitmaps` builds it from `DefineBitsLossless` / JPEG sizes).
+- **A record without an AA band is written as bare `float2`** (8 bytes a
+  vertex) though `MakeVertexBufferBegin` still says format 5: the icon's
+  buffer is 32 bytes, `(0,0) (0,64) (64,64) (64,0)`, indices `1,0,3 1,3,2`
+  (`FillMesh::aa`).
+- **Indices restart at 0 with every fill record**: in a buffer with two
+  fill styles (chocobo shape 2) the second record's fringe indices start at
+  0, not after the first record's vertices; each record is its own draw
+  with its own vertex offset. `shape::buffer` and the dump's assembler
+  rebase per record (this was chocobo's 5 index mismatches).
+- **Morph shapes** (`swf_polygonalize_10048e60`, the nonzero 7th argument,
+  from `0x100496eb`; `shape::morph`). buildFills passes its argument 8 (the
+  ratio; -1 for a plain shape, clamped to 0 by the polygonalizer) and 9
+  (the end shape) as the polygonalizer's 6th and 7th. The end shape is a
+  run of arrays 0x28 bytes apart from `+0x10` (records, count), one per
+  subpath starting with its move. A start move takes record 0 of the
+  current array without advancing; every other record takes the next one
+  from index 1, moving to the next array (index 1) when the current one is
+  used up. Each point is `(end - start) * ratio + start` in SSE `f32`
+  (control points of curves too); kind and fills come from the start
+  record; the rest is the plain path. From the SWF: Iggy keeps a morph's
+  fills swapped (SWF fill 0 on side 1, as for glyphs), and where start and
+  end edges differ in kind the straight one becomes a curve with its
+  control at `(p0 + p1) * 0.5` in `f32` (`Q 33.375 69.725006 41.5 70.3`).
+  The dump checks each morph's start against Iggy's records and its end
+  arrays against Iggy's, bit for bit (`morph-built 12/12`).
+- **Morphs get no vertex buffer.** Their buildFills is not followed by
+  `MakeVertexBufferBegin/End`; they are drawn inline
+  (`DrawIndexedTriangles` with buffer 0; 6 such draws in chocobo frame 1).
+  The port's morph meshes are built but not yet compared with those inline
+  draws: next step. `buffer 43/46` is the capture-side assembler, which
+  still mixes the morph's stage calls into the next buffer.
+- **`+0x1d14`** is the matrix pointer when argument 10 is 0 (`neg; sbb;
+  not; and` at `0x10027b58`), not a culling switch; the cull path needs
+  `+0x1d0c` and `+0x1d10` too, still unset in every movie here.
+
+Not reached by these movies, so not ported: the culling path
+(`+0x1d0c..`), buildFills' alternative rectangle branch, miter and round
+joins, caps and open paths (every stroke call is the AA band of a closed
+fill). `openingscreen` reaches its first shape only at frame 9 of 10: the
+one buffer (vb375, shape 414, 17 vertices) is mixed in the check with a
+`float2` bitmap rectangle from an earlier buildFills whose buffer never
+came (`660 x 70`), the same queueing issue as the morphs; it needs a
+longer run and the inline-draw comparison.
+
+## Draw stream (first reading)
+
+What `DrawIndexedTriangles` receives (`frameNNN.jsonl`: `prim`, `rs`, the
+render state's first 0x80 bytes). Read so far, chocobo frame 1 (45 draws):
+
+- **Primitive** (8 words): vertices, indices (pointers for inline draws,
+  byte offsets into the buffer otherwise), vertex count, index count,
+  vertex format (1 AA shape, 0 `float2`), then 3 words that are not
+  uniforms.
+- **Render state** words `+0`..`+8`: a small id (0, 1, 2: likely the
+  texture or blend slot), a flag word (3, 4, 0x13), `0x301`; `+0x1c` a
+  texture handle when textured (the dump names them in `rs_tex`); `+0x30
+  .. +0x3c` four floats `1, 1, 1, 0.5` (the colour transform's multiply,
+  alpha 0.5 here), `+0x50 ..` the 2x3 world matrix as floats (`0.193,
+  -0, 0, -8.43; -0, 0.193, 0, -12.9` for a chocobo part).
+- Not yet decoded: blend mode, scissor and stencil (masks; GDraw slots 28
+  and 29 are null in FFX.exe's table, so masks go through the stencil
+  state in `rs`), the add part of the colour transform, the texgen matrix
+  of gradient and bitmap fills, and per-movie tables of these. Source for
+  the layout: GDraw's `gdraw_d3d1x_shared.inl` render state, already ported
+  in M4 (`docs/formats/pc-ui.md`, "How Iggy draws"); match the 0x80 bytes
+  against that struct next.
+
 ## Port plan (box*.swf first)
 
 Parity tests: these functions are in `iggy_w32.dll`, not `FFX.exe`, so

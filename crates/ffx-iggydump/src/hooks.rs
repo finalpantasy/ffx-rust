@@ -418,9 +418,10 @@ fn part(p: Part) {
 }
 
 /// Appends vertices and indices (rebased) to a buffer under assembly.
-fn append(bv: &mut Vec<u8>, bi: &mut Vec<u8>, verts: &[StrokeVertex], idx: &[u16]) {
+/// Indices are rebased on the vertices since `rec`, the record's start.
+fn append(bv: &mut Vec<u8>, bi: &mut Vec<u8>, verts: &[StrokeVertex], idx: &[u16], rec: usize) {
     #[allow(clippy::cast_possible_truncation)]
-    let base = (bv.len() / 16) as u16;
+    let base = ((bv.len() - rec) / 16) as u16;
     bv.extend(verts.iter().flat_map(StrokeVertex::to_bytes));
     bi.extend(idx.iter().flat_map(|i| i.wrapping_add(base).to_le_bytes()));
 }
@@ -430,13 +431,27 @@ fn append(bv: &mut Vec<u8>, bi: &mut Vec<u8>, verts: &[StrokeVertex], idx: &[u16
 /// before every interior.
 fn assemble(parts: &[Part], fringe_first: bool) -> (Vec<u8>, Vec<u8>) {
     let (mut bv, mut bi) = (Vec::new(), Vec::new());
+    // Indices restart at 0 with each fill record (its interior ends it).
+    let mut rec = 0;
     for pass in 0..2 {
         for p in parts {
             match p {
                 Part::Fringe(segs) if !fringe_first || pass == 0 => {
                     for s in segs {
-                        append(&mut bv, &mut bi, &s.vertices, &s.indices);
+                        append(&mut bv, &mut bi, &s.vertices, &s.indices, rec);
                     }
+                }
+                // A record without a fringe (no AA band): bare float2.
+                Part::Interior(v, i) if !fringe_first && bv.len() == rec => {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let base = ((bv.len() - rec) / 8) as u16;
+                    bv.extend(
+                        v.iter()
+                            .flat_map(|p| [p[0].to_le_bytes(), p[1].to_le_bytes()])
+                            .flatten(),
+                    );
+                    bi.extend(i.iter().flat_map(|k| k.wrapping_add(base).to_le_bytes()));
+                    rec = bv.len();
                 }
                 Part::Interior(v, i) if !fringe_first || pass == 1 => {
                     let verts: Vec<StrokeVertex> = v
@@ -448,7 +463,10 @@ fn assemble(parts: &[Part], fringe_first: bool) -> (Vec<u8>, Vec<u8>) {
                             ..StrokeVertex::default()
                         })
                         .collect();
-                    append(&mut bv, &mut bi, &verts, i);
+                    append(&mut bv, &mut bi, &verts, i, rec);
+                    if !fringe_first {
+                        rec = bv.len();
+                    }
                 }
                 _ => {}
             }
@@ -508,6 +526,8 @@ pub fn compare_buffer(vb: u32, vtx: &[u8], idx: &[u8]) -> Option<bool> {
 
 /// The current movie's shapes and glyphs as edge lists (`set_movie`).
 static MOVIE: Mutex<Vec<(String, ffx_iggy_draw::shape::Shape)>> = Mutex::new(Vec::new());
+/// The current movie's morph shapes (start, end arrays).
+static MORPHS: Mutex<Vec<crate::swfshape::Morph>> = Mutex::new(Vec::new());
 /// The port's buffers built from the SWF for the buildFills calls since the
 /// last `MakeVertexBufferEnd` (`Err` with the reason when one failed).
 static FROM_SWF: Mutex<Vec<Result<Vec<ffx_iggy_draw::shape::FillMesh>, String>>> =
@@ -516,7 +536,10 @@ static FROM_SWF: Mutex<Vec<Result<Vec<ffx_iggy_draw::shape::FillMesh>, String>>>
 /// Parses the movie about to play: its shapes and glyphs are what the
 /// end-to-end check builds the buffers from.
 pub fn set_movie(data: &[u8]) {
-    *MOVIE.lock().unwrap() = crate::swfshape::candidates(data);
+    let mut c = crate::swfshape::candidates(data);
+    c.extend(crate::swfshape::bitmaps(data));
+    *MOVIE.lock().unwrap() = c;
+    *MORPHS.lock().unwrap() = crate::swfshape::morphs(data);
 }
 
 type FillsFn = unsafe extern "C" fn(W, W, W, W, f32, f32, f32, f32, W, W, W) -> W;
@@ -605,14 +628,19 @@ unsafe extern "C" fn hook_build_fills(
         aa_width,
     };
     // The SWF shape whose records Iggy built this from.
-    let movie = MOVIE.lock().unwrap();
+    let mut movie = MOVIE.lock().unwrap();
     let found: Option<(String, Shape)> = movie
         .iter()
         .find(|(_, s)| crate::swfshape::same_edges(&s.edges, &cap.edges))
         .cloned();
     let mut note = String::new();
-    let res = if p9 != 0 || cull[0] != 0 {
+    let res = if cull[0] != 0 {
         Err(format!("path not ported: p9 {p9} p10 {p10} cull {cull:?}"))
+    } else if p9 != 0 {
+        drop(movie);
+        let r = unsafe { morph_from_swf(&cap, p9, p8, &params, &mut note) };
+        movie = MOVIE.lock().unwrap();
+        r
     } else if let Some((label, s)) = &found {
         note.clone_from(label);
         if s.fill_types != cap.fill_types {
@@ -654,7 +682,7 @@ unsafe extern "C" fn hook_build_fills(
         })
     };
     drop(movie);
-    if found.is_none() || res.is_err() {
+    if (found.is_none() && p9 == 0) || res.is_err() {
         use ffx_iggy_draw::shape::EdgeKind;
         let recs: Vec<String> = cap
             .edges
@@ -681,7 +709,13 @@ unsafe extern "C" fn hook_build_fills(
         cap.edges.len(),
         res.as_ref().err().cloned().unwrap_or_default()
     ));
-    FROM_SWF.lock().unwrap().push(res);
+    if p9 == 0 {
+        FROM_SWF.lock().unwrap().push(res);
+    } else {
+        // A morph gets no MakeVertexBuffer: its mesh is not in the next
+        // buffer (chocobo.swf), so it is tallied apart, not compared yet.
+        tally("morph-built", res.is_ok());
+    }
     r
 }
 
@@ -730,4 +764,126 @@ fn compare_from_swf(vb: u32, vtx: &[u8], idx: &[u8]) {
     line(format!(
         "{{\"f\":\"from-swf\",\"vb\":{vb},\"port\":{verdict:?}}}"
     ));
+}
+
+/// Iggy's end shape for a morph (buildFills argument 9): arrays 0x28 bytes
+/// apart from `+0x10` (records, count), read as far as the start records
+/// walk them (`ffx_iggy_draw::shape::morph`).
+unsafe fn iggy_morph_end(
+    p9: W,
+    start: &ffx_iggy_draw::shape::Shape,
+) -> Vec<Vec<ffx_iggy_draw::shape::Edge>> {
+    use ffx_iggy_draw::shape::{Edge, EdgeKind};
+    let read = |k: usize| -> Vec<Edge> {
+        let w =
+            unsafe { std::slice::from_raw_parts((p9 as usize + 0x10 + k * 0x28) as *const W, 2) };
+        (0..w[1] as usize)
+            .map(|i| {
+                let r = unsafe { bytes(w[0] + (i * 0x18) as W, 0x18) };
+                let f = |o: usize| f32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]]);
+                let h = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+                Edge {
+                    kind: match r[0x10] {
+                        2 => EdgeKind::Line,
+                        3 => EdgeKind::Curve,
+                        _ => EdgeKind::Move,
+                    },
+                    x: f(0),
+                    y: f(4),
+                    cx: f(8),
+                    cy: f(0xc),
+                    fill0: h(0x12),
+                    fill1: h(0x14),
+                }
+            })
+            .collect()
+    };
+    // Walk as the polygonalizer does; read each array it reaches.
+    let mut arrays = vec![read(0)];
+    let (mut arr, mut idx) = (0usize, 1usize);
+    let left = start
+        .edges
+        .iter()
+        .filter(|e| e.kind != EdgeKind::Move)
+        .count();
+    for (n, _) in start
+        .edges
+        .iter()
+        .filter(|e| e.kind != EdgeKind::Move)
+        .enumerate()
+    {
+        idx += 1;
+        if idx == arrays[arr].len() {
+            arr += 1;
+            idx = 1;
+            if n + 1 < left || start.edges.last().is_some_and(|e| e.kind == EdgeKind::Move) {
+                arrays.push(read(arr));
+            }
+        }
+    }
+    arrays
+}
+
+/// A morph's buffer from the SWF: the `DefineMorphShape` whose start is
+/// Iggy's shape, its end checked against Iggy's end arrays, at Iggy's ratio.
+unsafe fn morph_from_swf(
+    cap: &ffx_iggy_draw::shape::Shape,
+    p9: W,
+    ratio: f32,
+    params: &ffx_iggy_draw::shape::Params,
+    note: &mut String,
+) -> Result<Vec<ffx_iggy_draw::shape::FillMesh>, String> {
+    let morphs = MORPHS.lock().unwrap();
+    let Some(m) = morphs
+        .iter()
+        .find(|m| crate::swfshape::same_edges(&m.start.edges, &cap.edges))
+    else {
+        let near: Vec<String> = morphs
+            .iter()
+            .filter(|m| m.start.edges.len() == cap.edges.len())
+            .filter_map(|m| {
+                let k = m
+                    .start
+                    .edges
+                    .iter()
+                    .zip(&cap.edges)
+                    .position(|(a, b)| crate::swfshape::first_diff(a, b).is_some())?;
+                Some(format!(
+                    "{} at {k} ({:?}): swf {:?} iggy {:?}",
+                    m.label,
+                    crate::swfshape::first_diff(&m.start.edges[k], &cap.edges[k]),
+                    m.start.edges[k],
+                    cap.edges[k]
+                ))
+            })
+            .collect();
+        return Err(format!(
+            "morph: no DefineMorphShape start matches ({} records); {}",
+            cap.edges.len(),
+            near.join("; ")
+        ));
+    };
+    note.clone_from(&m.label);
+    // The end arrays Iggy holds against the SWF's, points and controls.
+    let iggy: Vec<Vec<ffx_iggy_draw::shape::Edge>> = unsafe { iggy_morph_end(p9, &m.start) };
+    for (k, (a, b)) in m.end.iter().zip(&iggy).enumerate() {
+        let same = a.len() == b.len()
+            && a.iter().zip(b).all(|(p, q)| {
+                p.x.to_bits() == q.x.to_bits()
+                    && p.y.to_bits() == q.y.to_bits()
+                    && (p.kind != ffx_iggy_draw::shape::EdgeKind::Curve
+                        || (p.cx.to_bits() == q.cx.to_bits() && p.cy.to_bits() == q.cy.to_bits()))
+                    && p.kind == q.kind
+            });
+        if !same {
+            return Err(format!(
+                "morph {}: end array {k} differs: swf {:?} iggy {:?}",
+                m.label,
+                a.iter().take(3).collect::<Vec<_>>(),
+                b.iter().take(3).collect::<Vec<_>>()
+            ));
+        }
+    }
+    let s = ffx_iggy_draw::shape::morph(&m.start, &m.end, ratio);
+    ffx_iggy_draw::shape::tessellate(&s, params).map_err(|e| e.to_string())
 }

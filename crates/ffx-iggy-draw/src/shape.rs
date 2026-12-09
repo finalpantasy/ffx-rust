@@ -49,6 +49,54 @@ pub struct Shape {
     pub fill_types: Vec<u8>,
 }
 
+/// A morph shape at `ratio`: the polygonalizer's path for a nonzero 7th
+/// argument (`swf_polygonalize_10048e60` from `0x100496eb`; buildFills
+/// passes its arguments 8 and 9, the ratio and the end shape).
+///
+/// `end` is Iggy's end shape: arrays of records (`+0x10` records, `+0x14`
+/// count, 0x28 bytes apart), one per subpath, each starting with its move.
+/// A start move takes record 0 of the current array without advancing;
+/// every other record takes the next one (from 1), moving to the next
+/// array, at index 1, once the current one is used up. Each point is
+/// `(end - start) * ratio + start` in `f32` (SSE), control points too;
+/// kind and fills come from the start record. A ratio below 0 is 0.
+#[must_use]
+pub fn morph(start: &Shape, end: &[Vec<Edge>], ratio: f32) -> Shape {
+    let r = if 0.0 > ratio { 0.0 } else { ratio };
+    let lerp = |s: f32, e: f32| (e - s) * r + s;
+    let (mut arr, mut idx) = (0usize, 1usize);
+    let mut edges = Vec::with_capacity(start.edges.len());
+    for s in &start.edges {
+        let e = if s.kind == EdgeKind::Move {
+            end.get(arr).and_then(|a| a.first())
+        } else {
+            let e = end.get(arr).and_then(|a| a.get(idx));
+            idx += 1;
+            if end.get(arr).is_some_and(|a| idx == a.len()) {
+                arr += 1;
+                idx = 1;
+            }
+            e
+        };
+        let Some(e) = e else {
+            edges.push(*s);
+            continue;
+        };
+        let mut m = *s;
+        m.x = lerp(s.x, e.x);
+        m.y = lerp(s.y, e.y);
+        if s.kind == EdgeKind::Curve {
+            m.cx = lerp(s.cx, e.cx);
+            m.cy = lerp(s.cy, e.cy);
+        }
+        edges.push(m);
+    }
+    Shape {
+        edges,
+        fill_types: start.fill_types.clone(),
+    }
+}
+
 /// The open polyline of one side (5 words: points, count, capacity, style,
 /// reverse-on-flush).
 #[derive(Default)]
@@ -273,6 +321,10 @@ impl Params {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FillMesh {
     pub fringe: Vec<Segment>,
+    /// Whether the record has its AA band (level 8 or more and not a
+    /// skipped bitmap rectangle). Without it the interior is written as
+    /// bare `float2` positions (8 bytes; the icons' bitmap rectangles).
+    pub aa: bool,
     pub interior: Vec<[f32; 2]>,
     pub indices: Vec<u16>,
 }
@@ -328,6 +380,7 @@ pub fn tessellate(shape: &Shape, params: &Params) -> Result<Vec<FillMesh>, NotPo
                 stroke::map_back(seg, m, &inv);
             }
             mesh.fringe = segs;
+            mesh.aa = true;
         }
         let (v, i) = crate::triangulate::triangulate(&polys, inv_scale)?;
         mesh.interior = v;
@@ -340,19 +393,40 @@ pub fn tessellate(shape: &Shape, params: &Params) -> Result<Vec<FillMesh>, NotPo
 /// The vertex and index bytes `swf_drawable_makeVertexBuffer_10028c20`
 /// hands `MakeVertexBufferEnd`: per fill record, the fringe segments then
 /// the interior (AA 32, offset 0), each block's indices rebased on the
-/// vertices before it.
+/// vertices before it in the same record: every record's indices start at
+/// 0 again (each record is its own draw, with its own vertex offset;
+/// chocobo.swf's two-style shapes).
 #[must_use]
 pub fn buffer(meshes: &[FillMesh]) -> (Vec<u8>, Vec<u8>) {
     let (mut bv, mut bi) = (Vec::new(), Vec::new());
-    let mut append = |verts: &[StrokeVertex], idx: &[u16]| {
-        #[allow(clippy::cast_possible_truncation)]
-        let base = (bv.len() / 16) as u16;
-        bv.extend(verts.iter().flat_map(StrokeVertex::to_bytes));
-        bi.extend(idx.iter().flat_map(|i| i.wrapping_add(base).to_le_bytes()));
-    };
+    let mut start = 0;
+    let append =
+        |bv: &mut Vec<u8>, bi: &mut Vec<u8>, verts: &[StrokeVertex], idx: &[u16], start: usize| {
+            #[allow(clippy::cast_possible_truncation)]
+            let base = ((bv.len() - start) / 16) as u16;
+            bv.extend(verts.iter().flat_map(StrokeVertex::to_bytes));
+            bi.extend(idx.iter().flat_map(|i| i.wrapping_add(base).to_le_bytes()));
+        };
     for m in meshes {
         for s in &m.fringe {
-            append(&s.vertices, &s.indices);
+            append(&mut bv, &mut bi, &s.vertices, &s.indices, start);
+        }
+        if !m.aa {
+            #[allow(clippy::cast_possible_truncation)]
+            let base = ((bv.len() - start) / 8) as u16;
+            bv.extend(
+                m.interior
+                    .iter()
+                    .flat_map(|p| [p[0].to_le_bytes(), p[1].to_le_bytes()])
+                    .flatten(),
+            );
+            bi.extend(
+                m.indices
+                    .iter()
+                    .flat_map(|i| i.wrapping_add(base).to_le_bytes()),
+            );
+            start = bv.len();
+            continue;
         }
         let verts: Vec<StrokeVertex> = m
             .interior
@@ -364,7 +438,8 @@ pub fn buffer(meshes: &[FillMesh]) -> (Vec<u8>, Vec<u8>) {
                 ..StrokeVertex::default()
             })
             .collect();
-        append(&verts, &m.indices);
+        append(&mut bv, &mut bi, &verts, &m.indices, start);
+        start = bv.len();
     }
     (bv, bi)
 }
@@ -434,6 +509,32 @@ mod tests {
         assert_eq!(p[0].points.len(), 4);
         p[0].points.reverse();
         assert!(winding(&mut p));
+    }
+
+    /// The end-array walk: a move takes record 0 of the current array, the
+    /// edges records 1.., the next array once one is used up.
+    #[test]
+    fn morph_walks_end_arrays() {
+        use EdgeKind::{Line, Move};
+        let start = Shape {
+            edges: vec![
+                e(Move, 0.0, 0.0, 0, 1),
+                e(Line, 2.0, 0.0, 0, 1),
+                e(Move, 4.0, 4.0, 0, 1),
+                e(Line, 6.0, 4.0, 0, 1),
+            ],
+            fill_types: vec![0],
+        };
+        let end = vec![
+            vec![e(Move, 10.0, 0.0, 0, 0), e(Line, 12.0, 0.0, 0, 0)],
+            vec![e(Move, 14.0, 4.0, 0, 0), e(Line, 16.0, 4.0, 0, 0)],
+        ];
+        let m = morph(&start, &end, 0.5);
+        let xs: Vec<f32> = m.edges.iter().map(|e| e.x).collect();
+        assert_eq!(xs, vec![5.0, 7.0, 9.0, 11.0]);
+        assert_eq!(m.edges[1].fill1, 1);
+        // A negative ratio is 0: the start shape.
+        assert_eq!(morph(&start, &end, -1.0).edges, start.edges);
     }
 
     #[test]

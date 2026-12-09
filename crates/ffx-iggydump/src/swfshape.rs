@@ -197,3 +197,160 @@ pub fn first_diff(p: &Edge, q: &Edge) -> Option<&'static str> {
     }
     None
 }
+
+/// A morph shape's start (as `convert` gives it) and its end split into
+/// Iggy's end arrays (one per subpath, each starting with its move).
+pub struct Morph {
+    pub label: String,
+    pub start: Shape,
+    pub end: Vec<Vec<Edge>>,
+}
+
+/// Every `DefineMorphShape` of a movie, in pixels (`twips as f32 * 0.05`).
+pub fn morphs(data: &[u8]) -> Vec<Morph> {
+    let Ok(buf) = swf::decompress_swf(data) else {
+        return Vec::new();
+    };
+    let Ok(movie) = swf::parse_swf(&buf) else {
+        return Vec::new();
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let unit = |v: i32| v as f32 * 0.05;
+    let mut out = Vec::new();
+    for tag in &movie.tags {
+        if let Tag::DefineMorphShape(m) = tag {
+            let start = convert(&m.start.shape, &m.start.fill_styles, unit);
+            let end = convert(&m.end.shape, &[], unit);
+            let mut arrays: Vec<Vec<Edge>> = Vec::new();
+            for e in end.into_iter().flat_map(|s| s.edges) {
+                if e.kind == EdgeKind::Move || arrays.is_empty() {
+                    arrays.push(Vec::new());
+                }
+                arrays.last_mut().unwrap().push(e);
+            }
+            let mut start = start;
+            promote(&mut start, &mut arrays);
+            // Iggy keeps a morph's fills swapped (SWF fill 0 on side 1), as
+            // for glyphs.
+            for e in start.iter_mut().flat_map(|s| s.edges.iter_mut()) {
+                std::mem::swap(&mut e.fill0, &mut e.fill1);
+            }
+            for (k, s) in start.into_iter().enumerate() {
+                out.push(Morph {
+                    label: format!("morph {} part {k}", m.id),
+                    start: s,
+                    end: arrays.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Where a start edge and its end edge differ in kind, the straight one
+/// becomes a curve with its control at the midpoint, `(p0 + p1) * 0.5` in
+/// `f32` (chocobo.swf: `Q 33.375 69.725006 41.5 70.3` from a line).
+fn promote(start: &mut [Shape], end: &mut [Vec<Edge>]) {
+    let mut s: Vec<(&mut Edge, [f32; 2])> = Vec::new();
+    for g in start.iter_mut() {
+        let mut p = [0.0, 0.0];
+        for e in &mut g.edges {
+            let here = [e.x, e.y];
+            if e.kind != EdgeKind::Move {
+                s.push((e, p));
+            }
+            p = here;
+        }
+    }
+    let mut t: Vec<(&mut Edge, [f32; 2])> = Vec::new();
+    for a in end.iter_mut() {
+        let mut p = [0.0, 0.0];
+        for e in a.iter_mut() {
+            let here = [e.x, e.y];
+            if e.kind != EdgeKind::Move {
+                t.push((e, p));
+            }
+            p = here;
+        }
+    }
+    for ((a, pa), (b, pb)) in s.iter_mut().zip(t.iter_mut()) {
+        let (ka, kb) = (a.kind, b.kind);
+        for (e, p, other) in [(&mut **a, *pa, kb), (&mut **b, *pb, ka)] {
+            if e.kind == EdgeKind::Line && other == EdgeKind::Curve {
+                e.kind = EdgeKind::Curve;
+                e.cx = (p[0] + e.x) * 0.5;
+                e.cy = (p[1] + e.y) * 0.5;
+            }
+        }
+    }
+}
+
+/// The width and height of a JPEG stream (its first SOF marker).
+fn jpeg_size(d: &[u8]) -> Option<(u16, u16)> {
+    let mut i = 0;
+    while i + 9 < d.len() {
+        if d[i] != 0xff {
+            i += 1;
+            continue;
+        }
+        let m = d[i + 1];
+        if matches!(m, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            let h = u16::from_be_bytes([d[i + 5], d[i + 6]]);
+            let w = u16::from_be_bytes([d[i + 7], d[i + 8]]);
+            return Some((w, h));
+        }
+        if m == 0xd8 || m == 0xff || (0xd0..=0xd7).contains(&m) || m == 0x01 || m == 0x00 {
+            i += 2;
+            continue;
+        }
+        let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+        i += 2 + len;
+    }
+    None
+}
+
+/// The shape Iggy makes for a bitmap placed directly: the rectangle
+/// `(0, 0)..(w, h)` in pixels, `M 0 0, L w 0, L w h, L 0 h, L 0 0`, fill 1
+/// on side 1 (the move too), one clipped smoothed bitmap fill (type 0x41).
+pub fn bitmaps(data: &[u8]) -> Vec<(String, Shape)> {
+    let Ok(buf) = swf::decompress_swf(data) else {
+        return Vec::new();
+    };
+    let Ok(movie) = swf::parse_swf(&buf) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tag in &movie.tags {
+        let (id, size) = match tag {
+            Tag::DefineBitsLossless(b) => (b.id, Some((b.width, b.height))),
+            Tag::DefineBitsJpeg3(b) => (b.id, jpeg_size(b.data)),
+            Tag::DefineBitsJpeg2 { id, jpeg_data } => (*id, jpeg_size(jpeg_data)),
+            _ => continue,
+        };
+        let Some((w, h)) = size else { continue };
+        let (w, h) = (f32::from(w), f32::from(h));
+        let e = |kind, x, y| Edge {
+            kind,
+            x,
+            y,
+            cx: 0.0,
+            cy: 0.0,
+            fill0: 0,
+            fill1: 1,
+        };
+        out.push((
+            format!("bitmap {id} {w}x{h}"),
+            Shape {
+                edges: vec![
+                    e(EdgeKind::Move, 0.0, 0.0),
+                    e(EdgeKind::Line, w, 0.0),
+                    e(EdgeKind::Line, w, h),
+                    e(EdgeKind::Line, 0.0, h),
+                    e(EdgeKind::Line, 0.0, 0.0),
+                ],
+                fill_types: vec![0x41],
+            },
+        ));
+    }
+    out
+}

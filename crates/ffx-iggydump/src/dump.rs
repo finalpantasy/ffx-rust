@@ -859,6 +859,62 @@ fn flush(file: &str, label: &str) -> String {
 }
 
 #[allow(clippy::too_many_lines)]
+/// What the game does to a movie after creating it (pc-ui.md, "Iggy calls").
+#[derive(Clone, Copy)]
+enum Script {
+    /// `TipSystem`: `OnPlay(0, text)`, then `GotoFrameRS(0, 0)`.
+    OnPlay,
+    /// One AS3 call with no arguments (`SpdCtrl` `OnEnable`).
+    Call(&'static str),
+    /// Created and ticked only (the icons, the chocobo, the logos).
+    Nothing,
+}
+
+/// The movies the native translator plays, with the `getFontBitmapSuffix`
+/// answer and the game's calls. `IGGYDUMP_MOVIES=a,b` keeps those whose
+/// name starts with one of the prefixes.
+const MOVIES: &[(&str, &str, Script)] = &[
+    ("box.swf", "_s", Script::OnPlay),
+    ("box_kr.swf", "_kr", Script::OnPlay),
+    ("box_ch.swf", "_ch", Script::OnPlay),
+    ("speed_2.swf", "_s", Script::Call("OnEnable")),
+    ("speed_4.swf", "_s", Script::Call("OnEnable")),
+    ("invincible.swf", "_s", Script::Nothing),
+    ("enemy_0.swf", "_s", Script::Nothing),
+    ("enemy_1.swf", "_s", Script::Nothing),
+    ("autobattle.swf", "_s", Script::Nothing),
+    ("autobattle_disable.swf", "_s", Script::Nothing),
+    ("freecamera.swf", "_s", Script::Nothing),
+    ("time_stop.swf", "_s", Script::Nothing),
+    ("chocobo.swf", "_s", Script::Nothing),
+    ("openingscreen.swf", "_s", Script::Nothing),
+];
+
+/// `IggyPlayerCallFunctionRS(name)` with no arguments, or `(0, text)`.
+unsafe fn call_as3(api: &Api, p: W, name: &str, text: Option<&str>) {
+    // SAFETY: the player is live; the arguments are IggyDataValues (type 4
+    // number, 5 UTF-8 string).
+    unsafe {
+        let fid = (api.fast_name)(p, name.as_ptr(), name.len() as i32);
+        let mut args = [0u8; 32];
+        let mut n = 0;
+        if let Some(text) = text {
+            args[0..4].copy_from_slice(&4u32.to_le_bytes());
+            args[8..16].copy_from_slice(&0f64.to_le_bytes());
+            args[16..20].copy_from_slice(&5u32.to_le_bytes());
+            args[24..28].copy_from_slice(&(text.as_ptr() as W).to_le_bytes());
+            args[28..32].copy_from_slice(&(text.len() as W).to_le_bytes());
+            n = 2;
+        }
+        let mut res = [0u8; 16];
+        let r = (api.call_fn)(p, res.as_mut_ptr(), fid, n, args.as_ptr());
+        log(format!(
+            "{{\"f\":\"CallFunctionRS\",\"name\":{name:?},\"text\":{text:?},\"r\":{r}}}"
+        ));
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 pub fn main(args: &[String]) -> Result<()> {
     let out = PathBuf::from(args.first().map_or("iggydump-out", String::as_str));
     let frames: u32 = args.get(1).map_or(Ok(60), |a| a.parse())?;
@@ -897,11 +953,18 @@ pub fn main(args: &[String]) -> Result<()> {
         (api.set_as3)(on_as3 as usize, 0);
     }
     let mut summary = String::new();
-    for (name, suffix) in [
-        ("box.swf", "_s"),
-        ("box_kr.swf", "_kr"),
-        ("box_ch.swf", "_ch"),
-    ] {
+    let only: Option<Vec<String>> = std::env::var("IGGYDUMP_MOVIES").ok().map(|v| {
+        v.split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect()
+    });
+    for &(name, suffix, script) in MOVIES {
+        if only
+            .as_ref()
+            .is_some_and(|o| !o.iter().any(|m| name.starts_with(m.as_str())))
+        {
+            continue;
+        }
         let data = crate::movie(name)?;
         crate::hooks::set_movie(&data);
         let dir = out.join(name.trim_end_matches(".swf"));
@@ -930,21 +993,15 @@ pub fn main(args: &[String]) -> Result<()> {
                 pf.join(",")
             ));
             (api.set_display)(p, 1280, 720);
-            let fname = b"OnPlay";
-            let fid = (api.fast_name)(p, fname.as_ptr(), fname.len() as i32);
-            let mut args = [0u8; 32];
-            args[0..4].copy_from_slice(&4u32.to_le_bytes());
-            args[8..16].copy_from_slice(&0f64.to_le_bytes());
-            args[16..20].copy_from_slice(&5u32.to_le_bytes());
-            args[24..28].copy_from_slice(&(text.as_ptr() as W).to_le_bytes());
-            args[28..32].copy_from_slice(&(text.len() as W).to_le_bytes());
-            let mut res = [0u8; 16];
-            let r = (api.call_fn)(p, res.as_mut_ptr(), fid, 2, args.as_ptr());
-            log(format!(
-                "{{\"f\":\"CallFunctionRS\",\"name\":\"OnPlay\",\"text\":{text:?},\"r\":{r}}}"
-            ));
-            let r = (api.goto)(p, 0, 0);
-            log(format!("{{\"f\":\"GotoFrameRS\",\"frame\":0,\"r\":{r}}}"));
+            match script {
+                Script::OnPlay => {
+                    call_as3(api, p, "OnPlay", Some(&text));
+                    let r = (api.goto)(p, 0, 0);
+                    log(format!("{{\"f\":\"GotoFrameRS\",\"frame\":0,\"r\":{r}}}"));
+                }
+                Script::Call(f) => call_as3(api, p, f, None),
+                Script::Nothing => {}
+            }
             let l = flush("setup.jsonl", &format!("{name} setup"));
             println!("{l}");
             let _ = writeln!(summary, "{l}");
