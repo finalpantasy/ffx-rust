@@ -2104,10 +2104,26 @@ hook's `rust_audio.rs` is its other driver), with the same calls:
   play position passes a multiple of 0x1000, interpolated and ramped like
   every voice. The callback is game code, run through `Exec::call_stdcall`
   into an arena block outside the audio state's lock (it asks for the
-  sound's user data). Notes (`FFX_HOST_NOTES=1`): `playSound` and every
+  sound's user data).
+  The reads stop at the stream's length (`exinfo.length`, `+4`, in
+  bytes; none for a looping mode): FMOD reads a stream that does not
+  loop no further. The movie player's callback
+  (`PVideoPlaybackWin32_AudioRead_00a27170`) always writes 0x1000
+  frames, and asked past its audio (no decoded samples, the packet
+  queue `+0x80` closed by the demux at the file's end) it goes round
+  until `+0xd8` is 1 (no port sets it; the original not checked). Without the stop that read ran
+  inside the FMOD turn the main thread's boundary waits for, so the
+  run hung at a movie's end (devsave-22-luca, LCI_us.webm, 2 of 3 runs
+  on 2026-12-09: the watchdog saw the main thread in
+  `FFXApplication_animate` and the `FmodManager` thread going round in
+  `AudioRead` <- `FmodReadCallback` <- `EventSystem::update`). Whether
+  it hung presumably depended on how fast the decoding thread ran: the
+  player closes when its frames end, before or after the over-read.
+  Notes (`FFX_HOST_NOTES=1`): `playSound` and every
   pause of the movie's channel (the game pauses it right after
   `playSound`, `PVideoPlaybackWin32_togglePause`, and resumes it when the
-  movie starts), and at the sound's release the frames read and played.
+  movie starts), and at the sound's release the frames read and played
+  and the stream.s length; at `createSound` the mode and length.
   Measured (2026-11-15, m5-movie-sound): movie-fmv's window on
   `ffx-rust.exe` is identical to FMOD's two references sample for sample
   (WP4's gate run, Windows), and the references hold the movie: the

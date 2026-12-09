@@ -1005,6 +1005,14 @@ fn system_create_sound(e: &mut Exec, args: &Args) -> Ret {
     .flatten();
     if movie && let Some(h) = r {
         let mut m = movie::Movie::new(e, h, exinfo);
+        // FMOD_LOOP_NORMAL, FMOD_LOOP_BIDI: a looping stream has no end
+        if mode & 6 != 0 {
+            m.length = 0;
+        }
+        crate::log::note(&format!(
+            "fmod: movie stream: sound {h:#x}, mode {mode:#x}, length {} bytes",
+            m.length
+        ));
         m.stereo = with(e, |s| s.engine.stereo).unwrap_or(false);
         with(e, |s| s.movie = Some(m));
         movie_reads(e, 2);
@@ -1072,8 +1080,10 @@ fn sound_release(e: &mut Exec, args: &Args) -> Ret {
             && let Some(m) = s.movie.take()
         {
             crate::log::note(&format!(
-                "fmod: movie stream released: {} frames read, {} played",
-                m.fetched, m.mixed
+                "fmod: movie stream released: {} frames read (the stream {} bytes), {} played",
+                m.fetched,
+                m.length,
+                m.mixed
             ));
         }
     });

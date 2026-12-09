@@ -31,6 +31,9 @@ pub struct Movie {
     pub channel: u32,
     /// The game's `FMOD_SOUND_PCMREADCALLBACK`.
     read: u32,
+    /// The stream's length in bytes (`exinfo.length`, `+4`); 0: none.
+    /// FMOD reads a stream that does not loop up to it and no further.
+    pub length: u64,
     channels: u16,
     rate: u32,
     voice: Option<Voice>,
@@ -61,10 +64,11 @@ impl Movie {
     /// `exinfo` (channels `+0xc`, rate `+0x10`, read callback `+0x2c`).
     pub fn new(e: &Exec, sound: u32, exinfo: u32) -> Self {
         let mem = e.mem();
-        let (channels, rate, read) = if exinfo == 0 {
-            (2, 48_000, 0)
+        let (length, channels, rate, read) = if exinfo == 0 {
+            (0, 2, 48_000, 0)
         } else {
             (
+                mem.read::<u32>(exinfo + 4),
                 mem.read::<u32>(exinfo + 0xc),
                 mem.read::<u32>(exinfo + 0x10),
                 mem.read::<u32>(exinfo + 0x2c),
@@ -74,6 +78,7 @@ impl Movie {
             sound,
             channel: 0,
             read,
+            length: u64::from(length),
             channels: u16::try_from(channels).unwrap_or(2).clamp(1, 8),
             rate: if rate == 0 { 48_000 } else { rate },
             voice: None,
@@ -87,9 +92,17 @@ impl Movie {
         }
     }
 
-    /// What a read needs: (callback, sound, bytes).
+    /// What a read needs: (callback, sound, bytes). None once the reads
+    /// reached the stream's length: FMOD reads a stream that does not
+    /// loop no further (`System::createSound`'s `exinfo.length`), and the
+    /// movie player's callback, asked past its audio, goes round until
+    /// the player closes (docs/host.md, "FMOD").
     pub fn request(&self) -> Option<(u32, u32, u32)> {
         let bytes = u32::try_from(CHUNK * usize::from(self.channels) * 2).ok()?;
+        let read = self.fetched * u64::from(self.channels) * 2;
+        if self.length != 0 && read >= self.length {
+            return None;
+        }
         (self.read != 0).then_some((self.read, self.sound, bytes))
     }
 
@@ -176,6 +189,7 @@ mod tests {
             sound: 0x1_2501,
             channel: 0,
             read: 0x00a2_7ee0,
+            length: 0,
             channels: 2,
             rate: 48_000,
             voice: None,
@@ -272,5 +286,21 @@ mod tests {
         assert_eq!(m.base + m.pcm.len() as u64 / 2, 2 * CHUNK as u64);
         // dropped at the next mix: all but one frame before its start
         assert_eq!(m.base, 3 * BLOCK as u64 - 1);
+    }
+
+    #[test]
+    fn reads_stop_at_the_streams_length() {
+        let mut m = stream(0);
+        // three chunks of stereo PCM16: one more read after the two
+        m.length = 3 * CHUNK as u64 * 4;
+        assert!(m.request().is_some());
+        m.push(&vec![0; CHUNK * 2]);
+        assert_eq!(m.request(), None);
+        // a length inside a chunk still gets that chunk
+        m.length = 3 * CHUNK as u64 * 4 + 1;
+        assert!(m.request().is_some());
+        // no length: reads go on
+        m.length = 0;
+        assert!(m.request().is_some());
     }
 }
