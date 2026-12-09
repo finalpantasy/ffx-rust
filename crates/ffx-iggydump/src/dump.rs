@@ -567,6 +567,7 @@ unsafe extern "system" fn g_vb_end(info: W, _s: W) -> W {
     });
     match r {
         Some((id, vtx, idx)) => {
+            crate::hooks::compare_buffer(id, &vtx, &idx);
             write_raw(&format!("vb{id}.vtx"), &vtx);
             write_raw(&format!("vb{id}.idx"), &idx);
             h as W

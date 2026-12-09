@@ -205,8 +205,7 @@ distinct at 0.01 px). The SWF edges flattened by the rule in step 4
 `(34, 5)` with points spaced at uniform t, as the power-of-two
 subdivision predicts). **Divergence**: the 8 points of one curve,
 `Q 30.05 35.2 32 30` from `(23, 35)`, are predicted and absent from the
-buffer (the edge lies on another subpath's boundary or is dropped by the
-triangulator; not read).
+buffer: the triangulator input already lacks them (see "Port status").
 
 **Text**: no `UpdateTextureRect` in 60 frames: in this run the tip's
 glyphs are tessellated outlines (`vb42`..`vb48`, in em units, bounds about
@@ -304,15 +303,14 @@ What it takes, from the machine code:
 Not ported: the miter and round joins, caps and open paths (unused by
 box*), `0x1004fd60` (the intersection variant used when a neighbouring
 segment is a curve record; not hit by box*), the node split when the
-vertex buffer fills (`0x1004e680`; one node suffices for box*), and the
-triangulator (`0x10048170`), whose calls are recorded only.
+vertex buffer fills (`0x1004e680`; one node suffices for box*).
 
 
 ### Triangulator (`crates/ffx-iggy-draw/src/triangulate.rs`)
 
 The capture compares `swf_triangulate_10048170`'s output (record `+8`
 vertices, count in its 8th argument; `+0xc` u16 indices, length in the
-7th) with the port: `triangulate a/45 match` per movie.
+7th) with the port: `triangulate a/n match` per movie.
 
 - Source file `triangulate_ears.c`: ear clipping. `0x10048170` drops each
   polyline's closing duplicate, sums the winding of all polylines, marks
@@ -334,17 +332,61 @@ vertices, count in its 8th argument; `+0xc` u16 indices, length in the
   leaves the set once its turn exceeds 0.001.
 - vb1's interior order (`14,13,16 14,16,15`) is reproduced (unit test).
 
-Results (box, box_kr, box_ch): every single-winding fill matches (25, 25,
-24). Not ported: the 20 calls per movie with holes (curve glyph-like
-shapes: shape 10 and the text outlines), which stop at hole bridging;
-and one box_ch call whose 19th triangle differs (original cuts node 45,
-the port node 11 after both cut node 9): the port scans every reflex
-node, the original queries its grid (`0x100465d0` builds it with 0.005
-padding, `0x100466d0` fills it) once there are 4 or more, so the likely
-cause is a reflex point the grid lookup does not return. The full
-buffer (fringe + interior as `MakeVertexBufferEnd` sees it) is not yet
-compared; shape 10's 8 missing points are most likely removed by the
-one-pixel clean-up pass above, not yet confirmed (shape 10 has holes).
+Results (box, box_kr, box_ch, 10 frames): `stroke 46/46 match,
+triangulate 46/46 match, buffer 46/46 match` in each movie. Hole
+bridging, read from the disassembly (Ghidra drops the register
+arguments of these helpers):
+
+- `0x10048170`: hole = area sign against the total's; its first point of
+  least x (strict `<`). Only when some polyline is a hole, all records
+  (16 bytes: count, points, hole flag, that index) are sorted with the
+  CRT `qsort` (comparator `0x10048070`: `pts[min].x`, outer polylines
+  index 0); the port reproduces MSVC's `qsort` (median of three,
+  selection `shortsort` at 8 or fewer) so ties keep the original's order.
+  Then, in sorted order, each hole with more than 2 points goes into the
+  non-hole polyline with the largest `0x10047f90` crossing (strict `<`,
+  first wins); no candidate turns the hole into an outer polygon.
+- `0x10047f90` (`esi` polyline, `ebx` point): for each edge
+  `prev -> k` spanning the point's y (`pk.y <= h.y <= pp.y` with
+  `pk.y != pp.y`, or `pp.y <= h.y <= pk.y`), `x = (pp.x - pk.x) *
+  (h.y - pk.y) / (pp.y - pk.y) + pk.x` in x87 double; keeps the largest
+  `x < h.x` above `-1e20`. `0x10047cc0` is the same on the chosen outer
+  polygon with one edge direction only (by winding) and returns the
+  edge's `prev` index.
+- `0x10047da0`: from that index `b` and `b + 1`, walking outwards, the
+  first outer vertex with `x <= h.x` whose segment to the hole point
+  crosses neither polygon (`0x10047c10`: `0x10046190` against every edge
+  not ending at the vertex); failing that, every (hole point, outer
+  vertex) pair in order. `0x10047a20` then picks, among the copies of that
+  outer point (earlier bridges repeat points), the first whose corner
+  faces the hole point (`f32` turn tests at 0.001, convex and reflex
+  corners, flipped by winding), and `0x10047910` splices
+  `outer[..=i] hole[j..] hole[..=j] outer[i..]` (2 points added per hole).
+- `0x10046190` (segment crossing) and `0x10046330`'s three edge tests are
+  x87 double, not `f32` (only `s1.x - s0.x` is stored as `f32` in the
+  former). `0x10046330` with the reflex node on the ear's own point (a
+  bridge) walks both loops the two nodes split the polygon into (`f32`
+  SSE sums) and counts the node only when both wind negatively.
+- Reflex grid: at 4 or more reflex nodes, `0x100465d0` sizes a grid
+  `clamp(trunc(sqrt(reflex)), 4, 32)` cells a side over the remaining
+  nodes' bounds (scale `(cells / extent) * 0.99` in `f32`), `0x100466d0`
+  files each reflex node at `floor((p - min) * scale + 0.005f)`, and an
+  ear tests only the cells its bounds cover, padded by `0.004f`
+  (`floor((v - min) * scale -/+ 0.004 + 0.005)`, x87 double). The box_ch
+  call that differed at triangle 20 matches with the grid and the double
+  edge tests both ported (not isolated which one it needed).
+
+**Whole buffer**: `ffx-iggydump` keeps the port's stage outputs (fringe
+mapped back through the inverse 2x2, interior points as AA 32, offset 0)
+and checks them against every `MakeVertexBufferEnd` (`buffer` tally,
+`"f":"buffer"` lines). Layout: per stage call in call order, the fringe
+segments then the interior, each block's indices rebased on the vertices
+before it; one fill per buffer in box*. **Shape 10's 8 points** are not
+dropped by the triangulator: its input already lacks them (6 polylines,
+219 + 24 + 122 + 28 + 16 + 32 = 441 points; 451 interior = 441 + 2 per
+bridged hole x 5), so they go in the polygonalizer (`0x10048e60`) or the
+tolerance assumed in "Worked example"; not read.
+
 
 ## Port plan (box*.swf first)
 

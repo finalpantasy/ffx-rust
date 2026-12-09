@@ -201,6 +201,17 @@ unsafe extern "C" fn hook_stroke(
         ty: t[1],
     };
     let port = ffx_iggy_draw::stroke::aa_mesh(&mat, p5, aa_width, &polys, flip != 0);
+    match &port {
+        Ok(segs) => {
+            let inv = ffx_iggy_draw::stroke::inverse(&mat);
+            let mut segs = segs.clone();
+            for s in &mut segs {
+                ffx_iggy_draw::stroke::map_back(s, &mat, &inv);
+            }
+            part(Part::Fringe(segs));
+        }
+        Err(_) => part(Part::Failed),
+    }
     let mut mine_json = String::new();
     let verdict = match port {
         Ok(segs) => {
@@ -315,6 +326,7 @@ unsafe extern "C" fn hook_triangulate(
     };
     let verdict = match ffx_iggy_draw::triangulate::triangulate(&polys, inv_scale) {
         Ok((v, i)) => {
+            part(Part::Interior(v.clone(), i.clone()));
             let mine_v: Vec<f32> = v.concat();
             let vb = |x: &[f32]| x.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
             let ok = vb(&mine_v) == vb(&got_v) && i == got_i;
@@ -345,6 +357,7 @@ unsafe extern "C" fn hook_triangulate(
             }
         }
         Err(e) => {
+            part(Part::Failed);
             tally("triangulate", false);
             format!("not ported: {e}")
         }
@@ -373,4 +386,108 @@ unsafe extern "C" fn hook_triangulate(
             .join(",")
     ));
     r
+}
+
+/// One stage output of the port, kept until `MakeVertexBufferEnd` to check
+/// the whole buffer.
+enum Part {
+    /// AA mesh segments, mapped back to shape space.
+    Fringe(Vec<ffx_iggy_draw::Segment>),
+    /// Interior points and their local triangle indices.
+    Interior(Vec<[f32; 2]>, Vec<u16>),
+    Failed,
+}
+
+static PARTS: Mutex<Vec<Part>> = Mutex::new(Vec::new());
+
+fn part(p: Part) {
+    PARTS.lock().unwrap().push(p);
+}
+
+/// Appends vertices and indices (rebased) to a buffer under assembly.
+fn append(bv: &mut Vec<u8>, bi: &mut Vec<u8>, verts: &[StrokeVertex], idx: &[u16]) {
+    #[allow(clippy::cast_possible_truncation)]
+    let base = (bv.len() / 16) as u16;
+    bv.extend(verts.iter().flat_map(StrokeVertex::to_bytes));
+    bi.extend(idx.iter().flat_map(|i| i.wrapping_add(base).to_le_bytes()));
+}
+
+/// The port's whole buffer from the stage outputs since the last one:
+/// per stage call in call order (`fringe_first` = false) or every fringe
+/// before every interior.
+fn assemble(parts: &[Part], fringe_first: bool) -> (Vec<u8>, Vec<u8>) {
+    let (mut bv, mut bi) = (Vec::new(), Vec::new());
+    for pass in 0..2 {
+        for p in parts {
+            match p {
+                Part::Fringe(segs) if !fringe_first || pass == 0 => {
+                    for s in segs {
+                        append(&mut bv, &mut bi, &s.vertices, &s.indices);
+                    }
+                }
+                Part::Interior(v, i) if !fringe_first || pass == 1 => {
+                    let verts: Vec<StrokeVertex> = v
+                        .iter()
+                        .map(|p| StrokeVertex {
+                            x: p[0],
+                            y: p[1],
+                            aa: 32,
+                            ..StrokeVertex::default()
+                        })
+                        .collect();
+                    append(&mut bv, &mut bi, &verts, i);
+                }
+                _ => {}
+            }
+        }
+        if !fringe_first {
+            break;
+        }
+    }
+    (bv, bi)
+}
+
+/// Compares a finished vertex buffer (`MakeVertexBufferEnd`) with the
+/// port's fringe + interior for the stage calls since the last buffer;
+/// `None` when no stage call fed it. Tallies `buffer`.
+pub fn compare_buffer(vb: u32, vtx: &[u8], idx: &[u8]) -> Option<bool> {
+    let parts = std::mem::take(&mut *PARTS.lock().unwrap());
+    if parts.is_empty() {
+        return None;
+    }
+    let verdict = if parts.iter().any(|p| matches!(p, Part::Failed)) {
+        "a stage is not ported".to_owned()
+    } else if assemble(&parts, false) == (vtx.to_vec(), idx.to_vec()) {
+        "match (call order)".to_owned()
+    } else if assemble(&parts, true) == (vtx.to_vec(), idx.to_vec()) {
+        "match (fringe first)".to_owned()
+    } else {
+        let (mv, mi) = assemble(&parts, false);
+        if mv == vtx {
+            format!("indices: {}", first_diff(&mi, idx))
+        } else {
+            let k = mv
+                .chunks_exact(16)
+                .zip(vtx.chunks_exact(16))
+                .position(|(a, b)| a != b);
+            let show = |b: &[u8], k: Option<usize>| {
+                k.and_then(|k| b.chunks_exact(16).nth(k))
+                    .map_or_else(|| "-".to_owned(), |c| StrokeVertex::from_bytes(c).json())
+            };
+            format!(
+                "vertices: {} vs {}, first diff vertex {k:?}: mine {} orig {}",
+                mv.len() / 16,
+                vtx.len() / 16,
+                show(&mv, k),
+                show(vtx, k)
+            )
+        }
+    };
+    let ok = verdict.starts_with("match");
+    tally("buffer", ok);
+    line(format!(
+        "{{\"f\":\"buffer\",\"vb\":{vb},\"parts\":{},\"port\":{verdict:?}}}",
+        parts.len()
+    ));
+    Some(ok)
 }

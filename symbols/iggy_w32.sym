@@ -15,6 +15,18 @@
 0x100289d0 function swf_triangulate_helper_100289d0 # swf_draw_triangulate.c (0x100b05d4); role not read; name ours
 0x10028c20 function swf_drawable_makeVertexBuffer_10028c20 # swf_draw_triangulate.c lines 0x359/0x35d around gdraw->MakeVertexBuffer_Begin (GDraw table [0x100d3bc4]+0x30); calls swf_drawable_buildFills_10027aa0; on Begin failure marks records 9 and frees; callers 0x1007d410, 0x1007d640; name ours
 0x10040610 function IggyPlayerSetAntialiasing # export ordinal 113 (_IggyPlayerSetAntialiasing@8): player+0x193c = level, re-tessellates via 0x10028900 when it changes
+0x10046190 function tri_segmentsCross_10046190 # triangulate_ears.c; regs esi s0, eax s1, ecx q1, edx q2: strict crossing after a bounding-box reject, x87 double (s1.x - s0.x stored f32); docs/formats/iggy-draw.md; name ours
+0x10046330 function tri_reflexInEar_10046330 # edge tests at |area| * 1e-4 in x87 double; a reflex node on the ear's own point counts only when both loops it splits off wind negatively (f32 sums); name ours
+0x100465d0 function tri_reflexGridInit_100465d0 # clamp(trunc(sqrt(reflex)), 4, 32) cells a side over the node bounds, scale (cells / extent) * 0.99f, padding 0.004f; name ours
+0x100466d0 function tri_reflexGridAdd_100466d0 # files a reflex node at floor((p - min) * scale + 0.005f); name ours
+0x10046ab0 function tri_earClip_10046ab0 # ear clipper of one polygon; ported in crates/ffx-iggy-draw/src/triangulate.rs; name ours
+0x10047910 function tri_spliceHole_10047910 # regs ebx outer, eax hole: outer[..=i] hole[j..] hole[..=j] outer[i..]; name ours
+0x10047a20 function tri_pickBridgeCopy_10047a20 # among the copies of outer[i], the first whose corner faces the hole point; then 0x10047910; name ours
+0x10047c10 function tri_segmentHitsPoly_10047c10 # whether pt -> other crosses an edge of the polyline not ending at pt (0x10046190); name ours
+0x10047cc0 function tri_bridgeEdge_10047cc0 # regs esi outer, ebx point: edge (prev index) with the largest crossing left of the point, one edge direction by winding; name ours
+0x10047da0 function tri_bridgeHole_10047da0 # bridges a hole into an outer polyline: vertices around 0x10047cc0's edge outwards, then every pair; name ours
+0x10047f90 function tri_leftCrossing_10047f90 # regs esi polyline, ebx point: largest crossing x < point.x of the horizontal through it (x87 double), found flag in eax; name ours
+0x10048070 function tri_holeCompare_10048070 # qsort comparator: pts[min].x of two 16-byte polyline records; name ours
 0x10048170 function swf_triangulate_10048170 # called only from swf_drawable_buildFills_10027aa0 with the polygon list; outputs vertex array, index array, count (record +0xc, +0x10, +0x14); callees 0x10046ab0 (3643 bytes), 0x10047da0, 0x10047f90; method not read; name ours
 0x10048990 function swf_polygonalize_cubic_10048990 # swf_polygonalize.c neighbour; called from swf_polygonalize_10048e60; not read; name ours
 0x10048c50 function swf_polygonalize_quad_10048c50 # thiscall recursive quadratic subdivision: mid = (p0 + 2c + p2)/4; split while |(p0+p2)/2 - mid|^2 > tol^2; depth cap 0x21 (33); leaf emits the chord via 0x100488d0; name ours
