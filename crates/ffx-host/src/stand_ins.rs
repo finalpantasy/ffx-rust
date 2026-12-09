@@ -246,18 +246,89 @@ fn file_time_to_system_time(e: &mut Exec, args: &Args) -> Ret {
     Ret::eax(1)
 }
 
-/// `SystemTimeToTzSpecificLocalTime(tz, &utc, &local)`: UTC (the run's
-/// time zone).
+/// Host time zone calls (kernel32, same layout as the guest's: a
+/// `TIME_ZONE_INFORMATION` is 172 bytes, a `SYSTEMTIME` 8 u16).
+#[cfg(windows)]
+mod host_tz {
+    unsafe extern "system" {
+        pub fn GetTimeZoneInformation(tzi: *mut u8) -> u32;
+        pub fn SystemTimeToTzSpecificLocalTime(
+            tz: *const u8,
+            utc: *const u16,
+            local: *mut u16,
+        ) -> i32;
+    }
+}
+
+/// The host's time zone record and its id (0 unknown, 1 standard, 2
+/// daylight); UTC with no daylight time off Windows.
+fn host_time_zone() -> ([u8; 172], u32) {
+    let mut tzi = [0u8; 172];
+    #[cfg(windows)]
+    // SAFETY: `tzi` is the 172 bytes the call writes.
+    let id = unsafe { host_tz::GetTimeZoneInformation(tzi.as_mut_ptr()) };
+    #[cfg(not(windows))]
+    let id = 0;
+    (tzi, id)
+}
+
+/// The local time of a UTC `SYSTEMTIME` in `tz` (the host's active zone
+/// for `None`), as Windows computes it; unchanged if the call fails.
+fn local_from_utc(tz: Option<&[u8; 172]>, utc: [u16; 8]) -> [u16; 8] {
+    #[cfg(windows)]
+    {
+        let mut local = utc;
+        let p = tz.map_or(std::ptr::null(), |t| t.as_ptr());
+        // SAFETY: `p` is null or 172 bytes; `utc`/`local` are 16 bytes.
+        let ok = unsafe {
+            host_tz::SystemTimeToTzSpecificLocalTime(p, utc.as_ptr(), local.as_mut_ptr())
+        };
+        if ok != 0 {
+            return local;
+        }
+    }
+    let _ = tz;
+    utc
+}
+
+/// `SystemTimeToTzSpecificLocalTime(tz, &utc, &local)`: the zone `tz`
+/// names (NULL: the host's), as Windows converts it (the save list's
+/// dates).
 fn tz_local_time(e: &mut Exec, args: &Args) -> Ret {
     let st: [u16; 8] = e.mem().read(a(args, 1));
-    e.mem().write(a(args, 2), st);
+    let tzp = a(args, 0);
+    let tz: Option<[u8; 172]> = (tzp != 0).then(|| {
+        let mut b = [0u8; 172];
+        e.mem().read_bytes(tzp, &mut b);
+        b
+    });
+    let local = local_from_utc(tz.as_ref(), st);
+    e.mem().write(a(args, 2), local);
     Ret::eax(1)
 }
 
-/// `GetTimeZoneInformation(&tzi)`: UTC, no daylight time.
+/// `GetTimeZoneInformation(&tzi)`: the host's zone and its id.
 fn time_zone(e: &mut Exec, args: &Args) -> Ret {
-    e.mem().write_bytes(a(args, 0), &[0u8; 172]);
-    Ret::eax(0)
+    let (tzi, id) = host_time_zone();
+    e.mem().write_bytes(a(args, 0), &tzi);
+    Ret::eax(id)
+}
+
+#[cfg(all(test, windows))]
+mod tz_tests {
+    use super::local_from_utc;
+
+    #[test]
+    fn utc_minus_five_zone_shifts_five_hours_back() {
+        // Bias = 300 minutes (UTC-5), no daylight rule
+        let mut tz = [0u8; 172];
+        tz[..4].copy_from_slice(&300i32.to_le_bytes());
+        // 2026-12-08 04:02:03 UTC -> 2026-12-07 23:02:03
+        let utc = [2026, 12, 2, 8, 4, 2, 3, 0];
+        assert_eq!(local_from_utc(Some(&tz), utc), [2026, 12, 1, 7, 23, 2, 3, 0]);
+        // zero bias: unchanged
+        assert_eq!(local_from_utc(Some(&[0u8; 172]), utc), utc);
+    }
 }
 
 /// `GetFileTime(h, &created, &accessed, &written)`: the file's own times
