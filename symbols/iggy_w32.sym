@@ -1,0 +1,22 @@
+# iggy_w32.dll symbol map (Iggy 1.2.37, RAD Game Tools): the player side
+# that feeds GDraw. FFX.exe holds only the wrappers and the GDraw back end
+# (symbols/ffx.sym); shape tessellation, polygonalizing, strokes and the
+# font cache live here. Image base 0x10000000.
+# Target: iggy_w32.dll sha256 8ff2af46cb90b70b8453bb03ad5524247143b203d0fdd74319c4549169fbfbba
+# Format: <address> <function|label> <name> [# comment]  (as ffx.sym)
+# Evidence: Ghidra 12.1.2 headless dump (tools/ghidra/DumpDecomp.java,
+# DumpCallSites.java) of the DLL; source-file strings are the __FILE__
+# arguments of Iggy's profiler hooks and asserts. docs/formats/iggy-draw.md.
+#
+0x10001c80 function IggyPlayer_initDefaults_10001c80 # player defaults: +0x192c flatten tolerance 0.25 (0x3e800000) when +0x1dc == 0, +0x193c AA level 10, +0x1940/+0x1944 16.0, +0x1948/+0x194c 0x200; name ours
+0x10017570 function swf_draw_object_10017570 # swf_draw.c (string xref 0x100ac2ac); profiler zones "iggy_draw_from_rendertarget", "iggy_draw_Bitmap %d"; calls FUN_1007d410 -> shape tessellation; caller 0x10019b60; name ours
+0x10027aa0 function swf_drawable_buildFills_10027aa0 # swf_draw_triangulate.c (0x100b05d4); per fill style (0x40-byte records): tol = player+0x192c / (max(sx,sy) * p5) -> swf_polygonalize_10048e60; if AA level (+0x193c) >= 8 and the fill is not an axis-aligned rect: gr_strokepath_build_10058bb0 builds the edge outline, mapped back through the inverse 2x2 of the matrix; then swf_triangulate_10048170; record +0x20..+0x2c bounds (empty: +/-1e10); name ours
+0x100282b0 function swf_triangulate_helper_100282b0 # swf_draw_triangulate.c (0x100b05d4); role not read; name ours
+0x100289d0 function swf_triangulate_helper_100289d0 # swf_draw_triangulate.c (0x100b05d4); role not read; name ours
+0x10028c20 function swf_drawable_makeVertexBuffer_10028c20 # swf_draw_triangulate.c lines 0x359/0x35d around gdraw->MakeVertexBuffer_Begin (GDraw table [0x100d3bc4]+0x30); calls swf_drawable_buildFills_10027aa0; on Begin failure marks records 9 and frees; callers 0x1007d410, 0x1007d640; name ours
+0x10040610 function IggyPlayerSetAntialiasing # export ordinal 113 (_IggyPlayerSetAntialiasing@8): player+0x193c = level, re-tessellates via 0x10028900 when it changes
+0x10048170 function swf_triangulate_10048170 # called only from swf_drawable_buildFills_10027aa0 with the polygon list; outputs vertex array, index array, count (record +0xc, +0x10, +0x14); callees 0x10046ab0 (3643 bytes), 0x10047da0, 0x10047f90; method not read; name ours
+0x10048990 function swf_polygonalize_cubic_10048990 # swf_polygonalize.c neighbour; called from swf_polygonalize_10048e60; not read; name ours
+0x10048c50 function swf_polygonalize_quad_10048c50 # thiscall recursive quadratic subdivision: mid = (p0 + 2c + p2)/4; split while |(p0+p2)/2 - mid|^2 > tol^2; depth cap 0x21 (33); leaf emits the chord via 0x100488d0; name ours
+0x10048e60 function swf_polygonalize_10048e60 # swf_polygonalize.c (0x100b3940): shape edges -> polylines; tol^2 = tol * tol (line 74 of the dump); straight edges via 0x100488d0, curves via 0x10048c50; name ours
+0x10058bb0 function gr_strokepath_build_10058bb0 # gr_strokepath.c (0x100b42b8, also 0x1004e570, 0x1004e680, 0x10054970, 0x10057eb0): stroke/outline expansion, used for the AA edge band of fills; tol^2 from player+0x192c at 0x10050000.c dump lines 5172/5593; name ours
