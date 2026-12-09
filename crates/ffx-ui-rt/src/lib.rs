@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
+mod lang;
+
 /// A translated method: `this`, the arguments (missing ones read as
 /// `undefined`, as Iggy pads them).
 pub type MethodFn = fn(&mut Rt, Value, &[Value]) -> AsResult<Value>;
@@ -645,6 +647,11 @@ pub struct ClassDef {
     pub methods: &'static [(&'static str, MethodFn)],
     pub init: MethodFn,
     pub cinit: MethodFn,
+    /// Instance getters and setters, by name.
+    pub getters: &'static [(&'static str, MethodFn)],
+    pub setters: &'static [(&'static str, MethodFn)],
+    /// Static methods (on the class object).
+    pub statics: &'static [(&'static str, MethodFn)],
 }
 
 /// One translated movie (generated, `ffx-ui-native`).
@@ -746,8 +753,24 @@ enum Kind {
     Display(Box<Disp>),
     MovieClass(#[allow(dead_code)] usize),
     BuiltinClass(&'static str),
-    Method { f: MethodFn, this: Value },
-    Builtin { name: &'static str, this: Value },
+    Method {
+        f: MethodFn,
+        this: Value,
+    },
+    Builtin {
+        name: &'static str,
+        this: Value,
+    },
+    /// `new Object` or `{..}`, or an instance of a movie class not on the display list.
+    Plain,
+    Array(Vec<Value>),
+    /// A closure (`newfunction`) with its captured scope chain.
+    Function {
+        f: MethodFn,
+        scope: Vec<Value>,
+    },
+    /// A method's activation object: its slot names and types.
+    Activation(&'static [(&'static str, &'static str)]),
 }
 
 struct Object {
@@ -804,6 +827,8 @@ pub struct Rt {
     /// Errors that ended a frame script or callback (logged, play goes on:
     /// the first guess at Iggy's behaviour, docs "Methods").
     pub errors: Vec<String>,
+    /// The scope chain of the closure being entered (`take_closure_scope`).
+    closure_scope: Vec<Value>,
 }
 
 impl Rt {
@@ -823,6 +848,7 @@ impl Rt {
             in_script: false,
             instances: 0,
             errors: Vec::new(),
+            closure_scope: Vec::new(),
         };
         rt.global = rt.alloc(None, Kind::Global);
         rt
@@ -1602,6 +1628,12 @@ impl Rt {
     /// A property by name: class traits, the builtin's own, then dynamic
     /// properties (`None`: absent).
     fn lookup(&mut self, o: u32, name: &str) -> Option<Value> {
+        if let Some(r) = self.lang_get(o, name) {
+            return Some(r.unwrap_or_else(|e| {
+                self.errors.push(e.0);
+                Value::Undefined
+            }));
+        }
         if let Some(c) = self.objs[o as usize].class {
             if let Some(i) = self.slot_index(c, name) {
                 return Some(self.objs[o as usize].slots[i].clone());
@@ -1719,8 +1751,14 @@ impl Rt {
         match ob.class {
             Some(c) => self.movie.classes[c].dynamic,
             None => {
-                matches!(&ob.kind, Kind::Global | Kind::Display(_))
-                    && !matches!(&ob.kind, Kind::Display(d) if !matches!(d.kind, DKind::Clip(_)))
+                matches!(
+                    &ob.kind,
+                    Kind::Global
+                        | Kind::Display(_)
+                        | Kind::Plain
+                        | Kind::Array(_)
+                        | Kind::MovieClass(_)
+                ) && !matches!(&ob.kind, Kind::Display(d) if !matches!(d.kind, DKind::Clip(_)))
             }
         }
     }
@@ -1738,6 +1776,9 @@ impl Rt {
             ));
         };
         let o = r.0;
+        if let Some(res) = self.lang_set(o, name, val.clone()) {
+            return res;
+        }
         if let Some(c) = self.objs[o as usize].class
             && let Some(i) = self.slot_index(c, name)
         {
@@ -1845,6 +1886,11 @@ impl Rt {
                 let (name, this) = (*name, this.clone());
                 self.builtin(name, &this, args)
             }
+            Kind::Function { f, scope } => {
+                let (f, scope) = (*f, scope.clone());
+                self.closure_scope = scope;
+                f(self, this.clone(), args)
+            }
             _ => {
                 let _ = this;
                 Err(type_error(1006, "value is not a function."))
@@ -1857,6 +1903,9 @@ impl Rt {
         let Value::Object(ObjRef(o)) = *this else {
             return Ok(Value::Undefined);
         };
+        if matches!(self.objs[o as usize].kind, Kind::Array(_)) {
+            return self.array_builtin(name, o, args);
+        }
         match name {
             "addFrameScript" => {
                 for pair in args.chunks(2) {
@@ -2034,6 +2083,7 @@ impl Rt {
             Value::Bool(b) => b.to_string(),
             Value::Int(i) => i.to_string(),
             Value::Number(n) => number_to_string(*n),
+            Value::Object(r) if let Some(s) = self.array_string(r.0) => return s,
             Value::Object(r) => match &self.objs[r.0 as usize].kind {
                 Kind::Display(d) if matches!(d.kind, DKind::Text { .. }) => {
                     "[object TextField]".to_owned()
@@ -2258,6 +2308,9 @@ mod tests {
             dynamic: true,
             slots: &[("box", "Shape")],
             methods: &[("hello", hello), ("register", register)],
+            getters: &[],
+            setters: &[],
+            statics: &[],
             init: ctor,
             cinit: noop,
         }],

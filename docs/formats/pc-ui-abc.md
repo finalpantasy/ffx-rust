@@ -534,3 +534,44 @@ Iggy-vs-Flash questions added (each for an original run's Iggy log):
 Next: milestone 3, `openingscreen` (66 opcodes, 143 classes, closures,
 the `getLocByStr`/`getFontBitmapSuffix` answers, `Finish`). Milestone 1b (the `UiPlayer` switch and
 drawing) can take all 13 movies now.
+
+## Milestone 3: `openingscreen` (in progress, 2026-12-09)
+
+Translator work list from `cargo run -p ffx-ui-abc --example abc-survey --
+openingscreen.swf` (every refused feature, not only the first): before this
+step 34 kinds (Coerce 21, ConstructProp 13, runtime names 13, getters 12,
+setters 10, IncLocalI 5, the `if*` compare branches, NewFunction 4,
+NewActivation 2, Get/SetSlot, NewArray/NewObject, Construct, AsTypeLate,
+IsTypeLate, PushDouble/PushNaN, one `arguments` method, 4 static methods).
+
+Added:
+
+- Translator: every compare branch (`ifeq` ... `ifstrictne`), `coerce`,
+  `coerce_s`, `convert_b/s`, `not`, `negate`, `increment`/`decrement`,
+  `inclocal_i`/`declocal_i`, `typeof`, `equals`, `strictequals`, the four
+  relational ops, `modulo`, `astypelate`/`istypelate`, `pushdouble`,
+  `pushnan`, `newarray`, `newobject`, `construct`, `constructprop`,
+  `getslot`/`setslot`, `newactivation` (the body's slot traits become the
+  activation's layout), `newfunction` (the method is translated after the
+  classes; the closure carries `scope.clone()`), `arguments`/`...rest` as an
+  `Array` local, `o[e]` (`MultinameL`) through `rt.key` and the by-name path,
+  instance getters/setters and static methods (`ClassDef::getters`,
+  `setters`, `statics`).
+- Runtime (`ffx-ui-rt/src/lang.rs`): `Plain`, `Array`, `Function` (scope
+  chain handed to the callee through `take_closure_scope`, which every
+  generated method calls first) and `Activation` objects; ECMA-262 3rd ed.
+  `==`, `===`, `<`, `<=`, `>=`; `is`/`as` over the class chain and the
+  builtin display classes; `new` of a non-display movie class, `Object`,
+  `Array`; `Array` `length`/index/`push`/`pop`/`join`/`indexOf`.
+
+The survey now lists nothing for `openingscreen`'s ABC. Not done yet:
+`openingscreen.swf` is not in `ffx-ui-native`'s `NATIVE` list (the
+runtime's builtins for it are the next work list: `Tween`'s timer and
+`ENTER_FRAME`, `getLocByStr`/`getFontBitmapSuffix` through `Rt::answer`, the
+1920x1080 stage), and `ui-native-compare` has no `openingscreen` run.
+Earlier runs: TOTAL 0 differences.
+
+Iggy-vs-Flash questions added: a getter reached through a scope lookup
+(`getlex`) runs once in Flash; the runtime's `find_prop` + `get_prop` runs
+it twice (harmless for `Tween`'s pure getters, to fix before any getter with
+side effects).

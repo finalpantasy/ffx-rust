@@ -10,7 +10,11 @@
 //! method and the op, so a movie either translates whole or not at all.
 
 // Code generators: long matches over the opcodes, one arm per op.
-#![allow(clippy::too_many_lines, clippy::match_same_arms)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::match_same_arms,
+    clippy::many_single_char_names
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -107,38 +111,53 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
         let file = Reader::new(bytes)
             .read()
             .map_err(|e| anyhow!("{name}: ABC {e:?}"))?;
-        let t = Translator { abc: &file };
+        let t = Translator::new(&file);
         let mut done = BTreeSet::new();
         for (ci, (inst, class)) in file.instances.iter().zip(&file.classes).enumerate() {
             let qname = t.name(inst.name);
             let mut slots = String::new();
             let mut meths = String::new();
+            let mut getters = String::new();
+            let mut setters = String::new();
+            let mut statics = String::new();
             for tr in &inst.traits {
                 let tname = t.bare(tr.name);
                 match &tr.kind {
                     TraitKind::Slot { type_name, .. } | TraitKind::Const { type_name, .. } => {
                         let _ = write!(slots, "({tname:?}, {:?}), ", t.bare(*type_name));
                     }
-                    TraitKind::Method { method, .. } => {
-                        let _ = write!(meths, "({tname:?}, m{} as MethodFn), ", method.0);
+                    TraitKind::Method { method, .. }
+                    | TraitKind::Getter { method, .. }
+                    | TraitKind::Setter { method, .. } => {
+                        let list = match &tr.kind {
+                            TraitKind::Method { .. } => &mut meths,
+                            TraitKind::Getter { .. } => &mut getters,
+                            _ => &mut setters,
+                        };
+                        let _ = write!(list, "({tname:?}, m{} as MethodFn), ", method.0);
                         t.method(&mut code, &mut ops, &mut done, *method, &qname, ci)?;
                         methods += 1;
                     }
                     _ => bail!(Unsupported {
                         method: format!("{qname}/{tname}"),
-                        what: "getter, setter or class trait".into()
+                        what: "class or function trait".into()
                     }),
                 }
             }
-            if class
-                .traits
-                .iter()
-                .any(|tr| !matches!(tr.kind, TraitKind::Slot { .. } | TraitKind::Const { .. }))
-            {
-                bail!(Unsupported {
-                    method: qname,
-                    what: "static methods".into()
-                });
+            for tr in &class.traits {
+                let tname = t.bare(tr.name);
+                match &tr.kind {
+                    TraitKind::Slot { .. } | TraitKind::Const { .. } => {}
+                    TraitKind::Method { method, .. } => {
+                        let _ = write!(statics, "({tname:?}, m{} as MethodFn), ", method.0);
+                        t.method(&mut code, &mut ops, &mut done, *method, &qname, ci)?;
+                        methods += 1;
+                    }
+                    _ => bail!(Unsupported {
+                        method: format!("{qname}/{tname}"),
+                        what: "static getter, setter or class trait".into()
+                    }),
+                }
             }
             t.method(&mut code, &mut ops, &mut done, inst.init_method, &qname, ci)?;
             t.method(
@@ -154,7 +173,7 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
             let _ = writeln!(
                 classes,
                 "    ClassDef {{ name: {qname:?}, local: {local:?}, super_name: {:?}, dynamic: {}, \
-                 slots: &[{slots}], methods: &[{meths}], init: m{}, cinit: m{} }},",
+                 slots: &[{slots}], methods: &[{meths}], getters: &[{getters}], setters: &[{setters}], statics: &[{statics}], init: m{}, cinit: m{} }},",
                 t.bare(inst.super_name),
                 !inst.is_sealed,
                 inst.init_method.0,
@@ -172,6 +191,22 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
             )?;
             methods += 1;
             let _ = write!(scripts, "m{}, ", s.init_method.0);
+        }
+        // `newfunction` bodies (closures), and the ones they name in turn
+        loop {
+            let next = t.closures.borrow_mut().pop();
+            let Some(mi) = next else { break };
+            if !done.contains(&mi) {
+                t.method(
+                    &mut code,
+                    &mut ops,
+                    &mut done,
+                    Index::new(mi),
+                    "closure",
+                    usize::MAX,
+                )?;
+                methods += 1;
+            }
         }
     }
     let code_lines = code.lines().count();
@@ -643,6 +678,41 @@ fn timeline(tags: &[swf::Tag<'_>], tables: &mut Tables) -> String {
 
 struct Translator<'a> {
     abc: &'a AbcFile,
+    /// Methods a `newfunction` named, translated after the classes.
+    closures: std::cell::RefCell<Vec<u32>>,
+    /// The current method's activation slots, `("name", "type"), ` each.
+    activation: std::cell::RefCell<String>,
+}
+
+impl<'a> Translator<'a> {
+    fn new(abc: &'a AbcFile) -> Self {
+        Translator {
+            abc,
+            closures: std::cell::RefCell::default(),
+            activation: std::cell::RefCell::default(),
+        }
+    }
+
+    /// 1 when the multiname takes its name from the stack (`o[e]`).
+    fn rt_name(&self, i: Index<Multiname>) -> usize {
+        usize::from(matches!(
+            self.multiname(i),
+            Some(Multiname::MultinameL { .. } | Multiname::MultinameLA { .. })
+        ))
+    }
+
+    /// A property op's name: `(statement before, name expression)`; a
+    /// runtime name is on the stack at `at` (the receiver just below).
+    fn prop(&self, i: Index<Multiname>, at: usize, label: &str) -> Result<(String, String)> {
+        if self.rt_name(i) == 1 {
+            Ok((
+                format!("let k = rt.key(&std::mem::take(&mut s{at}))?; "),
+                "&k".to_owned(),
+            ))
+        } else {
+            Ok((String::new(), self.operand(i, label)?))
+        }
+    }
 }
 
 /// What an instruction does to control flow.
@@ -759,12 +829,6 @@ impl Translator<'_> {
             .context("method index")?;
         let label = format!("{owner}/m{}", index.0);
         let body = self.body(m).with_context(|| format!("{label}: no body"))?;
-        if m.flags.bits() & 0x05 != 0 {
-            bail!(Unsupported {
-                method: label,
-                what: "arguments / rest parameters".into()
-            });
-        }
         if !body.exceptions.is_empty() {
             bail!(Unsupported {
                 method: label,
@@ -798,9 +862,20 @@ impl Translator<'_> {
         let mut flows = Vec::with_capacity(ops.len());
         for (_, op, end) in &ops {
             flows.push(match op {
-                Op::IfNgt { offset } | Op::IfTrue { offset } | Op::IfFalse { offset } => {
-                    Flow::Branch(target(*end, *offset)?)
-                }
+                Op::IfNgt { offset }
+                | Op::IfTrue { offset }
+                | Op::IfFalse { offset }
+                | Op::IfEq { offset }
+                | Op::IfNe { offset }
+                | Op::IfLt { offset }
+                | Op::IfLe { offset }
+                | Op::IfGt { offset }
+                | Op::IfGe { offset }
+                | Op::IfNlt { offset }
+                | Op::IfNle { offset }
+                | Op::IfNge { offset }
+                | Op::IfStrictEq { offset }
+                | Op::IfStrictNe { offset } => Flow::Branch(target(*end, *offset)?),
                 Op::Jump { offset } => Flow::Jump(target(*end, *offset)?),
                 Op::ReturnVoid | Op::ReturnValue => Flow::Return,
                 _ => Flow::Next,
@@ -835,7 +910,7 @@ impl Translator<'_> {
             let end = starts.get(b + 1).copied().unwrap_or(ops.len());
             for i in starts[b]..end {
                 depth_at[i] = d;
-                let (pops, pushes) = effect(&ops[i].1, &label)?;
+                let (pops, pushes) = self.effect(&ops[i].1, &label)?;
                 d = d
                     .checked_sub(pops)
                     .with_context(|| format!("{label}: stack underflow at op {i}"))?
@@ -880,7 +955,7 @@ impl Translator<'_> {
             "fn m{}(rt: &mut Rt, this: Value, args: &[Value]) -> AsResult<Value> {{",
             index.0
         );
-        let _ = writeln!(out, "let mut scope: Vec<Value> = Vec::new();");
+        let _ = writeln!(out, "let mut scope: Vec<Value> = rt.take_closure_scope();");
         let _ = writeln!(out, "let mut l0 = this;");
         let nparams = m.params.len();
         for (k, p) in m.params.iter().enumerate() {
@@ -891,9 +966,43 @@ impl Translator<'_> {
                 self.bare(p.kind)
             );
         }
-        for k in nparams + 1..body.num_locals as usize {
+        let mut first_free = nparams + 1;
+        if m.flags.bits() & 0x05 != 0 {
+            // `arguments` (0x01: every argument) or `...rest` (0x04: the
+            // ones past the declared parameters), an `Array` in the next local
+            let from = if m.flags.bits() & 0x04 != 0 {
+                nparams
+            } else {
+                0
+            };
+            let _ = writeln!(
+                out,
+                "let mut l{first_free} = rt.new_array(args.get({from}..).unwrap_or(&[]).to_vec());"
+            );
+            first_free += 1;
+        }
+        for k in first_free..body.num_locals as usize {
             let _ = writeln!(out, "let mut l{k} = Value::Undefined;");
         }
+        let mut act = String::new();
+        let mut slots: Vec<_> = body
+            .traits
+            .iter()
+            .filter_map(|tr| match &tr.kind {
+                TraitKind::Slot {
+                    slot_id, type_name, ..
+                }
+                | TraitKind::Const {
+                    slot_id, type_name, ..
+                } => Some((*slot_id, self.bare(tr.name), self.bare(*type_name))),
+                _ => None,
+            })
+            .collect();
+        slots.sort_by_key(|s| s.0);
+        for (_, n, ty) in slots {
+            let _ = write!(act, "({n:?}, {ty:?}), ");
+        }
+        *self.activation.borrow_mut() = act;
         for k in 0..max_depth {
             let _ = writeln!(out, "let mut s{k} = Value::Undefined;");
         }
@@ -916,6 +1025,21 @@ impl Translator<'_> {
                     Flow::Branch(tg) => {
                         let cond = match &ops[i].1 {
                             Op::IfNgt { .. } => format!("!rt.gt(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfEq { .. } => format!("rt.equals(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfNe { .. } => format!("!rt.equals(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfStrictEq { .. } => {
+                                format!("rt.strict_equals(&s{}, &s{})", d - 2, d - 1)
+                            }
+                            Op::IfStrictNe { .. } => {
+                                format!("!rt.strict_equals(&s{}, &s{})", d - 2, d - 1)
+                            }
+                            Op::IfLt { .. } => format!("rt.lt(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfNlt { .. } => format!("!rt.lt(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfGt { .. } => format!("rt.gt(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfLe { .. } => format!("rt.le(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfNle { .. } => format!("!rt.le(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfGe { .. } => format!("rt.ge(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfNge { .. } => format!("!rt.ge(&s{}, &s{})?", d - 2, d - 1),
                             Op::IfTrue { .. } => format!("s{}.to_bool()", d - 1),
                             _ => format!("!s{}.to_bool()", d - 1),
                         };
@@ -979,40 +1103,120 @@ impl Translator<'_> {
                     self.operand(*index, label)?
                 )
             }
-            Op::GetProperty { index } => format!(
-                "s{0} = rt.get_prop(&s{0}, {1})?;",
-                d - 1,
-                self.operand(*index, label)?
-            ),
-            Op::SetProperty { index } => format!(
-                "rt.set_prop(&s{}, {}, {})?;",
-                d - 2,
-                self.operand(*index, label)?,
-                t(d - 1)
-            ),
-            Op::InitProperty { index } => format!(
-                "rt.init_prop(&s{}, {}, {})?;",
-                d - 2,
-                self.operand(*index, label)?,
-                t(d - 1)
-            ),
-            Op::CallPropVoid { index, num_args } => {
+            Op::GetProperty { index } => {
+                let r = self.rt_name(*index);
+                let (pre, name) = self.prop(*index, d - 1, label)?;
+                format!("{pre}s{0} = rt.get_prop(&s{0}, {name})?;", d - 1 - r)
+            }
+            Op::SetProperty { index } | Op::InitProperty { index } => {
+                let r = self.rt_name(*index);
+                let (pre, name) = self.prop(*index, d - 2, label)?;
+                let f = if matches!(op, Op::SetProperty { .. }) {
+                    "set_prop"
+                } else {
+                    "init_prop"
+                };
+                format!("{pre}rt.{f}(&s{}, {name}, {})?;", d - 2 - r, t(d - 1))
+            }
+            Op::CallPropVoid { index, num_args } | Op::CallProperty { index, num_args } => {
                 let n = *num_args as usize;
+                let r = self.rt_name(*index);
+                let (pre, name) = self.prop(*index, d - n - 1, label)?;
+                let lhs = if matches!(op, Op::CallProperty { .. }) {
+                    format!("s{} = ", d - n - 1 - r)
+                } else {
+                    String::new()
+                };
                 format!(
-                    "rt.call_prop(&s{}, {}, &[{}])?;",
-                    d - n - 1,
-                    self.operand(*index, label)?,
+                    "{pre}{lhs}rt.call_prop(&s{}, {name}, &[{}])?;",
+                    d - n - 1 - r,
                     args(n)
                 )
             }
-            Op::CallProperty { index, num_args } => {
+            Op::ConstructProp { index, num_args } => {
                 let n = *num_args as usize;
+                let r = self.rt_name(*index);
+                let (pre, name) = self.prop(*index, d - n - 1, label)?;
                 format!(
-                    "s{0} = rt.call_prop(&s{0}, {1}, &[{2}])?;",
-                    d - n - 1,
-                    self.operand(*index, label)?,
+                    "{pre}s{0} = rt.construct_prop(&s{0}, {name}, &[{1}])?;",
+                    d - n - 1 - r,
                     args(n)
                 )
+            }
+            Op::Construct { num_args } => {
+                let n = *num_args as usize;
+                format!("s{0} = rt.construct(&s{0}, &[{1}])?;", d - n - 1, args(n))
+            }
+            Op::NewArray { num_args } => {
+                let n = *num_args as usize;
+                format!("s{} = rt.new_array(vec![{}]);", d - n, args(n))
+            }
+            Op::NewObject { num_args } => {
+                let n = 2 * *num_args as usize;
+                format!("s{} = rt.new_object(vec![{}])?;", d - n, args(n))
+            }
+            Op::NewActivation => {
+                format!("s{d} = rt.new_activation(&[{}]);", self.activation.borrow())
+            }
+            Op::NewFunction { index } => {
+                self.closures.borrow_mut().push(index.0);
+                format!("s{d} = rt.new_function(m{}, scope.clone());", index.0)
+            }
+            Op::GetSlot { index } => format!("s{0} = rt.get_slot(&s{0}, {index})?;", d - 1),
+            Op::SetSlot { index } => format!("rt.set_slot(&s{}, {index}, {})?;", d - 2, t(d - 1)),
+            Op::PushDouble { value } => {
+                let v = self
+                    .abc
+                    .constant_pool
+                    .doubles
+                    .get((value.0 as usize).wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(f64::NAN);
+                format!("s{d} = Value::Number(f64::from_bits({:#x}));", v.to_bits())
+            }
+            Op::PushNaN => format!("s{d} = Value::Number(f64::NAN);"),
+            Op::IncLocalI { index } => {
+                format!("l{index} = Value::Int(rt.to_int32(&l{index})?.wrapping_add(1));")
+            }
+            Op::DecLocalI { index } => {
+                format!("l{index} = Value::Int(rt.to_int32(&l{index})?.wrapping_sub(1));")
+            }
+            Op::Coerce { index } => format!(
+                "s{0} = rt.coerce({1}, {2:?})?;",
+                d - 1,
+                t(d - 1),
+                self.bare(*index)
+            ),
+            Op::CoerceS => format!("s{0} = rt.coerce({1}, \"String\")?;", d - 1, t(d - 1)),
+            Op::ConvertS => format!("s{0} = Value::Str(rt.to_string(&s{0}).into());", d - 1),
+            Op::ConvertB => format!("s{0} = Value::Bool(s{0}.to_bool());", d - 1),
+            Op::Not => format!("s{0} = Value::Bool(!s{0}.to_bool());", d - 1),
+            Op::Negate => format!("s{0} = Value::Number(-rt.to_number(&s{0})?);", d - 1),
+            Op::Increment => format!("s{0} = Value::Number(rt.to_number(&s{0})? + 1.0);", d - 1),
+            Op::Decrement => format!("s{0} = Value::Number(rt.to_number(&s{0})? - 1.0);", d - 1),
+            Op::TypeOf => format!("s{0} = Value::str(rt.type_of(&s{0}));", d - 1),
+            Op::AsTypeLate
+            | Op::IsTypeLate
+            | Op::Equals
+            | Op::StrictEquals
+            | Op::GreaterThan
+            | Op::GreaterEquals
+            | Op::LessThan
+            | Op::LessEquals
+            | Op::Modulo => {
+                let (a, b) = (d - 2, d - 1);
+                let e = match op {
+                    Op::AsTypeLate => format!("rt.as_type(&s{a}, &s{b})?"),
+                    Op::IsTypeLate => format!("Value::Bool(rt.is_type(&s{a}, &s{b})?)"),
+                    Op::Equals => format!("Value::Bool(rt.equals(&s{a}, &s{b})?)"),
+                    Op::StrictEquals => format!("Value::Bool(rt.strict_equals(&s{a}, &s{b}))"),
+                    Op::GreaterThan => format!("Value::Bool(rt.gt(&s{a}, &s{b})?)"),
+                    Op::GreaterEquals => format!("Value::Bool(rt.ge(&s{a}, &s{b})?)"),
+                    Op::LessThan => format!("Value::Bool(rt.lt(&s{a}, &s{b})?)"),
+                    Op::LessEquals => format!("Value::Bool(rt.le(&s{a}, &s{b})?)"),
+                    _ => format!("Value::Number(rt.to_number(&s{a})? % rt.to_number(&s{b})?)"),
+                };
+                format!("s{a} = {e}; s{b} = Value::Undefined;")
             }
             Op::ConstructSuper { num_args } => {
                 let n = *num_args as usize;
@@ -1080,51 +1284,217 @@ impl Translator<'_> {
 }
 
 /// (values popped, values pushed) of an instruction.
-fn effect(op: &Op, label: &str) -> Result<(usize, usize)> {
-    Ok(match op {
-        Op::GetLocal { .. }
-        | Op::GetScopeObject { .. }
-        | Op::GetLex { .. }
-        | Op::FindPropStrict { .. }
-        | Op::FindProperty { .. }
-        | Op::PushByte { .. }
-        | Op::PushShort { .. }
-        | Op::PushString { .. }
-        | Op::PushNull
-        | Op::PushUndefined
-        | Op::PushTrue
-        | Op::PushFalse
-        | Op::Dup => (0, 1),
-        Op::SetLocal { .. } | Op::PushScope | Op::Pop | Op::IfTrue { .. } | Op::IfFalse { .. } => {
-            (1, 0)
+impl Translator<'_> {
+    #[allow(clippy::unused_self)]
+    fn effect(&self, op: &Op, label: &str) -> Result<(usize, usize)> {
+        Ok(match op {
+            Op::GetLocal { .. }
+            | Op::GetScopeObject { .. }
+            | Op::GetLex { .. }
+            | Op::FindPropStrict { .. }
+            | Op::FindProperty { .. }
+            | Op::PushByte { .. }
+            | Op::PushShort { .. }
+            | Op::PushString { .. }
+            | Op::PushNull
+            | Op::PushUndefined
+            | Op::PushTrue
+            | Op::PushFalse
+            | Op::Dup => (0, 1),
+            Op::SetLocal { .. }
+            | Op::PushScope
+            | Op::Pop
+            | Op::IfTrue { .. }
+            | Op::IfFalse { .. } => (1, 0),
+            Op::ReturnValue => (1, 0),
+            Op::Kill { .. }
+            | Op::PopScope
+            | Op::ReturnVoid
+            | Op::Jump { .. }
+            | Op::CoerceA
+            | Op::Label
+            | Op::Nop => (0, 0),
+            Op::NewClass { .. } | Op::DecrementI | Op::IncrementI | Op::ConvertI | Op::ConvertD => {
+                (1, 1)
+            }
+            Op::SetProperty { index } | Op::InitProperty { index } => (2 + self.rt_name(*index), 0),
+            Op::IfNgt { .. }
+            | Op::IfEq { .. }
+            | Op::IfNe { .. }
+            | Op::IfLt { .. }
+            | Op::IfLe { .. }
+            | Op::IfGt { .. }
+            | Op::IfGe { .. }
+            | Op::IfNlt { .. }
+            | Op::IfNle { .. }
+            | Op::IfNge { .. }
+            | Op::IfStrictEq { .. }
+            | Op::IfStrictNe { .. }
+            | Op::SetSlot { .. } => (2, 0),
+            Op::Add | Op::Subtract | Op::Multiply | Op::Divide => (2, 1),
+            Op::Swap => (2, 2),
+            Op::CallPropVoid { num_args, index } => {
+                (*num_args as usize + 1 + self.rt_name(*index), 0)
+            }
+            Op::CallProperty { num_args, index } => {
+                (*num_args as usize + 1 + self.rt_name(*index), 1)
+            }
+            Op::ConstructSuper { num_args } => (*num_args as usize + 1, 0),
+            Op::GetProperty { index } => (1 + self.rt_name(*index), 1),
+            Op::PushDouble { .. } | Op::PushNaN | Op::NewActivation | Op::NewFunction { .. } => {
+                (0, 1)
+            }
+            Op::IncLocalI { .. } | Op::DecLocalI { .. } => (0, 0),
+            Op::Coerce { .. }
+            | Op::CoerceS
+            | Op::ConvertB
+            | Op::ConvertS
+            | Op::Decrement
+            | Op::Increment
+            | Op::Negate
+            | Op::Not
+            | Op::TypeOf
+            | Op::GetSlot { .. } => (1, 1),
+            Op::AsTypeLate
+            | Op::IsTypeLate
+            | Op::Equals
+            | Op::StrictEquals
+            | Op::GreaterThan
+            | Op::GreaterEquals
+            | Op::LessThan
+            | Op::LessEquals
+            | Op::Modulo => (2, 1),
+            Op::NewArray { num_args } => (*num_args as usize, 1),
+            Op::NewObject { num_args } => (2 * *num_args as usize, 1),
+            Op::Construct { num_args } => (*num_args as usize + 1, 1),
+            Op::ConstructProp { index, num_args } => {
+                (*num_args as usize + 1 + self.rt_name(*index), 1)
+            }
+            other => {
+                let n = format!("{other:?}");
+                let n = n.split([' ', '{', '(']).next().unwrap_or(&n).to_owned();
+                bail!(Unsupported {
+                    method: label.to_owned(),
+                    what: format!("opcode {n}")
+                })
+            }
+        })
+    }
+}
+
+/// Every feature [`generate`] would refuse in a movie, not only the first:
+/// `(feature, sites, first method)`, sorted by feature. The work list for
+/// the next movie (`examples/abc-survey.rs`).
+///
+/// # Errors
+/// Not a SWF or ABC that does not read.
+pub fn survey(name: &str, data: &[u8]) -> Result<Vec<(String, usize, String)>> {
+    let buf = swf::decompress_swf(data).map_err(|e| anyhow!("{name}: {e}"))?;
+    let parsed = swf::parse_swf(&buf).map_err(|e| anyhow!("{name}: {e}"))?;
+    let mut tables = Tables {
+        version: parsed.header.version(),
+        ..Tables::default()
+    };
+    let _ = timeline(&parsed.tags, &mut tables);
+    let mut found: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut note = |what: String, at: &str| {
+        let e = found.entry(what).or_insert_with(|| (0, at.to_owned()));
+        e.0 += 1;
+    };
+    for what in &tables.unsupported {
+        note(format!("timeline: {what}"), "timeline");
+    }
+    let abcs: Vec<&[u8]> = parsed
+        .tags
+        .iter()
+        .filter_map(|tag| match tag {
+            swf::Tag::DoAbc(b) => Some(*b),
+            swf::Tag::DoAbc2(d) => Some(d.data),
+            _ => None,
+        })
+        .collect();
+    if abcs.len() > 1 {
+        note(format!("{} DoABC blocks", abcs.len()), name);
+    }
+    for bytes in abcs {
+        let file = Reader::new(bytes)
+            .read()
+            .map_err(|e| anyhow!("{name}: ABC {e:?}"))?;
+        let t = Translator::new(&file);
+        let kind = |k: &TraitKind| match k {
+            TraitKind::Slot { .. } | TraitKind::Const { .. } => None,
+            TraitKind::Method { .. } => Some("method"),
+            TraitKind::Getter { .. } => Some("getter"),
+            TraitKind::Setter { .. } => Some("setter"),
+            TraitKind::Class { .. } => Some("class trait"),
+            TraitKind::Function { .. } => Some("function trait"),
+        };
+        for (inst, class) in file.instances.iter().zip(&file.classes) {
+            let qname = t.name(inst.name);
+            for tr in &inst.traits {
+                if let Some(k) =
+                    kind(&tr.kind).filter(|k| !matches!(*k, "method" | "getter" | "setter"))
+                {
+                    note(
+                        format!("instance {k}"),
+                        &format!("{qname}/{}", t.bare(tr.name)),
+                    );
+                }
+            }
+            for tr in &class.traits {
+                if let Some(k) = kind(&tr.kind).filter(|k| *k != "method") {
+                    note(
+                        format!("static {k}"),
+                        &format!("{qname}/{}", t.bare(tr.name)),
+                    );
+                }
+            }
         }
-        Op::ReturnValue => (1, 0),
-        Op::Kill { .. }
-        | Op::PopScope
-        | Op::ReturnVoid
-        | Op::Jump { .. }
-        | Op::CoerceA
-        | Op::Label
-        | Op::Nop => (0, 0),
-        Op::GetProperty { .. }
-        | Op::NewClass { .. }
-        | Op::DecrementI
-        | Op::IncrementI
-        | Op::ConvertI
-        | Op::ConvertD => (1, 1),
-        Op::SetProperty { .. } | Op::InitProperty { .. } | Op::IfNgt { .. } => (2, 0),
-        Op::Add | Op::Subtract | Op::Multiply | Op::Divide => (2, 1),
-        Op::Swap => (2, 2),
-        Op::CallPropVoid { num_args, .. } => (*num_args as usize + 1, 0),
-        Op::CallProperty { num_args, .. } => (*num_args as usize + 1, 1),
-        Op::ConstructSuper { num_args } => (*num_args as usize + 1, 0),
-        other => {
-            let n = format!("{other:?}");
-            let n = n.split([' ', '{', '(']).next().unwrap_or(&n).to_owned();
-            bail!(Unsupported {
-                method: label.to_owned(),
-                what: format!("opcode {n}")
-            })
+        for (mi, m) in file.methods.iter().enumerate() {
+            let Some(body) = t.body(m) else { continue };
+            let label = format!("m{mi}");
+            if !body.exceptions.is_empty() {
+                note("exception handlers".into(), &label);
+            }
+            let code = &body.code[..];
+            let mut r = Reader::new(code);
+            while !r.as_slice().is_empty() {
+                let Ok(op) = r.read_op() else {
+                    note("undecodable op".into(), &label);
+                    break;
+                };
+                if matches!(
+                    op,
+                    Op::Jump { .. }
+                        | Op::IfTrue { .. }
+                        | Op::IfFalse { .. }
+                        | Op::IfEq { .. }
+                        | Op::IfNe { .. }
+                        | Op::IfLt { .. }
+                        | Op::IfLe { .. }
+                        | Op::IfGt { .. }
+                        | Op::IfGe { .. }
+                        | Op::IfNlt { .. }
+                        | Op::IfNle { .. }
+                        | Op::IfNgt { .. }
+                        | Op::IfNge { .. }
+                        | Op::IfStrictEq { .. }
+                        | Op::IfStrictNe { .. }
+                ) {
+                    continue;
+                }
+                let err = t
+                    .effect(&op, &label)
+                    .err()
+                    .or_else(|| t.op(&op, 64, &label, 0).err());
+                if let Some(e) = err {
+                    let what = e
+                        .downcast_ref::<Unsupported>()
+                        .map_or_else(|| format!("{e}"), |u| u.what.clone());
+                    note(what, &label);
+                }
+            }
         }
-    })
+    }
+    Ok(found.into_iter().map(|(k, (n, at))| (k, n, at)).collect())
 }

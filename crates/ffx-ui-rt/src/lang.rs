@@ -1,0 +1,442 @@
+//! The language part milestone 3 adds (`docs/formats/pc-ui-abc.md`,
+//! "Milestone 3"): closures and activation objects, accessors, static
+//! methods, `Array`/`Object` literals, `new`, runtime names, ECMA-262
+//! equality and relational comparison, `as`/`is`.
+
+#![allow(clippy::match_same_arms, clippy::unnecessary_wraps)]
+
+use super::{
+    AsError, AsResult, BUILTIN_CLASSES, Kind, MethodFn, ObjRef, Rt, Value, number_to_string,
+    set_dynamic, type_error,
+};
+
+impl Rt {
+    /// The scope chain a closure was created with; empty for other methods.
+    /// Every generated method calls this first.
+    pub fn take_closure_scope(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.closure_scope)
+    }
+
+    /// `newfunction`: a `Function` holding the method and the scope chain.
+    pub fn new_function(&mut self, f: MethodFn, scope: Vec<Value>) -> Value {
+        self.obj(None, Kind::Function { f, scope })
+    }
+
+    /// `newactivation`: an object with the method's captured locals as slots.
+    pub fn new_activation(&mut self, slots: &'static [(&'static str, &'static str)]) -> Value {
+        let k = self.alloc(None, Kind::Activation(slots));
+        self.objs[k as usize].slots = slots.iter().map(|(_, t)| super::slot_default(t)).collect();
+        Value::Object(ObjRef(k))
+    }
+
+    /// `getslot` (slot ids count from 1).
+    ///
+    /// # Errors
+    /// A null receiver.
+    pub fn get_slot(&mut self, o: &Value, id: u32) -> AsResult<Value> {
+        let Value::Object(r) = o else {
+            return Err(null_ref());
+        };
+        Ok(self.objs[r.0 as usize]
+            .slots
+            .get((id as usize).wrapping_sub(1))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// `setslot`.
+    ///
+    /// # Errors
+    /// A null receiver or a failed coercion to the slot's type.
+    pub fn set_slot(&mut self, o: &Value, id: u32, v: Value) -> AsResult<()> {
+        let Value::Object(r) = o else {
+            return Err(null_ref());
+        };
+        let i = (id as usize).wrapping_sub(1);
+        let ty = match &self.objs[r.0 as usize].kind {
+            Kind::Activation(s) => s.get(i).map_or("*", |(_, t)| *t),
+            _ => "*",
+        };
+        let v = self.coerce(v, ty)?;
+        if let Some(s) = self.objs[r.0 as usize].slots.get_mut(i) {
+            *s = v;
+        }
+        Ok(())
+    }
+
+    pub fn new_array(&mut self, items: Vec<Value>) -> Value {
+        self.obj(None, Kind::Array(items))
+    }
+
+    /// `newobject`: name/value pairs.
+    ///
+    /// # Errors
+    /// None in practice (names are converted with `ToString`).
+    pub fn new_object(&mut self, pairs: Vec<Value>) -> AsResult<Value> {
+        let o = self.alloc(None, Kind::Plain);
+        let mut it = pairs.into_iter();
+        while let (Some(k), Some(v)) = (it.next(), it.next()) {
+            let k = self.key(&k)?;
+            set_dynamic(&mut self.objs[o as usize].dynamic, &k, v);
+        }
+        Ok(Value::Object(ObjRef(o)))
+    }
+
+    /// A runtime name (`o[e]`) as the property name.
+    ///
+    /// # Errors
+    /// None (kept fallible for `toString` on objects later).
+    pub fn key(&mut self, v: &Value) -> AsResult<String> {
+        Ok(String::from_utf16_lossy(&self.to_string(v)))
+    }
+
+    /// `construct`: `new f(args)` on a class value.
+    ///
+    /// # Errors
+    /// Not a constructor, a builtin class the runtime does not model yet, or
+    /// the constructor's error.
+    pub fn construct(&mut self, f: &Value, args: &[Value]) -> AsResult<Value> {
+        let Value::Object(r) = f else {
+            return Err(type_error(
+                1007,
+                "Instantiation attempted on a non-constructor.",
+            ));
+        };
+        match self.objs[r.0 as usize].kind {
+            Kind::MovieClass(c) => {
+                if self.display_class(c) {
+                    return Err(AsError(format!(
+                        "unsupported: new {} (a display class) from code",
+                        self.movie.classes[c].name
+                    )));
+                }
+                let o = Value::Object(ObjRef(self.alloc(Some(c), Kind::Plain)));
+                (self.movie.classes[c].init)(self, o.clone(), args)?;
+                Ok(o)
+            }
+            Kind::BuiltinClass("Object") => Ok(self.obj(None, Kind::Plain)),
+            Kind::BuiltinClass("Array") => {
+                if let [Value::Int(n)] = args {
+                    let n = usize::try_from(*n).unwrap_or(0);
+                    return Ok(self.new_array(vec![Value::Undefined; n]));
+                }
+                Ok(self.new_array(args.to_vec()))
+            }
+            Kind::BuiltinClass(n) => Err(AsError(format!("unsupported: new {n}"))),
+            _ => Err(type_error(
+                1007,
+                "Instantiation attempted on a non-constructor.",
+            )),
+        }
+    }
+
+    /// `constructprop`.
+    ///
+    /// # Errors
+    /// As [`Rt::get_prop`] and [`Rt::construct`].
+    pub fn construct_prop(&mut self, o: &Value, name: &str, args: &[Value]) -> AsResult<Value> {
+        let f = self.get_prop(o, name)?;
+        self.construct(&f, args)
+    }
+
+    /// Whether a movie class extends a builtin display class.
+    fn display_class(&self, c: usize) -> bool {
+        self.chain(c).iter().any(|&k| {
+            matches!(
+                self.movie.classes[k].super_name,
+                "MovieClip" | "Sprite" | "DisplayObject" | "Shape" | "TextField"
+            )
+        })
+    }
+
+    /// ECMA-262 3rd ed. 11.9.6 strict equality.
+    #[must_use]
+    #[allow(clippy::float_cmp)]
+    pub fn strict_equals(&self, a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Int(x), Value::Number(y)) | (Value::Number(y), Value::Int(x)) => {
+                f64::from(*x) == *y
+            }
+            _ => a == b,
+        }
+    }
+
+    /// ECMA-262 3rd ed. 11.9.3 abstract equality.
+    ///
+    /// # Errors
+    /// None in practice (`ToNumber` of a primitive).
+    #[allow(clippy::float_cmp)]
+    pub fn equals(&mut self, a: &Value, b: &Value) -> AsResult<bool> {
+        use Value::{Bool, Int, Null, Number, Object, Str, Undefined};
+        Ok(match (a, b) {
+            (Undefined | Null, Undefined | Null) => true,
+            (Undefined | Null, _) | (_, Undefined | Null) => false,
+            (Int(_) | Number(_), Int(_) | Number(_)) => self.to_number(a)? == self.to_number(b)?,
+            (Str(x), Str(y)) => x == y,
+            (Object(x), Object(y)) => x == y,
+            (Bool(x), Bool(y)) => x == y,
+            (Object(_), _) | (_, Object(_)) => {
+                let (sa, sb) = (self.to_string(a), self.to_string(b));
+                if matches!(a, Str(_)) || matches!(b, Str(_)) {
+                    sa == sb
+                } else {
+                    self.to_number(&Value::Str(sa.into()))?
+                        == self.to_number(&Value::Str(sb.into()))?
+                }
+            }
+            _ => self.to_number(a)? == self.to_number(b)?,
+        })
+    }
+
+    /// `a < b` (11.8.5; `undefined`, from a NaN, is false).
+    ///
+    /// # Errors
+    /// As [`Rt::to_number`].
+    pub fn lt(&mut self, a: &Value, b: &Value) -> AsResult<bool> {
+        if let (Value::Str(x), Value::Str(y)) = (a, b) {
+            return Ok(x < y);
+        }
+        Ok(self.to_number(a)? < self.to_number(b)?)
+    }
+
+    /// `a <= b`: `!(b < a)` unless the comparison is undefined (a NaN).
+    ///
+    /// # Errors
+    /// As [`Rt::to_number`].
+    pub fn le(&mut self, a: &Value, b: &Value) -> AsResult<bool> {
+        if let (Value::Str(x), Value::Str(y)) = (a, b) {
+            return Ok(x <= y);
+        }
+        Ok(self.to_number(a)? <= self.to_number(b)?)
+    }
+
+    /// `a >= b`.
+    ///
+    /// # Errors
+    /// As [`Rt::to_number`].
+    pub fn ge(&mut self, a: &Value, b: &Value) -> AsResult<bool> {
+        self.le(b, a)
+    }
+
+    /// `typeof`.
+    #[must_use]
+    pub fn type_of(&self, v: &Value) -> &'static str {
+        match v {
+            Value::Undefined => "undefined",
+            Value::Null => "object",
+            Value::Bool(_) => "boolean",
+            Value::Int(_) | Value::Number(_) => "number",
+            Value::Str(_) => "string",
+            Value::Object(r) => match self.objs[r.0 as usize].kind {
+                Kind::Function { .. } | Kind::Method { .. } | Kind::Builtin { .. } => "function",
+                _ => "object",
+            },
+        }
+    }
+
+    /// `istypelate`: `v is t`.
+    ///
+    /// # Errors
+    /// `t` not a class.
+    pub fn is_type(&mut self, v: &Value, t: &Value) -> AsResult<bool> {
+        let Value::Object(tr) = t else {
+            return Err(type_error(
+                1041,
+                "The right-hand side of operator must be a class.",
+            ));
+        };
+        let class = match self.objs[tr.0 as usize].kind {
+            Kind::MovieClass(c) => Ok(c),
+            Kind::BuiltinClass(n) => Err(n),
+            _ => {
+                return Err(type_error(
+                    1041,
+                    "The right-hand side of operator must be a class.",
+                ));
+            }
+        };
+        Ok(match (v, class) {
+            (Value::Object(r), Ok(c)) => self.objs[r.0 as usize]
+                .class
+                .is_some_and(|k| self.chain(k).contains(&c)),
+            (Value::Object(_), Err("Object")) => true,
+            (Value::Object(r), Err(n)) => {
+                let ob = &self.objs[r.0 as usize];
+                match &ob.kind {
+                    Kind::Array(_) => n == "Array",
+                    Kind::Function { .. } | Kind::Method { .. } => n == "Function",
+                    Kind::Display(d) => match d.kind {
+                        super::DKind::Clip(_) => BUILTIN_CLASSES[1..8].contains(&n),
+                        super::DKind::Text { .. } => {
+                            matches!(n, "TextField" | "InteractiveObject")
+                                || BUILTIN_CLASSES[1..3].contains(&n)
+                        }
+                        super::DKind::Static(_) => {
+                            matches!(n, "Shape") || BUILTIN_CLASSES[1..3].contains(&n)
+                        }
+                    },
+                    _ => false,
+                }
+            }
+            (Value::Int(_) | Value::Number(_), Err("Number"))
+            | (Value::Bool(_), Err("Boolean"))
+            | (Value::Str(_), Err("String" | "Object")) => true,
+            (Value::Int(_), Err("int" | "Object")) => true,
+            (Value::Int(i), Err("uint")) => *i >= 0,
+            (Value::Number(n), Err("int")) => n.fract() == 0.0 && n.abs() < 2_147_483_648.0,
+            _ => false,
+        })
+    }
+
+    /// `astypelate`: `v as t` (null when `v` is not a `t`).
+    ///
+    /// # Errors
+    /// `t` not a class.
+    pub fn as_type(&mut self, v: &Value, t: &Value) -> AsResult<Value> {
+        Ok(if self.is_type(v, t)? {
+            v.clone()
+        } else {
+            Value::Null
+        })
+    }
+
+    /// Getter, static method, activation slot or `Array` member, before the
+    /// generic lookup.
+    pub(super) fn lang_get(&mut self, o: u32, name: &str) -> Option<AsResult<Value>> {
+        let this = Value::Object(ObjRef(o));
+        if let Some(c) = self.objs[o as usize].class
+            && let Some(f) = self.accessor(c, name, false)
+        {
+            return Some(f(self, this, &[]));
+        }
+        match &self.objs[o as usize].kind {
+            Kind::MovieClass(c) => {
+                let f = self.movie.classes[*c]
+                    .statics
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, f)| *f)?;
+                Some(Ok(self.obj(None, Kind::Method { f, this })))
+            }
+            Kind::Activation(s) => {
+                let i = s.iter().position(|(n, _)| *n == name)?;
+                Some(Ok(self.objs[o as usize].slots[i].clone()))
+            }
+            Kind::Array(items) => {
+                if name == "length" {
+                    return Some(Ok(Value::Int(
+                        i32::try_from(items.len()).unwrap_or(i32::MAX),
+                    )));
+                }
+                if let Ok(i) = name.parse::<usize>() {
+                    return Some(Ok(items.get(i).cloned().unwrap_or_default()));
+                }
+                let n = *["push", "pop", "join", "indexOf"]
+                    .iter()
+                    .find(|k| **k == name)?;
+                Some(Ok(self.obj(None, Kind::Builtin { name: n, this })))
+            }
+            _ => None,
+        }
+    }
+
+    /// Setter, activation slot or `Array` element, before the generic store.
+    pub(super) fn lang_set(&mut self, o: u32, name: &str, v: Value) -> Option<AsResult<()>> {
+        if let Some(c) = self.objs[o as usize].class
+            && let Some(f) = self.accessor(c, name, true)
+        {
+            return Some(f(self, Value::Object(ObjRef(o)), &[v]).map(|_| ()));
+        }
+        match &self.objs[o as usize].kind {
+            Kind::Activation(s) => {
+                let (i, ty) = s
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _))| *n == name)
+                    .map(|(i, (_, t))| (i, *t))?;
+                Some(
+                    self.coerce(v, ty)
+                        .map(|v| self.objs[o as usize].slots[i] = v),
+                )
+            }
+            Kind::Array(_) => {
+                let i = name.parse::<usize>().ok()?;
+                if let Kind::Array(items) = &mut self.objs[o as usize].kind {
+                    if items.len() <= i {
+                        items.resize(i + 1, Value::Undefined);
+                    }
+                    items[i] = v;
+                }
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+
+    fn accessor(&self, c: usize, name: &str, set: bool) -> Option<MethodFn> {
+        self.chain(c).iter().find_map(|&k| {
+            let def = &self.movie.classes[k];
+            let list = if set { def.setters } else { def.getters };
+            list.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)
+        })
+    }
+
+    /// The `Array` builtins (`push`, `pop`, `join`, `indexOf`).
+    pub(super) fn array_builtin(&mut self, name: &str, o: u32, args: &[Value]) -> AsResult<Value> {
+        let Kind::Array(items) = &mut self.objs[o as usize].kind else {
+            return Ok(Value::Undefined);
+        };
+        match name {
+            "push" => {
+                items.extend(args.iter().cloned());
+                Ok(Value::Int(i32::try_from(items.len()).unwrap_or(i32::MAX)))
+            }
+            "pop" => Ok(items.pop().unwrap_or_default()),
+            "indexOf" => {
+                let items = items.clone();
+                let want = super::arg(args, 0);
+                Ok(Value::Int(
+                    items
+                        .iter()
+                        .position(|x| self.strict_equals(x, &want))
+                        .map_or(-1, |i| i32::try_from(i).unwrap_or(-1)),
+                ))
+            }
+            _ => {
+                let items = items.clone();
+                let sep = match args.first() {
+                    None | Some(Value::Undefined) => vec![u16::from(b',')],
+                    Some(s) => self.to_string(s),
+                };
+                let mut out = Vec::new();
+                for (i, x) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.extend_from_slice(&sep);
+                    }
+                    if !matches!(x, Value::Undefined | Value::Null) {
+                        out.extend(self.to_string(x));
+                    }
+                }
+                Ok(Value::Str(out.into()))
+            }
+        }
+    }
+
+    /// `ToString` of an `Array` (its `join`).
+    pub(super) fn array_string(&mut self, o: u32) -> Option<Vec<u16>> {
+        if !matches!(self.objs[o as usize].kind, Kind::Array(_)) {
+            return None;
+        }
+        match self.array_builtin("join", o, &[]) {
+            Ok(Value::Str(s)) => Some(s.to_vec()),
+            _ => Some(number_to_string(f64::NAN).encode_utf16().collect()),
+        }
+    }
+}
+
+fn null_ref() -> AsError {
+    type_error(
+        1009,
+        "Cannot access a property or method of a null object reference.",
+    )
+}
