@@ -479,6 +479,22 @@ byte-compatible, and the original stays untouched next to it.
   Rive (C++ runtime, proprietary editor). The title menu, the settings
   and save/load come first, for the user to judge; if the quality isn't
   good enough, the screens are rebuilt natively.
+- **Iggy: native UI, Ruffle goes (user, 2026-12-09).** This replaces the
+  decision above. The movies' AS3 is compiled to Rust at build time by our
+  own ABC-bytecode translator (not a hand port, not a runtime VM), and the
+  drawing is Iggy's own: the GDraw device is already ported (M4,
+  `docs/formats/pc-ui.md`, "How Iggy draws"); what is left is Iggy's
+  player side in `FFX.exe` (shape tessellation with the edge fringe, glyph
+  layout, the display list), recovered from its machine code, so shapes,
+  text, anti-aliasing and blending match pixel for pixel.
+  Ruffle stays behind a per-movie switch until each translated movie
+  matches its replays within the spread between two original runs; then
+  the switch and the dependency go. Order: the tip boxes (`box*.swf`),
+  `chocobo.swf`, the title (`openingscreen`), settings, save/load, and
+  `escmenu.swf` last. First work: an inventory of every movie's ABC (the
+  opcodes, the Flash APIs and the Iggy calls actually used) as the
+  translator's coverage list, and the recovery of Iggy's player-side
+  drawing from `FFX.exe`.
 - **Pure Rust.** No C libraries: pure-Rust VP8/VP9, Vorbis and Matroska
   decoders (existing crates, or our own port where the game's use is
   small). The CRT and STL become Rust `std`. One exception: Unicorn runs
