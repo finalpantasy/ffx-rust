@@ -124,6 +124,7 @@ unsafe extern "C" fn hook(
         table: [tb[0], tb[1], tb[2], tb[3]],
         styles,
         aa,
+        a10,
         tol,
     };
     let port = ffx_iggy_draw::screen::stroke(&p);

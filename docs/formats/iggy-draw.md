@@ -465,7 +465,7 @@ speed_2.swf port: triangulate 1/1 match, from-swf 1/1 match, buffer 1/1 match
 speed_4, invincible, enemy_0, enemy_1, autobattle, autobattle_disable, freecamera, time_stop: the same
 chocobo.swf port: stroke 133/133 match, triangulate 133/133 match, morph-built 79/79 match, inline 158/158 match, screen-path 0/79 match, from-swf 46/46 match, buffer 46/46 match
 openingscreen.swf (900 frames) port: stroke 425/425 match, triangulate 425/425 match, from-swf 48/48 match, buffer 48/48 match, morph-built 369/369 match, inline 738/738 match, screen-path 0/369 match
-box.swf, box_kr.swf, box_ch.swf (10 frames): also screen-path 0/18 each (their outline strokes go through 0x10057eb0 too; tallied since the capture hook)
+box.swf, box_kr.swf, box_ch.swf (10 frames): screen-path 18/18 each (closed straight outlines, `ffx_iggy_draw::screen`, 2026-12-09)
 ```
 
 (120 frames, except where noted.) The capture now moves what a
@@ -730,7 +730,9 @@ What the capture shows (chocobo, 120 frames, 79 calls):
   centre; previous outer, next outer, next centre; and the mirror on the
   other side).
 
-Not ported, so `screen-path` is 0/79 and 0/369. Each miss is in one of:
+**Ported for closed straight outlines (2026-12-09, from the disassembly; box, box_kr, box_ch 18/18).** Per corner (the end of each edge, the start point last): the centre (AA 19), then on the side the turn test of the fill band (`dout.x din.y <= dout.y din.x`: the `p - n` side gets the arc) does not round, either the miter (`0x1004e880`, `p5` 1) when state `+8` is set (`0x10057c50`: style byte 0 nonzero copies argument 10, else set unless argument 10 is 0 and the colour is opaque) or the two offsets (incoming, outgoing); then the round side's outgoing and incoming offsets and the round join `0x1004f040` between them: one triangle `(c, out, in)` when `|out - in|^2 <= tol^2`; else a cubic from `out` to `in` with tangents `-dout` and `din` (normalised with an x87 reciprocal rounded to f32), its control length `L = (s + t) / 2` solved from `(arc midpoint - chord midpoint) * 8/3` (`0x100b4300`), rejected (one triangle) outside `[0, 1.25 hw]` (`0x100b42fc`); `0x1004ebe0` splits it at t = 1/2 (de Casteljau, at most 16 levels) while the cubic midpoint `((p1 + p2) * 3 + p3 + p0) / 8` (3.0 `0x100b42f8`, 0.125 `0x100b37dc`) is more than `tol^2` (squared distance) from the chord midpoint, emitting each piece's end (AA 8, offsets 0) and the fan `(c, prev, end)`. Then the edge into the corner: `(P.m, N.c, P.c) (P.m, N.m, N.c) (P.c, N.p, P.p) (P.c, N.c, N.p)` with `m`/`p` the `p - n`/`p + n` handles of P (outgoing) and N (incoming); after the start corner, the closing edge with P the first corner (incoming) and N the start corner (outgoing). Vertices are not deduplicated or deferred: within a node `0x1004e4c0` only re-emits handles from an earlier node. One node per stroke (a move or line style change ends it).
+
+Still not ported (`NotPorted`): curves (`0x10054d20`, `0x1004f040` with the curve body), nearly straight corners with the miter on (no intersection), open strokes. So `screen-path` is 0/79 and 0/369. Each miss is in one of:
 the curve body (`0x10054d20` and `0x1004f040`: subdivision count and the
 point placement), the centre-line join of `0x100516d0` (state `+0x14`
 set) and the close `0x10056130`. Next: find where the curve is subdivided

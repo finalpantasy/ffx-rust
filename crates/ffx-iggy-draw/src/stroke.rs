@@ -36,7 +36,7 @@ const AA_OUTER: i16 = 8;
 /// `0x1004e750` with state `+0x14` clear: the two offset points of `p` for
 /// the edge direction `(dx, dy)`, `(p - n, p + n)` with
 /// `n = (-(dy * f), f * dx)`, `f = (1 / sqrt(dy^2 + dx^2)) * hw`.
-fn offsets(p: [f32; 2], dx: f32, dy: f32, hw: f32) -> ([f32; 2], [f32; 2]) {
+pub(crate) fn offsets(p: [f32; 2], dx: f32, dy: f32, hw: f32) -> ([f32; 2], [f32; 2]) {
     // x87 code (53-bit precision control, the Win32 default); only the
     // normal is rounded to f32.
     let (wide_x, wide_y) = (f64::from(dx), f64::from(dy));
@@ -68,7 +68,7 @@ fn vtx(p: [f32; 2], q: [f32; 2], aa: i16, scale: f32) -> StrokeVertex {
 /// sense), the cross product is 0, or the two start points are within
 /// 0.125 px (times `p5`) on both axes (state `+0x1c` set, `+0x7c` = `p5`).
 #[allow(clippy::many_single_char_names)]
-fn intersect(a: [f32; 2], d1: [f32; 2], b: [f32; 2], d2: [f32; 2], p5: f32) -> Option<[f32; 2]> {
+pub(crate) fn intersect(a: [f32; 2], d1: [f32; 2], b: [f32; 2], d2: [f32; 2], p5: f32) -> Option<[f32; 2]> {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let dot = d2[1] * d1[1] + d2[0] * d1[0];
