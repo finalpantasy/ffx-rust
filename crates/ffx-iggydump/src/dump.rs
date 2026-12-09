@@ -949,6 +949,8 @@ enum Script {
     Call(&'static str),
     /// Created and ticked only (the icons, the chocobo, the logos).
     Nothing,
+    /// A list of calls with arguments.
+    Seq(&'static [(&'static str, &'static [A])]),
 }
 
 /// The movies the native translator plays, with the `getFontBitmapSuffix`
@@ -969,7 +971,92 @@ const MOVIES: &[(&str, &str, Script)] = &[
     ("time_stop.swf", "_s", Script::Nothing),
     ("chocobo.swf", "_s", Script::Nothing),
     ("openingscreen.swf", "_s", Script::Nothing),
+    ("escmenu.swf", "_s", Script::Seq(ESC)),
+    ("pausemenu.swf", "_s", Script::Seq(PAUSE)),
+    ("saveload_jp.swf", "_s", Script::Seq(SAVE)),
+    ("saveload_kr.swf", "_kr", Script::Seq(SAVE)),
+    ("saveload_ch.swf", "_ch", Script::Seq(SAVE)),
 ];
+
+/// One argument of a scripted AS3 call.
+#[derive(Clone, Copy)]
+enum A {
+    N(f64),
+    S(&'static str),
+    B(bool),
+}
+
+/// `IggyPlayerCallFunctionRS(name, args)`: `IggyDataValue`s of 16 bytes
+/// (type at +0: 3 boolean, 4 number, 5 UTF-8 string; value at +8).
+unsafe fn call_args(api: &Api, p: W, name: &str, a: &[A]) {
+    // SAFETY: the player is live; the argument array outlives the call.
+    unsafe {
+        let fid = (api.fast_name)(p, name.as_ptr(), name.len() as i32);
+        let mut args = vec![0u8; 16 * a.len().max(1)];
+        for (i, v) in a.iter().enumerate() {
+            let o = 16 * i;
+            match *v {
+                A::N(x) => {
+                    args[o..o + 4].copy_from_slice(&4u32.to_le_bytes());
+                    args[o + 8..o + 16].copy_from_slice(&x.to_le_bytes());
+                }
+                A::B(b) => {
+                    args[o..o + 4].copy_from_slice(&3u32.to_le_bytes());
+                    args[o + 8] = u8::from(b);
+                }
+                A::S(s) => {
+                    args[o..o + 4].copy_from_slice(&5u32.to_le_bytes());
+                    args[o + 8..o + 12].copy_from_slice(&(s.as_ptr() as W).to_le_bytes());
+                    args[o + 12..o + 16].copy_from_slice(&(s.len() as W).to_le_bytes());
+                }
+            }
+        }
+        let mut res = [0u8; 16];
+        let r = (api.call_fn)(p, res.as_mut_ptr(), fid, a.len() as i32, args.as_ptr());
+        log(format!(
+            "{{\"f\":\"CallFunctionRS\",\"name\":{name:?},\"n\":{},\"r\":{r}}}",
+            a.len()
+        ));
+    }
+}
+
+const SAVE: &[(&str, &[A])] = &[
+    ("setMouseVisible", &[A::B(false)]),
+    ("SetLanguage", &[A::S("JPN")]),
+    ("clearSaveLoad", &[]),
+    (
+        "addSaveLoadItem",
+        &[A::N(0.0), A::S("1"), A::S("Besaid"), A::S("2001/01/01"), A::S("Tidus"), A::S("12:34"), A::S("0"), A::S("0"), A::S("_1"), A::S("m1"), A::S("Save"), A::S("")],
+    ),
+    (
+        "addSaveLoadItem",
+        &[A::N(1.0), A::S("2"), A::S("Luca"), A::S("2001/01/02"), A::S("Tidus"), A::S("23:45"), A::S("0"), A::S("0"), A::S("_2"), A::S("m2"), A::S("Save"), A::S("")],
+    ),
+    ("setSaveLoadHelpText", &[A::S("Select"), A::S("2")]),
+    ("showSaveLoad", &[]),
+    ("setSaveLoadFocus", &[A::S("0")]),
+    ("showPopUpStd", &[A::S("Saving")]),
+    ("showPopUpWithBtn", &[A::S("Overwrite?"), A::S("Yes"), A::S("No"), A::B(true)]),
+    ("changeSelectedBtn", &[]),
+];
+
+const ESC: &[(&str, &[A])] = &[
+    ("SetLanguage", &[A::S("INT")]),
+    ("setHomePage", &[A::S("Resume"), A::S("Settings"), A::S("Quit"), A::S("Keys"), A::S("Pad")]),
+    ("setSysSettingPage", &[A::S("System"), A::S("Audio"), A::S("Video")]),
+    ("setAudioPage", &[A::S("Audio")]),
+    ("setVideoPage", &[A::S("Video")]),
+    ("setMouseVisible", &[A::B(true)]),
+    ("addAudioPageItem", &[A::N(0.0), A::S("Music"), A::S("50"), A::S("100"), A::N(100.0), A::S("cb")]),
+    ("addVideoPageItem", &[A::N(0.0), A::S("toggle"), A::S("VSync"), A::S("On"), A::N(0.0), A::N(0.0)]),
+    ("showEscMenu", &[]),
+    ("setHelpText", &[A::S("Help text")]),
+    ("nextItem", &[]),
+    ("confirmSelect", &[]),
+    ("showPopUpStd", &[A::S("Popup")]),
+];
+
+const PAUSE: &[(&str, &[A])] = &[("showPause", &[A::B(true)])];
 
 /// `IggyPlayerCallFunctionRS(name)` with no arguments, or `(0, text)`.
 unsafe fn call_as3(api: &Api, p: W, name: &str, text: Option<&str>) {
@@ -1082,6 +1169,11 @@ pub fn main(args: &[String]) -> Result<()> {
                     log(format!("{{\"f\":\"GotoFrameRS\",\"frame\":0,\"r\":{r}}}"));
                 }
                 Script::Call(f) => call_as3(api, p, f, None),
+                Script::Seq(list) => {
+                    for (n, a) in list {
+                        call_args(api, p, n, a);
+                    }
+                }
                 Script::Nothing => {}
             }
             let l = flush("setup.jsonl", &format!("{name} setup"));
