@@ -285,6 +285,86 @@ pub fn map_back(seg: &mut Segment, m: &Matrix, inv: &[f32; 4]) {
     }
 }
 
+/// A line style's stroke width as `0x10057c50` sets it up for
+/// `gr_strokepath_10057eb0` (the screen-space strokes of SWF line styles).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineWidth {
+    /// Half-width in pixels (state `+0x64`).
+    pub hw: f32,
+    /// AA level of the centre-line vertices (state `+0x6c`).
+    pub aa_center: i32,
+    /// AA level of the edge vertices (state `+0x70`, `+0x74`).
+    pub aa_edge: i32,
+    /// State `+0x68`, `(hw / (aa_center / 32 - 0.25)) * 0.5` with AA on.
+    pub inner: Option<f32>,
+    /// Miter limit times the half-width (state `+0x80`).
+    pub miter: f32,
+}
+
+/// `0x10057c50` (from the disassembly; Ghidra's decompile of its branches
+/// is wrong). `width` is the style's width (`+0x40`, or lerped to `+0x44`
+/// by the morph ratio), `scale` the entry of the caller's 4-float table
+/// picked by style byte `+0x4b` bits 0 and 1 (`(b & 1) + 2 * (b >> 1 & 1)`),
+/// `k` state `+0x7c`, `aa` state `+0x10`, `miter_limit` style `+0x3c`.
+/// Constants from `.rdata`: 0.5 (`0x100ab2d0`), 0.7 (`0x100b4324`),
+/// 0.35714287 (`0x100b4328`), 32 (`0x100b432c`), 0.03125, 0.25, 1.5, 0.75,
+/// 2.0.
+#[must_use]
+pub fn line_width(width: f32, scale: f32, k: f32, aa: bool, miter_limit: f32) -> LineWidth {
+    let mut hw = scale * width * 0.5;
+    if !aa {
+        return LineWidth {
+            hw,
+            aa_center: 24,
+            aa_edge: 24,
+            inner: None,
+            miter: miter_limit * hw,
+        };
+    }
+    if 1.0 >= hw * k {
+        hw = 1.0 / k;
+    }
+    let kh = k * hw;
+    let aa_center;
+    if 1.0 > kh {
+        let t2 = kh * 2.0;
+        if 1.0 > t2 {
+            // x87: pow(t2, 0.75) * 0.5 + 0.25, * 32, truncated
+            // (0x10057d11..0x10057d31); out of reach once hw is clamped.
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                aa_center = ((f64::from(t2).powf(0.75) * 0.5 + 0.25) * 32.0) as i32;
+            }
+            hw = 1.0 / k;
+        } else {
+            let t = (kh - 0.5) * 2.0;
+            let inv = 1.0 / k;
+            let wide = inv * 1.5;
+            let rest = 1.0 - t;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                aa_center = ((k * wide * 0.357_142_87 * t + rest * 0.75) * 32.0) as i32;
+            }
+            hw = rest * inv + wide * t;
+        }
+    } else {
+        hw += 0.7 / k;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            aa_center = (hw * k * 0.357_142_87 * 32.0) as i32;
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let inner = (hw / (aa_center as f32 * 0.031_25 - 0.25)) * 0.5;
+    LineWidth {
+        hw,
+        aa_center,
+        aa_edge: 8,
+        inner: Some(inner),
+        miter: miter_limit * hw,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +458,16 @@ mod tests {
         };
         map_back(&mut s, &m, &inverse(&m));
         assert_eq!((s.vertices[0].x, s.vertices[0].y), (2.0, 2.0));
+    }
+
+    #[test]
+    fn hairline_width() {
+        // chocobo / openingscreen screen-path draws: centre AA 19, edge
+        // vertices 1.7 px from the centre line.
+        let w = line_width(0.05, 1.0, 1.0, true, 3.0);
+        assert_eq!((w.hw, w.aa_center, w.aa_edge), (1.7, 19, 8));
+        let w = line_width(4.0, 1.0, 1.0, true, 3.0);
+        assert_eq!((w.hw, w.aa_center), (2.7, 30));
+        assert_eq!(line_width(4.0, 1.0, 1.0, false, 3.0).aa_center, 24);
     }
 }

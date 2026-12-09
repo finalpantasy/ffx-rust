@@ -621,10 +621,66 @@ and walks the path through `0x1004e440`; segments go through
 `0x1004e570` emits. The callback `0x1007c340` hands each output node to
 `0x1003dba0`, which starts a render state with `0x10073c70`, ORs flag 4
 (screen space, `0x1003dd3e`) and draws through `0x1003c7a0`. The outer
-loop of `0x10057eb0` runs to `0x100585f6` (about 1,850 bytes). Next: port
-`0x10057eb0` with its segment helpers (the join/cap code shared with
-`0x100516d0` is already in `stroke.rs`), then compare against the
-`screen-path` draws.
+loop of `0x10057eb0` runs to `0x100585f6` (about 1,850 bytes).
+
+**Stroke setup (`0x10057c50`, ported as `stroke::line_width`).** Read
+from the disassembly; Ghidra's decompile has the branches wrong. Register
+arguments: `esi` the stroker state, `edi` the line style, the stack word
+the morph end (nonzero: width lerped from `+0x40` to `+0x44` by state
+`+0x34`). Half-width `hw = scale * width * 0.5`, where `scale` is entry
+`(b & 1) + 2 * (b >> 1 & 1)` (`b` = style byte `+0x4b`, the no-scale bits)
+of the 4-float table at state `+0x78`, which the caller builds at
+`0x1007cf16..0x1007cf34` from player `+0x19ec`, `+0x19f0` and the matrix
+scales. With AA (state `+0x10`), `k` = state `+0x7c`:
+- `hw * k <= 1`: `hw = 1 / k` (a hairline);
+- `k * hw >= 1`: `hw += 0.7 / k`, centre AA `trunc(hw * k * 0.35714287 *
+  32)`; a hairline at `k = 1` gives `hw = 1.7`, AA 19, the values seen in the
+  `screen-path` draw (edge vertices exactly 1.7 px from the centre line);
+- between 0.5 and 1 (only when `k * (1 / k)` rounds below 1): a blend,
+  `t = (k hw - 0.5) * 2`; below 0.5 an x87 `pow(2 k hw, 0.75)` path
+  (`0x100972f0`, `_ftol2` `0x10095ec0`), out of reach after the clamp;
+- edge AA (`+0x70`, `+0x74`) 8; `+0x68 = (hw / (aa / 32 - 0.25)) * 0.5`.
+
+Without AA all three are 24. State `+0x80` = style `+0x3c` (miter limit)
+times `hw`. State `+8` (whether joins and caps are drawn): style byte 0
+nonzero copies state `+0xc`; else 1 unless state `+0xc` is 0 and style
+`+0xb` (and `+0xf` for a morph) is 0xff. Constants in `.rdata`: 0.5
+`0x100ab2d0`, 0.25 `0x100ab324`, 1.0 `0x100ab328`, 2.0 `0x100ac134`, 0.75
+`0x100b37e0`, 1.5 `0x100b4308`, 0.03125 `0x100b4320`, 0.7 `0x100b4324`,
+0.35714287 `0x100b4328`, 32 `0x100b432c`, 0.75 (double) `0x100b4330`.
+
+**Path walk (`0x10057eb0`, plain path, from the
+decompile; not yet checked against the disassembly).** Per Iggy edge
+record (0x18 bytes, as for fills, line style at `+0x16`): a move or an
+edge with line style 0 ends the open stroke (`0x10056130`); a line style
+change ends it and reloads the style (`0x10057c50`); the first edge of a
+stroke opens it (`0x10054970`); points are morphed `(end - start) * ratio
++ start` in f32, then mapped by the 2x2 (`param_3`) and translation
+(`param_4`): `x = m1 y + t0 + m0 x`, `y = m3 y + t1 + m2 x`. Lines go to
+`0x10054ac0(.., 0)`, curves to `0x10054ac0` with their control point and
+flag 1 (flattened inside the stroker at tolerance `player[+0x192c]^2`).
+The culling branch (player `+0x1d0c` and `+0x1d10`) snaps through
+`0x100160a0` instead; unused here.
+
+**Mesh layout of a `screen-path` draw** (chocobo frame 1, draw 3, 116
+vertices, 444 indices, a closed outline): per corner a centre vertex
+(AA 19) and three edge vertices (AA 8): the centre, the miter on one side,
+then the two bevel points on the other side; a nearly straight corner has
+two edge vertices (one per side) followed by the centre. Triangles: the
+bevel fan around the centre (`c, b1, b2`), then for the edge into each
+corner two quads per side of the centre line. That is the
+`0x100516d0` join with a centre vertex (state `+0x14` set; `stroke.rs`
+ports only the `+0x14` clear case, the fill AA band).
+
+Not ported, so `screen-path` stays 0/79 and 0/369: the point adder
+`0x10054ac0` (5,744 bytes, with curve flattening) and the closer
+`0x10056130` with state `+0x14` set, i.e. the centre-line variant of
+`0x100516d0` (12,960 bytes) and the open-path caps; `0x1004e440` (path
+start) and `0x1004e570` (output flush). Next: hook `0x10057eb0` in
+`ffx-iggydump` (args: player, matrix, translation, shape, ratio, end
+shape, the scale table, callback) to record each call's edge list and
+output nodes, then port the centre-line join from `0x100516d0` against
+those records, starting with closed outlines like the one above.
 
 
 ## Port plan (box*.swf first)
