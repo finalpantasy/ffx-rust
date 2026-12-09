@@ -654,6 +654,8 @@ pub struct ClassDef {
     pub setters: &'static [(&'static str, MethodFn)],
     /// Static methods (on the class object).
     pub statics: &'static [(&'static str, MethodFn)],
+    /// Static (class) fields with their defaults, trait order.
+    pub static_slots: &'static [Slot],
 }
 
 /// One translated movie (generated, `ffx-ui-native`).
@@ -677,6 +679,8 @@ pub struct MovieDef {
     /// Script initializers and the names each defines: the last runs at
     /// load, the others when one of their names is first looked up (AVM2).
     pub scripts: &'static [(MethodFn, &'static [&'static str])],
+    /// Each script's `var`s with their defaults (parallel to `scripts`).
+    pub script_slots: &'static [&'static [Slot]],
 }
 
 /// An `ExternalInterface.call` the movie made.
@@ -1145,6 +1149,9 @@ impl Rt {
         } else {
             None
         };
+        if let Some(c) = class {
+            self.ensure_class(c);
+        }
         let o = self.alloc(
             class,
             Kind::Display(Box::new(Disp {
@@ -1684,7 +1691,7 @@ impl Rt {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn native_get(&mut self, o: u32, name: &str) -> Option<Value> {
+    pub(crate) fn native_get(&mut self, o: u32, name: &str) -> Option<Value> {
         let this = Value::Object(ObjRef(o));
         match &self.objs[o as usize].kind {
             Kind::Global => {
@@ -1917,7 +1924,7 @@ impl Rt {
         })
     }
 
-    fn call_value(&mut self, f: &Value, this: &Value, args: &[Value]) -> AsResult<Value> {
+    pub fn call_value(&mut self, f: &Value, this: &Value, args: &[Value]) -> AsResult<Value> {
         let Value::Object(r) = f else {
             return Err(type_error(1006, "value is not a function."));
         };
@@ -2039,6 +2046,9 @@ impl Rt {
     /// The static initializer's.
     pub fn new_class(&mut self, index: usize, _base: Value) -> AsResult<Value> {
         let k = self.alloc(None, Kind::MovieClass(index));
+        for (n, t, lit) in self.movie.classes[index].static_slots {
+            set_dynamic(&mut self.objs[k as usize].dynamic, n, slot_init(t, *lit));
+        }
         if let Some(s) = self.class_objs.get_mut(index) {
             *s = Some(k);
         }
@@ -2353,6 +2363,7 @@ mod tests {
         symbols: &[],
         classes: &[],
         scripts: &[],
+        script_slots: &[],
     };
 
     static HAND: MovieDef = MovieDef {
@@ -2409,8 +2420,10 @@ mod tests {
             statics: &[],
             init: ctor,
             cinit: noop,
+            static_slots: &[],
         }],
         scripts: &[],
+        script_slots: &[],
     };
 
     static LINE_START: &[ShapeRecord] = &[

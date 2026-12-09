@@ -712,3 +712,58 @@ Iggy-vs-Flash questions added:
    matters only to the bit-exact comparison.
 
 Next: milestone 4, the shared framework and `pausemenu`.
+
+## Milestone 4: the shared framework and `pausemenu` (in progress, 2026-12-09)
+
+Work list (`abc-survey`, before this step): `pausemenu.swf` 8 kinds
+(CallSuperVoid 13, LookupSwitch 5, Call 4, HasNext2 4, NextName 4,
+CallSuper 3, DeleteProperty 2, GetGlobalScope 2). Preview:
+`saveload_jp.swf` 14 kinds (the same plus BitOr, LShift, RShift, PushInt,
+NewCatch and one exception handler), `escmenu.swf` 12 (the same as
+`saveload_*` without the exception handler; LookupSwitch 49,
+CallSuperVoid 39).
+
+Added:
+
+- Translator: `lookupswitch` (offsets from the instruction's own start, as
+  AVM2; a `match` on ToInt32 with the default arm), `call`, `callsuper` /
+  `callsupervoid` (`rt.call_super`: the first definition above the
+  method's class, else the builtin base's native member),
+  `deleteproperty`, `getglobalscope`, `hasnext2` / `nextname` /
+  `nextvalue`. Interface methods (no body) become stubs that raise a
+  TypeError if ever called. Class (static) and script-level `var`s carry
+  their trait defaults (`ClassDef::static_slots`,
+  `MovieDef::script_slots`); stores to them coerce to the declared type.
+  A class's methods start with the class objects of their chain in scope
+  (`rt.class_scope`: the scope `newclass` captures), so statics such as
+  `Panel.STATE_INVALID` resolve by name from instance code.
+- Runtime: for-in walks array indices, then dynamic properties in
+  insertion order. Ruffle's order is its hash table's bucket order
+  (`DynamicMap::next`), Iggy's unknown: not settled yet. A symbol's class
+  runs its defining script before its first instance (`ensure_class`).
+- `pausemenu.swf` is translated (598 methods, 9,942 ops, 17,207 lines of
+  method code, 1.73 lines/op, 689 KB of source; translating all 15 movies
+  1.4 s) and in `NATIVE`.
+- `ui-native-compare` plays `pausemenu` as `Pause_ShowScreen` /
+  `Pause_HideScreen` drive it (`showPause("pause")`, 60 ticks,
+  `hidePause()`, 30 ticks, then a second, shorter pause). The tick counts
+  are a plausible pause, not a recorded one: no replay shows the pause
+  yet, and the game's per-frame off-screen mouse move is not sent. A
+  native call that fails is now a recorded difference, not an abort.
+
+Result: the 17 earlier runs stay at 0 differences;
+`pausemenu.swf show/hide: 147 steps compared, 151 differences, 143 native
+errors` (TOTAL 294). The root fails to build on every tick with
+`ReferenceError #1065: Variable STATE_INVALID is not defined` in
+`commen_script.Panel`'s constructor, so `showPause` is never registered.
+The class objects and static defaults are in place; why `Panel`'s class
+object is not in the constructor's scope at that point (a script not yet
+run when the root's child is built, or the lookup missing the class
+object) is not established yet. Not built yet: `ENTER_FRAME` listeners,
+`Timer`, `setTimeout`, `Tween` timing on the tick clock, events with
+capture/bubble, `Mouse`, interface tests in `is`/`as`.
+
+Iggy-vs-Flash questions added:
+
+1. for-in order over dynamic properties (Ruffle: hash bucket order).
+2. `callsuper` to a builtin base method: follows Flash.

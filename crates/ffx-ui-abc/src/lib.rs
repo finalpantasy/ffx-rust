@@ -105,6 +105,7 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
     let mut code = String::new();
     let mut classes = String::new();
     let mut scripts = String::new();
+    let mut script_slots = String::new();
     let mut ops = 0;
     let mut methods = 0;
     if let Some(bytes) = abcs.first() {
@@ -120,6 +121,7 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
             let mut getters = String::new();
             let mut setters = String::new();
             let mut statics = String::new();
+            let mut static_slots = String::new();
             for tr in &inst.traits {
                 let tname = t.bare(tr.name);
                 match &tr.kind {
@@ -157,7 +159,19 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
             for tr in &class.traits {
                 let tname = t.bare(tr.name);
                 match &tr.kind {
-                    TraitKind::Slot { .. } | TraitKind::Const { .. } => {}
+                    TraitKind::Slot {
+                        type_name, value, ..
+                    }
+                    | TraitKind::Const {
+                        type_name, value, ..
+                    } => {
+                        let _ = write!(
+                            static_slots,
+                            "({tname:?}, {:?}, {}), ",
+                            t.bare(*type_name),
+                            t.default_lit(value.as_ref())
+                        );
+                    }
                     TraitKind::Method { method, .. } => {
                         let _ = write!(statics, "({tname:?}, m{} as MethodFn), ", method.0);
                         t.method(&mut code, &mut ops, &mut done, *method, &qname, ci)?;
@@ -183,7 +197,7 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
             let _ = writeln!(
                 classes,
                 "    ClassDef {{ name: {qname:?}, local: {local:?}, super_name: {:?}, dynamic: {}, \
-                 slots: &[{slots}], methods: &[{meths}], getters: &[{getters}], setters: &[{setters}], statics: &[{statics}], init: m{}, cinit: m{} }},",
+                 slots: &[{slots}], methods: &[{meths}], getters: &[{getters}], setters: &[{setters}], statics: &[{statics}], static_slots: &[{static_slots}], init: m{}, cinit: m{} }},",
                 t.bare(inst.super_name),
                 !inst.is_sealed,
                 inst.init_method.0,
@@ -205,6 +219,25 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
                 a
             });
             let _ = write!(scripts, "(m{}, &[{names}]), ", s.init_method.0);
+            let vars: String = s.traits.iter().fold(String::new(), |mut a, tr| {
+                if let TraitKind::Slot {
+                    type_name, value, ..
+                }
+                | TraitKind::Const {
+                    type_name, value, ..
+                } = &tr.kind
+                {
+                    let _ = write!(
+                        a,
+                        "({:?}, {:?}, {}), ",
+                        t.bare(tr.name),
+                        t.bare(*type_name),
+                        t.default_lit(value.as_ref())
+                    );
+                }
+                a
+            });
+            let _ = write!(script_slots, "&[{vars}], ");
         }
         // `newfunction` bodies (closures), and the ones they name in turn
         loop {
@@ -237,6 +270,7 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
     src.push_str(&tables.emit());
     let _ = writeln!(src, "  classes: &[\n{classes}  ],");
     let _ = writeln!(src, "  scripts: &[{scripts}],");
+    let _ = writeln!(src, "  script_slots: &[{script_slots}],");
     let _ = writeln!(src, "}};");
     src.push_str(&code);
     Ok(Generated {
@@ -735,6 +769,8 @@ enum Flow {
     Branch(usize),
     Jump(usize),
     Return,
+    /// `lookupswitch`: the default target, then case 0, 1 ...
+    Switch(Vec<usize>),
 }
 
 impl Translator<'_> {
@@ -881,7 +917,17 @@ impl Translator<'_> {
             .get(index.0 as usize)
             .context("method index")?;
         let label = format!("{owner}/m{}", index.0);
-        let body = self.body(m).with_context(|| format!("{label}: no body"))?;
+        let Some(body) = self.body(m) else {
+            // an interface method: never called (a call goes to the
+            // implementing class's own trait)
+            let _ = writeln!(
+                out,
+                "// {label} (no body)
+fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"TypeError: interface method {label} called\".into())) }}",
+                index.0
+            );
+            return Ok(());
+        };
         if !body.exceptions.is_empty() {
             bail!(Unsupported {
                 method: label,
@@ -913,8 +959,16 @@ impl Translator<'_> {
                 .with_context(|| format!("{label}: branch into an instruction"))
         };
         let mut flows = Vec::with_capacity(ops.len());
-        for (_, op, end) in &ops {
+        for (start, op, end) in &ops {
             flows.push(match op {
+                // offsets from the `lookupswitch` itself (AVM2), not its end
+                Op::LookupSwitch(ls) => {
+                    let mut v = vec![target(*start, ls.default_offset)?];
+                    for o in &ls.case_offsets {
+                        v.push(target(*start, *o)?);
+                    }
+                    Flow::Switch(v)
+                }
                 Op::IfNgt { offset }
                 | Op::IfTrue { offset }
                 | Op::IfFalse { offset }
@@ -945,6 +999,10 @@ impl Translator<'_> {
                 Flow::Return => {
                     leaders.insert(i + 1);
                 }
+                Flow::Switch(v) => {
+                    leaders.extend(v.iter().copied());
+                    leaders.insert(i + 1);
+                }
                 Flow::Next => {}
             }
         }
@@ -970,12 +1028,13 @@ impl Translator<'_> {
                     + pushes;
                 max_depth = max_depth.max(d).max(depth_at[i]);
                 let mut succ = Vec::new();
-                match flows[i] {
+                match &flows[i] {
+                    Flow::Switch(v) => succ.extend(v.iter().copied()),
                     Flow::Branch(t) => {
-                        succ.push(t);
+                        succ.push(*t);
                         succ.push(i + 1);
                     }
-                    Flow::Jump(t) => succ.push(t),
+                    Flow::Jump(t) => succ.push(*t),
                     Flow::Return => {}
                     Flow::Next if i + 1 == end && end < ops.len() => succ.push(end),
                     Flow::Next => {}
@@ -992,7 +1051,7 @@ impl Translator<'_> {
                         }
                     }
                 }
-                if matches!(flows[i], Flow::Return | Flow::Jump(_)) {
+                if matches!(flows[i], Flow::Return | Flow::Jump(_) | Flow::Switch(_)) {
                     break;
                 }
             }
@@ -1008,7 +1067,16 @@ impl Translator<'_> {
             "fn m{}(rt: &mut Rt, this: Value, args: &[Value]) -> AsResult<Value> {{",
             index.0
         );
-        let _ = writeln!(out, "let mut scope: Vec<Value> = rt.take_closure_scope();");
+        if class == usize::MAX {
+            let _ = writeln!(out, "let mut scope: Vec<Value> = rt.take_closure_scope();");
+        } else {
+            // a class's methods see its class objects (and its bases'): the
+            // scope `newclass` captured (AVM2), so statics resolve by name
+            let _ = writeln!(
+                out,
+                "rt.take_closure_scope(); let mut scope: Vec<Value> = rt.class_scope({class});"
+            );
+        }
         let _ = writeln!(out, "let mut l0 = this;");
         let nparams = m.params.len();
         for (k, p) in m.params.iter().enumerate() {
@@ -1083,7 +1151,15 @@ impl Translator<'_> {
             let mut closed = false;
             for i in s..end {
                 let d = depth_at[i];
-                let stmt = match flows[i] {
+                let stmt = match &flows[i] {
+                    Flow::Switch(v) => {
+                        let mut m = format!("match rt.to_int32(&s{})? {{ ", d - 1);
+                        for (k, tg) in v.iter().enumerate().skip(1) {
+                            let _ = write!(m, "{} => bb = {}, ", k - 1, block_of[tg]);
+                        }
+                        let _ = write!(m, "_ => bb = {} }} continue;", block_of[&v[0]]);
+                        m
+                    }
                     Flow::Branch(tg) => {
                         let cond = match &ops[i].1 {
                             Op::IfNgt { .. } => format!("!rt.gt(&s{}, &s{})?", d - 2, d - 1),
@@ -1105,14 +1181,14 @@ impl Translator<'_> {
                             Op::IfTrue { .. } => format!("s{}.to_bool()", d - 1),
                             _ => format!("!s{}.to_bool()", d - 1),
                         };
-                        format!("if {cond} {{ bb = {}; continue; }}", block_of[&tg])
+                        format!("if {cond} {{ bb = {}; continue; }}", block_of[tg])
                     }
-                    Flow::Jump(tg) => format!("bb = {}; continue;", block_of[&tg]),
+                    Flow::Jump(tg) => format!("bb = {}; continue;", block_of[tg]),
                     _ => self.op(&ops[i].1, d, &label, class)?,
                 };
                 out.push_str(&stmt);
                 out.push('\n');
-                closed = matches!(flows[i], Flow::Return | Flow::Jump(_));
+                closed = matches!(flows[i], Flow::Return | Flow::Jump(_) | Flow::Switch(_));
             }
             if multi {
                 if !closed {
@@ -1331,6 +1407,57 @@ impl Translator<'_> {
             Op::ConvertI => format!("s{0} = Value::Int(rt.to_int32(&s{0})?);", d - 1),
             Op::ConvertD => format!("s{0} = Value::Number(rt.to_number(&s{0})?);", d - 1),
             Op::CoerceA | Op::Label | Op::Nop => String::new(),
+            Op::Call { num_args } => {
+                let n = *num_args as usize;
+                format!(
+                    "s{0} = rt.call_value(&s{0}, &s{1}, &[{2}])?; s{1} = Value::Undefined;",
+                    d - n - 2,
+                    d - n - 1,
+                    args(n)
+                )
+            }
+            Op::CallSuper { index, num_args } | Op::CallSuperVoid { index, num_args } => {
+                let n = *num_args as usize;
+                let r = self.rt_name(*index);
+                let (pre, name) = self.prop(*index, d - n - 1, label)?;
+                let lhs = if matches!(op, Op::CallSuper { .. }) {
+                    format!("s{} = ", d - n - 1 - r)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{pre}{lhs}rt.call_super(&s{}, {class}, {name}, &[{}])?;",
+                    d - n - 1 - r,
+                    args(n)
+                )
+            }
+            Op::DeleteProperty { index } => {
+                let r = self.rt_name(*index);
+                let (pre, name) = self.prop(*index, d - 1, label)?;
+                format!(
+                    "{pre}s{0} = Value::Bool(rt.delete_prop(&s{0}, {name})?);",
+                    d - 1 - r
+                )
+            }
+            Op::GetGlobalScope => format!("s{d} = rt.global_object();"),
+            Op::HasNext2 {
+                object_register,
+                index_register,
+            } => format!(
+                "s{d} = Value::Bool(rt.has_next2(&mut l{object_register}, &mut l{index_register})?);"
+            ),
+            Op::NextName | Op::NextValue => {
+                let f = if matches!(op, Op::NextName) {
+                    "next_name"
+                } else {
+                    "next_value"
+                };
+                format!(
+                    "s{0} = rt.{f}(&s{0}, &s{1})?; s{1} = Value::Undefined;",
+                    d - 2,
+                    d - 1
+                )
+            }
             Op::ReturnVoid => "return Ok(Value::Undefined);".to_owned(),
             Op::ReturnValue => format!("return Ok({});", t(d - 1)),
             other => {
@@ -1429,6 +1556,15 @@ impl Translator<'_> {
             Op::NewArray { num_args } => (*num_args as usize, 1),
             Op::NewObject { num_args } => (2 * *num_args as usize, 1),
             Op::Construct { num_args } => (*num_args as usize + 1, 1),
+            Op::Call { num_args } => (*num_args as usize + 2, 1),
+            Op::CallSuper { index, num_args } => (*num_args as usize + 1 + self.rt_name(*index), 1),
+            Op::CallSuperVoid { index, num_args } => {
+                (*num_args as usize + 1 + self.rt_name(*index), 0)
+            }
+            Op::DeleteProperty { index } => (1 + self.rt_name(*index), 1),
+            Op::GetGlobalScope | Op::HasNext2 { .. } => (0, 1),
+            Op::NextName | Op::NextValue => (2, 1),
+            Op::LookupSwitch(_) => (1, 0),
             Op::ConstructProp { index, num_args } => {
                 (*num_args as usize + 1 + self.rt_name(*index), 1)
             }

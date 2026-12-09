@@ -7,7 +7,7 @@
 
 use super::{
     AsError, AsResult, BUILTIN_CLASSES, Kind, MethodFn, ObjRef, Rt, Slot, Value, number_to_string,
-    set_dynamic, type_error,
+    reference_error, set_dynamic, type_error,
 };
 
 impl Rt {
@@ -365,6 +365,11 @@ impl Rt {
         if let Some(r) = self.display_set(o, name, &v) {
             return Some(r);
         }
+        if let Some(ty) = self.static_type(o, name) {
+            return Some(self.coerce(v, ty).map(|v| {
+                set_dynamic(&mut self.objs[o as usize].dynamic, name, v);
+            }));
+        }
         match &self.objs[o as usize].kind {
             Kind::Activation(s) => {
                 let (i, ty) = s
@@ -480,6 +485,20 @@ impl Rt {
     pub(super) fn run_script(&mut self, i: usize) {
         if std::mem::replace(&mut self.scripts_run[i], true) {
             return;
+        }
+        let slots = self.movie.script_slots.get(i).copied().unwrap_or(&[]);
+        for (n, t, lit) in slots {
+            if !self.objs[self.global as usize]
+                .dynamic
+                .iter()
+                .any(|(k, _)| k == n)
+            {
+                set_dynamic(
+                    &mut self.objs[self.global as usize].dynamic,
+                    n,
+                    super::slot_init(t, *lit),
+                );
+            }
         }
         let g = Value::Object(ObjRef(self.global));
         if let Err(e) = (self.movie.scripts[i].0)(self, g, &[]) {
@@ -808,5 +827,170 @@ impl Rt {
             }
             _ => return None,
         })
+    }
+}
+
+/// `callsuper`, `deleteproperty`, `getglobalscope` and for-in
+/// (`hasnext2`, `nextname`, `nextvalue`).
+impl Rt {
+    /// `super.name(args)` from a method of class `class`: the first
+    /// definition above it, else the builtin base's native member
+    /// (`MovieClip.gotoAndStop` under an override).
+    ///
+    /// # Errors
+    /// A null receiver or a name nothing defines.
+    pub fn call_super(
+        &mut self,
+        this: &Value,
+        class: usize,
+        name: &str,
+        args: &[Value],
+    ) -> AsResult<Value> {
+        if class < self.movie.classes.len()
+            && let Some(f) = self
+                .chain(class)
+                .get(1..)
+                .unwrap_or(&[])
+                .iter()
+                .find_map(|&k| self.method_of(k, name))
+        {
+            return f(self, this.clone(), args);
+        }
+        let Value::Object(r) = this else {
+            return Err(null_ref());
+        };
+        let Some(f) = self.native_get(r.0, name) else {
+            return Err(reference_error(
+                1070,
+                &format!("Method {name} not found on super"),
+            ));
+        };
+        self.call_value(&f, this, args)
+    }
+
+    /// `delete o[name]`: a dynamic property or an array element.
+    ///
+    /// # Errors
+    /// A null receiver.
+    pub fn delete_prop(&mut self, v: &Value, name: &str) -> AsResult<bool> {
+        let Value::Object(r) = v else {
+            return Err(null_ref());
+        };
+        let o = &mut self.objs[r.0 as usize];
+        if let Kind::Array(items) = &mut o.kind
+            && let Ok(i) = name.parse::<usize>()
+        {
+            if let Some(x) = items.get_mut(i) {
+                *x = Value::Undefined;
+            }
+            return Ok(true);
+        }
+        o.dynamic.retain(|(k, _)| k != name);
+        Ok(true)
+    }
+
+    /// The class objects a method of `class` sees, base first (the outer
+    /// scope `newclass` captures; the global is searched last anyway).
+    #[must_use]
+    pub fn class_scope(&self, class: usize) -> Vec<Value> {
+        self.chain(class)
+            .iter()
+            .rev()
+            .filter_map(|&k| self.class_objs.get(k).copied().flatten())
+            .map(|k| Value::Object(ObjRef(k)))
+            .collect()
+    }
+
+    /// Runs the script that defines movie class `c` if it has not run (a
+    /// symbol's class instantiated before any lookup of its name: the
+    /// class object and its statics exist before its constructor runs).
+    pub(super) fn ensure_class(&mut self, c: usize) {
+        if self.class_objs.get(c).copied().flatten().is_some() {
+            return;
+        }
+        let local = self.movie.classes[c].local;
+        if let Some(i) = (0..self.movie.scripts.len())
+            .find(|&i| !self.scripts_run[i] && self.movie.scripts[i].1.contains(&local))
+        {
+            self.run_script(i);
+        }
+    }
+
+    /// The global object (`getglobalscope`).
+    #[must_use]
+    pub fn global_object(&self) -> Value {
+        Value::Object(ObjRef(self.global))
+    }
+
+    /// The enumerable names of an object, in for-in order: array indices,
+    /// then dynamic properties in insertion order.
+    fn enumerants(&self, o: u32) -> Vec<Value> {
+        let ob = &self.objs[o as usize];
+        let mut out: Vec<Value> = match &ob.kind {
+            Kind::Array(items) => (0..items.len())
+                .map(|i| Value::Int(i32::try_from(i).unwrap_or(i32::MAX)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        out.extend(ob.dynamic.iter().map(|(k, _)| Value::str(k)));
+        out
+    }
+
+    /// `hasnext2`: advances `index` (1-based) to the next enumerable
+    /// property of `obj`; at the end `obj` becomes null and `index` 0
+    /// (no prototype has enumerable properties here).
+    ///
+    /// # Errors
+    /// A non-numeric index (never from compiled code).
+    pub fn has_next2(&mut self, obj: &mut Value, index: &mut Value) -> AsResult<bool> {
+        let i = usize::try_from(self.to_int32(index)?).unwrap_or(0);
+        if let Value::Object(r) = obj
+            && i < self.enumerants(r.0).len()
+        {
+            *index = Value::Int(i32::try_from(i + 1).unwrap_or(i32::MAX));
+            return Ok(true);
+        }
+        *obj = Value::Null;
+        *index = Value::Int(0);
+        Ok(false)
+    }
+
+    /// `nextname`: the name at a `hasnext2` index.
+    ///
+    /// # Errors
+    /// A non-object (never from compiled code).
+    pub fn next_name(&mut self, obj: &Value, index: &Value) -> AsResult<Value> {
+        let i = usize::try_from(self.to_int32(index)?).unwrap_or(0);
+        let Value::Object(r) = obj else {
+            return Err(null_ref());
+        };
+        Ok(i.checked_sub(1)
+            .and_then(|k| self.enumerants(r.0).get(k).cloned())
+            .unwrap_or_default())
+    }
+
+    /// `nextvalue`: the value at a `hasnext2` index.
+    ///
+    /// # Errors
+    /// A non-object, or the getter's error.
+    pub fn next_value(&mut self, obj: &Value, index: &Value) -> AsResult<Value> {
+        let name = self.next_name(obj, index)?;
+        let k = self.key(&name)?;
+        self.get_prop(obj, &k)
+    }
+}
+
+impl Rt {
+    /// The declared type of a class's static field or a script `var`
+    /// (`o` the class object or the global object): stores coerce to it.
+    fn static_type(&self, o: u32, name: &str) -> Option<&'static str> {
+        let slots: Vec<&'static [Slot]> = match &self.objs[o as usize].kind {
+            Kind::MovieClass(c) => vec![self.movie.classes[*c].static_slots],
+            Kind::Global => self.movie.script_slots.to_vec(),
+            _ => return None,
+        };
+        slots
+            .iter()
+            .find_map(|s| s.iter().find(|(n, _, _)| *n == name).map(|(_, t, _)| *t))
     }
 }

@@ -84,6 +84,22 @@ const CHOCOBO: &[Step] = &[Step::Tick(160)];
 /// The title screen: created at boot (`PhyreScene_beginRenderOpeningScreen`),
 /// ticked until it calls `Finish` (pc-ui.md, "The 19 movies"); no input.
 const OPENING: &[Step] = &[Step::UntilCall("Finish", 3000), Step::Tick(2)];
+/// `pausemenu`: `Pause_ShowScreen` (`showPause("pause")`, the menu enabled so
+/// it ticks once per update), the pause held, `Pause_HideScreen`
+/// (`hidePause()`), ticks until the menu is disabled, then a second pause.
+/// The tick counts are a plausible pause, not a recorded one (no replay
+/// shows the pause yet).
+const PAUSE: &[Step] = &[
+    Step::Tick(2),
+    Step::Call("showPause", &["pause"]),
+    Step::Tick(60),
+    Step::Call("hidePause", &[]),
+    Step::Tick(30),
+    Step::Call("showPause", &["pause"]),
+    Step::Tick(20),
+    Step::Call("hidePause", &[]),
+    Step::Tick(30),
+];
 const MAX_TICKS: usize = 400;
 
 fn native_value(v: &Value) -> String {
@@ -354,7 +370,8 @@ impl Pair<'_> {
     fn call(&mut self, f: &str, args: &[Value], rargs: Vec<RValue>) -> Result<()> {
         let r = self.rt.call(f, args);
         if !matches!(r, Some(Ok(_))) {
-            bail!("{}: native {f} {r:?}", self.name);
+            // recorded, not fatal: the other runs still report
+            self.out.diffs.push(format!("{f}: native {r:?}"));
         }
         if self.st.call_values(f, rargs) == RValue::Null {
             bail!("{}: Ruffle has no {f}", self.name);
@@ -490,6 +507,7 @@ fn main() -> Result<()> {
     }
     plays.push(("chocobo.swf", "autosave".into(), CHOCOBO.to_vec()));
     plays.push(("openingscreen.swf", "until Finish".into(), OPENING.to_vec()));
+    plays.push(("pausemenu.swf", "show/hide".into(), PAUSE.to_vec()));
     let mut total = 0;
     for (name, what, steps) in &plays {
         let (_, swf) = movies.iter().find(|(n, _)| n == name).context("movie")?;
