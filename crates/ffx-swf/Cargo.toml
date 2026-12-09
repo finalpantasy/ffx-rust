@@ -23,6 +23,8 @@ ruffle_core = { git = "https://github.com/yutamago/ruffle", rev = "88ad6cf473376
 ruffle_render_wgpu = { git = "https://github.com/yutamago/ruffle", rev = "88ad6cf47337648eaac744fb38d87b066c50b27c" }
 
 [dev-dependencies]
+ffx-ui-native = { path = "../ffx-ui-native" }
+ffx-ui-rt = { path = "../ffx-ui-rt" }
 # Ruffle's warnings and AS3 errors in the examples (`FFX_SWF_TRACE=1`)
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 

@@ -1,0 +1,868 @@
+//! The ABC translator (`docs/formats/pc-ui-abc.md`, "Design"): a movie's
+//! `DoABC` method bodies become Rust functions over `ffx_ui_rt` (the stack
+//! becomes locals, the branches a block state machine), and its timeline,
+//! symbol classes, shape bounds, text fields and font advances become
+//! static tables. Run from `ffx-ui-native`'s build script on the player's
+//! own files; nothing it writes goes into git.
+//!
+//! Milestone 1 covers the opcodes of `box*.swf` (23) and a few trivial
+//! neighbours; any other opcode is an [`Unsupported`] error naming the
+//! method and the op, so a movie either translates whole or not at all.
+
+// Code generators: long matches over the opcodes, one arm per op.
+#![allow(clippy::too_many_lines, clippy::match_same_arms)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use anyhow::{Context, Result, anyhow, bail};
+use swf::avm2::read::Reader;
+use swf::avm2::types::{AbcFile, Index, Method, Multiname, Namespace, Op, TraitKind};
+use swf::extensions::ReadSwfExt;
+
+/// An opcode (or ABC feature) the translator does not handle yet.
+#[derive(Debug)]
+pub struct Unsupported {
+    pub method: String,
+    pub what: String,
+}
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unsupported in {}: {}", self.method, self.what)
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
+/// One translated movie.
+pub struct Generated {
+    /// The module body (`use ffx_ui_rt::*;`, `pub static MOVIE`, the methods).
+    pub source: String,
+    /// ABC instructions translated.
+    pub ops: usize,
+    /// Lines of generated method code (tables excluded).
+    pub code_lines: usize,
+    /// Method bodies translated.
+    pub methods: usize,
+}
+
+/// The `.swf` files under `ffx_data/gamedata/ps3data/flash/` of the
+/// player's `FFX_Data.vbf` (as `ffx_swf::flash_movies`, without Ruffle).
+///
+/// # Errors
+/// The archive.
+pub fn flash_movies(vbf: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let archive = ffx_vbf::Archive::open(vbf)?;
+    let mut out = Vec::new();
+    for e in archive.entries() {
+        let path = e.path.to_ascii_lowercase();
+        if let Some(name) = path.strip_prefix("ffx_data/gamedata/ps3data/flash/")
+            && name.ends_with(".swf")
+        {
+            out.push((name.to_owned(), archive.read(e)?));
+        }
+    }
+    Ok(out)
+}
+
+/// Translates one movie (`name` as in the archive, `data` its bytes).
+///
+/// # Errors
+/// Not a SWF, ABC that does not read, or an [`Unsupported`] feature.
+pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
+    let buf = swf::decompress_swf(data).map_err(|e| anyhow!("{name}: {e}"))?;
+    let parsed = swf::parse_swf(&buf).map_err(|e| anyhow!("{name}: {e}"))?;
+    let mut tables = Tables::default();
+    let mut abcs = Vec::new();
+    let root = timeline(&parsed.tags, &mut tables);
+    for tag in &parsed.tags {
+        match tag {
+            swf::Tag::DoAbc(b) => abcs.push(*b),
+            swf::Tag::DoAbc2(d) => abcs.push(d.data),
+            _ => {}
+        }
+    }
+    if abcs.len() > 1 {
+        bail!(Unsupported {
+            method: name.to_owned(),
+            what: format!("{} DoABC blocks", abcs.len())
+        });
+    }
+    let mut code = String::new();
+    let mut classes = String::new();
+    let mut scripts = String::new();
+    let mut ops = 0;
+    let mut methods = 0;
+    if let Some(bytes) = abcs.first() {
+        let file = Reader::new(bytes)
+            .read()
+            .map_err(|e| anyhow!("{name}: ABC {e:?}"))?;
+        let t = Translator { abc: &file };
+        let mut done = BTreeSet::new();
+        for (ci, (inst, class)) in file.instances.iter().zip(&file.classes).enumerate() {
+            let qname = t.name(inst.name);
+            let mut slots = String::new();
+            let mut meths = String::new();
+            for tr in &inst.traits {
+                let tname = t.bare(tr.name);
+                match &tr.kind {
+                    TraitKind::Slot { type_name, .. } | TraitKind::Const { type_name, .. } => {
+                        let _ = write!(slots, "({tname:?}, {:?}), ", t.bare(*type_name));
+                    }
+                    TraitKind::Method { method, .. } => {
+                        let _ = write!(meths, "({tname:?}, m{} as MethodFn), ", method.0);
+                        t.method(&mut code, &mut ops, &mut done, *method, &qname, ci)?;
+                        methods += 1;
+                    }
+                    _ => bail!(Unsupported {
+                        method: format!("{qname}/{tname}"),
+                        what: "getter, setter or class trait".into()
+                    }),
+                }
+            }
+            if class
+                .traits
+                .iter()
+                .any(|tr| !matches!(tr.kind, TraitKind::Slot { .. } | TraitKind::Const { .. }))
+            {
+                bail!(Unsupported {
+                    method: qname,
+                    what: "static methods".into()
+                });
+            }
+            t.method(&mut code, &mut ops, &mut done, inst.init_method, &qname, ci)?;
+            t.method(
+                &mut code,
+                &mut ops,
+                &mut done,
+                class.init_method,
+                &qname,
+                ci,
+            )?;
+            methods += 2;
+            let local = qname.rsplit('.').next().unwrap_or(&qname).to_owned();
+            let _ = writeln!(
+                classes,
+                "    ClassDef {{ name: {qname:?}, local: {local:?}, super_name: {:?}, dynamic: {}, \
+                 slots: &[{slots}], methods: &[{meths}], init: m{}, cinit: m{} }},",
+                t.bare(inst.super_name),
+                !inst.is_sealed,
+                inst.init_method.0,
+                class.init_method.0
+            );
+        }
+        for s in &file.scripts {
+            t.method(
+                &mut code,
+                &mut ops,
+                &mut done,
+                s.init_method,
+                "script",
+                usize::MAX,
+            )?;
+            methods += 1;
+            let _ = write!(scripts, "m{}, ", s.init_method.0);
+        }
+    }
+    let code_lines = code.lines().count();
+    let mut src = String::new();
+    let _ = writeln!(src, "use ffx_ui_rt::*;");
+    let _ = writeln!(src, "pub static MOVIE: MovieDef = MovieDef {{");
+    let _ = writeln!(src, "  name: {name:?},");
+    let _ = writeln!(
+        src,
+        "  frame_rate: {:?},",
+        f64::from(parsed.header.frame_rate().to_f32())
+    );
+    let _ = writeln!(src, "  root: {root},");
+    src.push_str(&tables.emit());
+    let _ = writeln!(src, "  classes: &[\n{classes}  ],");
+    let _ = writeln!(src, "  scripts: &[{scripts}],");
+    let _ = writeln!(src, "}};");
+    src.push_str(&code);
+    Ok(Generated {
+        source: src,
+        ops,
+        code_lines,
+        methods,
+    })
+}
+
+#[derive(Default)]
+struct Tables {
+    sprites: BTreeMap<u16, String>,
+    statics: BTreeMap<u16, [i32; 4]>,
+    texts: BTreeMap<u16, String>,
+    fonts: BTreeMap<u16, String>,
+    symbols: BTreeMap<u16, String>,
+    font_users: BTreeSet<u16>,
+}
+
+fn rect(r: &swf::Rectangle<swf::Twips>) -> [i32; 4] {
+    [r.x_min.get(), r.x_max.get(), r.y_min.get(), r.y_max.get()]
+}
+
+impl Tables {
+    fn emit(&self) -> String {
+        let mut s = String::from("  sprites: &[\n");
+        for (id, t) in &self.sprites {
+            let _ = writeln!(s, "    ({id}, {t}),");
+        }
+        s.push_str("  ],\n  statics: &[");
+        for (id, r) in &self.statics {
+            let _ = write!(
+                s,
+                "({id}, Rect {{ x_min: {}, x_max: {}, y_min: {}, y_max: {} }}), ",
+                r[0], r[1], r[2], r[3]
+            );
+        }
+        s.push_str("],\n  texts: &[\n");
+        for (id, t) in &self.texts {
+            let _ = writeln!(s, "    ({id}, {t}),");
+        }
+        s.push_str("  ],\n  fonts: &[\n");
+        for (id, f) in &self.fonts {
+            if self.font_users.contains(id) {
+                let _ = writeln!(s, "    ({id}, {f}),");
+            }
+        }
+        s.push_str("  ],\n  symbols: &[");
+        for (id, c) in &self.symbols {
+            let _ = write!(s, "({id}, {c:?}), ");
+        }
+        s.push_str("],\n");
+        s
+    }
+}
+
+fn f32_lit(v: f32) -> String {
+    format!("f32::from_bits({:#x})", v.to_bits())
+}
+
+/// A tag list as a `TimelineDef` literal, filling `tables` from the
+/// definitions it meets (sprites recurse).
+fn timeline(tags: &[swf::Tag<'_>], tables: &mut Tables) -> String {
+    let mut frames: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut labels = String::new();
+    for tag in tags {
+        match tag {
+            swf::Tag::ShowFrame => frames.push(std::mem::take(&mut cur)),
+            swf::Tag::FrameLabel(l) => {
+                let _ = write!(
+                    labels,
+                    "({:?}, {}), ",
+                    l.label.to_str_lossy(swf::UTF_8),
+                    frames.len() + 1
+                );
+            }
+            swf::Tag::PlaceObject(p) => {
+                let (id, replace) = match p.action {
+                    swf::PlaceObjectAction::Place(id) => (id, false),
+                    swf::PlaceObjectAction::Modify => (0, false),
+                    swf::PlaceObjectAction::Replace(id) => (id, true),
+                };
+                let matrix = p.matrix.map_or_else(
+                    || "None".to_owned(),
+                    |m| {
+                        format!(
+                            "Some(Matrix {{ a: {}, b: {}, c: {}, d: {}, tx: {}, ty: {} }})",
+                            f32_lit(m.a.to_f32()),
+                            f32_lit(m.b.to_f32()),
+                            f32_lit(m.c.to_f32()),
+                            f32_lit(m.d.to_f32()),
+                            m.tx.get(),
+                            m.ty.get()
+                        )
+                    },
+                );
+                let name = p.name.map_or_else(
+                    || "None".to_owned(),
+                    |n| format!("Some({:?})", n.to_str_lossy(swf::UTF_8)),
+                );
+                let _ = write!(
+                    cur,
+                    "FrameTag::Place {{ depth: {}, id: {id}, replace: {replace}, matrix: {matrix}, name: {name} }}, ",
+                    p.depth
+                );
+            }
+            swf::Tag::RemoveObject(r) => {
+                let _ = write!(cur, "FrameTag::Remove {{ depth: {} }}, ", r.depth);
+            }
+            swf::Tag::DefineSprite(s) => {
+                let t = timeline(&s.tags, tables);
+                tables.sprites.insert(s.id, t);
+            }
+            swf::Tag::DefineShape(s) => {
+                tables.statics.insert(s.id, rect(&s.shape_bounds));
+            }
+            swf::Tag::DefineText(t) | swf::Tag::DefineText2(t) => {
+                tables.statics.insert(t.id, rect(&t.bounds));
+            }
+            swf::Tag::DefineBitsLossless(b) => {
+                tables.statics.insert(
+                    b.id,
+                    [0, i32::from(b.width) * 20, 0, i32::from(b.height) * 20],
+                );
+            }
+            swf::Tag::DefineEditText(e) => {
+                let font = e.font_id().unwrap_or(0);
+                tables.font_users.insert(font);
+                let b = rect(e.bounds());
+                let text = e
+                    .initial_text()
+                    .map(|t| t.to_str_lossy(swf::UTF_8).into_owned())
+                    .unwrap_or_default();
+                tables.texts.insert(
+                    e.id(),
+                    format!(
+                        "EditTextDef {{ bounds: Rect {{ x_min: {}, x_max: {}, y_min: {}, y_max: {} }}, font: {font}, height: {}, text: {text:?}, device: {}, auto_size: {}, html: {}, word_wrap: {} }}",
+                        b[0],
+                        b[1],
+                        b[2],
+                        b[3],
+                        e.height().map_or(240, swf::Twips::get),
+                        !e.flags().contains(swf::EditTextFlag::USE_OUTLINES),
+                        e.is_auto_size(),
+                        e.is_html(),
+                        e.is_word_wrap()
+                    ),
+                );
+            }
+            swf::Tag::DefineFont2(f) => {
+                let scale = if f.version >= 3 { 20480.0f32 } else { 1024.0 };
+                let mut g: Vec<(u16, u16)> = f.glyphs.iter().map(|g| (g.code, g.advance)).collect();
+                g.sort_unstable();
+                let mut adv = String::new();
+                for (c, a) in &g {
+                    let _ = write!(adv, "({c},{a}),");
+                }
+                let mut kern = String::new();
+                if let Some(l) = &f.layout {
+                    for k in &l.kerning {
+                        let _ = write!(
+                            kern,
+                            "({},{},{}),",
+                            k.left_code,
+                            k.right_code,
+                            k.adjustment.get()
+                        );
+                    }
+                }
+                tables.fonts.insert(
+                    f.id,
+                    format!(
+                        "FontDef {{ scale: {}, advances: &[{adv}], kerning: &[{kern}] }}",
+                        f32_lit(scale)
+                    ),
+                );
+            }
+            swf::Tag::SymbolClass(links) => {
+                for l in links {
+                    tables
+                        .symbols
+                        .insert(l.id, l.class_name.to_str_lossy(swf::UTF_8).into_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !cur.is_empty() {
+        frames.push(cur);
+    }
+    let mut s = String::from("TimelineDef { frames: &[");
+    for f in &frames {
+        let _ = write!(s, "&[{f}], ");
+    }
+    let _ = write!(s, "], labels: &[{labels}] }}");
+    s
+}
+
+struct Translator<'a> {
+    abc: &'a AbcFile,
+}
+
+/// What an instruction does to control flow.
+enum Flow {
+    Next,
+    Branch(usize),
+    Jump(usize),
+    Return,
+}
+
+impl Translator<'_> {
+    fn string(&self, i: Index<String>) -> String {
+        i.0.checked_sub(1)
+            .and_then(|k| self.abc.constant_pool.strings.get(k as usize))
+            .map_or_else(
+                || "*".to_owned(),
+                |s| String::from_utf8_lossy(s).into_owned(),
+            )
+    }
+
+    fn namespace(&self, i: Index<Namespace>) -> String {
+        match i
+            .0
+            .checked_sub(1)
+            .and_then(|k| self.abc.constant_pool.namespaces.get(k as usize))
+        {
+            Some(
+                Namespace::Namespace(s)
+                | Namespace::Package(s)
+                | Namespace::PackageInternal(s)
+                | Namespace::Protected(s)
+                | Namespace::Explicit(s)
+                | Namespace::StaticProtected(s)
+                | Namespace::Private(s),
+            ) => self.string(*s),
+            None => String::new(),
+        }
+    }
+
+    fn multiname(&self, i: Index<Multiname>) -> Option<&Multiname> {
+        i.0.checked_sub(1)
+            .and_then(|k| self.abc.constant_pool.multinames.get(k as usize))
+    }
+
+    /// `package.name` of a `QName` (the class names).
+    fn name(&self, i: Index<Multiname>) -> String {
+        match self.multiname(i) {
+            Some(Multiname::QName { namespace, name }) => {
+                let ns = self.namespace(*namespace);
+                let n = self.string(*name);
+                if ns.is_empty() {
+                    n
+                } else {
+                    format!("{ns}.{n}")
+                }
+            }
+            _ => self.bare(i),
+        }
+    }
+
+    /// The local name of a compile-time multiname (`*` for index 0).
+    fn bare(&self, i: Index<Multiname>) -> String {
+        match self.multiname(i) {
+            Some(
+                Multiname::QName { name, .. }
+                | Multiname::QNameA { name, .. }
+                | Multiname::Multiname { name, .. }
+                | Multiname::MultinameA { name, .. },
+            ) => self.string(*name),
+            _ => "*".to_owned(),
+        }
+    }
+
+    /// The local name of an operand multiname; runtime names are not in
+    /// milestone 1.
+    fn operand(&self, i: Index<Multiname>, method: &str) -> Result<String> {
+        match self.multiname(i) {
+            Some(
+                Multiname::QName { name, .. }
+                | Multiname::QNameA { name, .. }
+                | Multiname::Multiname { name, .. }
+                | Multiname::MultinameA { name, .. },
+            ) => Ok(format!("{:?}", self.string(*name))),
+            _ => Err(Unsupported {
+                method: method.to_owned(),
+                what: "runtime multiname".into(),
+            }
+            .into()),
+        }
+    }
+
+    fn body(&self, m: &Method) -> Option<&swf::avm2::types::MethodBody> {
+        m.body
+            .and_then(|b| self.abc.method_bodies.get(b.0 as usize))
+    }
+
+    /// Emits `fn m<index>` once.
+    fn method(
+        &self,
+        out: &mut String,
+        ops_total: &mut usize,
+        done: &mut BTreeSet<u32>,
+        index: Index<Method>,
+        owner: &str,
+        class: usize,
+    ) -> Result<()> {
+        if !done.insert(index.0) {
+            return Ok(());
+        }
+        let m = self
+            .abc
+            .methods
+            .get(index.0 as usize)
+            .context("method index")?;
+        let label = format!("{owner}/m{}", index.0);
+        let body = self.body(m).with_context(|| format!("{label}: no body"))?;
+        if m.flags.bits() & 0x05 != 0 {
+            bail!(Unsupported {
+                method: label,
+                what: "arguments / rest parameters".into()
+            });
+        }
+        if !body.exceptions.is_empty() {
+            bail!(Unsupported {
+                method: label,
+                what: "exception handlers".into()
+            });
+        }
+        // decode with byte positions
+        let code = &body.code[..];
+        let mut r = Reader::new(code);
+        let mut ops: Vec<(usize, Op, usize)> = Vec::new();
+        while !r.as_slice().is_empty() {
+            let at = r.pos(code);
+            let op = r
+                .read_op()
+                .map_err(|e| anyhow!("{label}: bad op at {at}: {e:?}"))?;
+            ops.push((at, op, r.pos(code)));
+        }
+        *ops_total += ops.len();
+        let at_pos: BTreeMap<usize, usize> = ops
+            .iter()
+            .enumerate()
+            .map(|(i, (p, _, _))| (*p, i))
+            .collect();
+        let target = |end: usize, off: i32| -> Result<usize> {
+            let p = isize::try_from(end)? + isize::try_from(off)?;
+            usize::try_from(p)
+                .ok()
+                .and_then(|p| at_pos.get(&p).copied())
+                .with_context(|| format!("{label}: branch into an instruction"))
+        };
+        let mut flows = Vec::with_capacity(ops.len());
+        for (_, op, end) in &ops {
+            flows.push(match op {
+                Op::IfNgt { offset } | Op::IfTrue { offset } | Op::IfFalse { offset } => {
+                    Flow::Branch(target(*end, *offset)?)
+                }
+                Op::Jump { offset } => Flow::Jump(target(*end, *offset)?),
+                Op::ReturnVoid | Op::ReturnValue => Flow::Return,
+                _ => Flow::Next,
+            });
+        }
+        // blocks
+        let mut leaders = BTreeSet::from([0usize]);
+        for (i, f) in flows.iter().enumerate() {
+            match f {
+                Flow::Branch(t) | Flow::Jump(t) => {
+                    leaders.insert(*t);
+                    leaders.insert(i + 1);
+                }
+                Flow::Return => {
+                    leaders.insert(i + 1);
+                }
+                Flow::Next => {}
+            }
+        }
+        leaders.retain(|&l| l < ops.len());
+        let starts: Vec<usize> = leaders.iter().copied().collect();
+        let block_of: BTreeMap<usize, usize> =
+            starts.iter().enumerate().map(|(b, &s)| (s, b)).collect();
+        // stack depths (the verifier guarantees one depth per offset)
+        let mut depth_in: Vec<Option<usize>> = vec![None; starts.len()];
+        depth_in[0] = Some(0);
+        let mut work = vec![0usize];
+        let mut depth_at = vec![0usize; ops.len()];
+        let mut max_depth = 0;
+        while let Some(b) = work.pop() {
+            let mut d = depth_in[b].unwrap_or(0);
+            let end = starts.get(b + 1).copied().unwrap_or(ops.len());
+            for i in starts[b]..end {
+                depth_at[i] = d;
+                let (pops, pushes) = effect(&ops[i].1, &label)?;
+                d = d
+                    .checked_sub(pops)
+                    .with_context(|| format!("{label}: stack underflow at op {i}"))?
+                    + pushes;
+                max_depth = max_depth.max(d).max(depth_at[i]);
+                let mut succ = Vec::new();
+                match flows[i] {
+                    Flow::Branch(t) => {
+                        succ.push(t);
+                        succ.push(i + 1);
+                    }
+                    Flow::Jump(t) => succ.push(t),
+                    Flow::Return => {}
+                    Flow::Next if i + 1 == end && end < ops.len() => succ.push(end),
+                    Flow::Next => {}
+                }
+                for s in succ {
+                    if let Some(&sb) = block_of.get(&s) {
+                        match depth_in[sb] {
+                            None => {
+                                depth_in[sb] = Some(d);
+                                work.push(sb);
+                            }
+                            Some(x) if x != d => bail!("{label}: stack depth {x} vs {d} at {s}"),
+                            Some(_) => {}
+                        }
+                    }
+                }
+                if matches!(flows[i], Flow::Return | Flow::Jump(_)) {
+                    break;
+                }
+            }
+        }
+        // emit
+        let _ = writeln!(out, "// {label}");
+        let _ = writeln!(
+            out,
+            "#[allow(unused_mut, unused_variables, unused_assignments, unreachable_code, clippy::all, clippy::pedantic)]"
+        );
+        let _ = writeln!(
+            out,
+            "fn m{}(rt: &mut Rt, this: Value, args: &[Value]) -> AsResult<Value> {{",
+            index.0
+        );
+        let _ = writeln!(out, "let mut scope: Vec<Value> = Vec::new();");
+        let _ = writeln!(out, "let mut l0 = this;");
+        let nparams = m.params.len();
+        for (k, p) in m.params.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "let mut l{} = rt.coerce(arg(args, {k}), {:?})?;",
+                k + 1,
+                self.bare(p.kind)
+            );
+        }
+        for k in nparams + 1..body.num_locals as usize {
+            let _ = writeln!(out, "let mut l{k} = Value::Undefined;");
+        }
+        for k in 0..max_depth {
+            let _ = writeln!(out, "let mut s{k} = Value::Undefined;");
+        }
+        let multi = starts.len() > 1;
+        if multi {
+            let _ = writeln!(out, "let mut bb: u32 = 0;\nloop {{ match bb {{");
+        }
+        for (b, &s) in starts.iter().enumerate() {
+            if depth_in[b].is_none() {
+                continue; // unreachable block
+            }
+            let end = starts.get(b + 1).copied().unwrap_or(ops.len());
+            if multi {
+                let _ = writeln!(out, "{b} => {{");
+            }
+            let mut closed = false;
+            for i in s..end {
+                let d = depth_at[i];
+                let stmt = match flows[i] {
+                    Flow::Branch(tg) => {
+                        let cond = match &ops[i].1 {
+                            Op::IfNgt { .. } => format!("!rt.gt(&s{}, &s{})?", d - 2, d - 1),
+                            Op::IfTrue { .. } => format!("s{}.to_bool()", d - 1),
+                            _ => format!("!s{}.to_bool()", d - 1),
+                        };
+                        format!("if {cond} {{ bb = {}; continue; }}", block_of[&tg])
+                    }
+                    Flow::Jump(tg) => format!("bb = {}; continue;", block_of[&tg]),
+                    _ => self.op(&ops[i].1, d, &label, class)?,
+                };
+                out.push_str(&stmt);
+                out.push('\n');
+                closed = matches!(flows[i], Flow::Return | Flow::Jump(_));
+            }
+            if multi {
+                if !closed {
+                    let _ = writeln!(out, "bb = {}; continue;", b + 1);
+                }
+                out.push_str("}\n");
+            }
+        }
+        if multi {
+            out.push_str("_ => unreachable!(),\n} }\n");
+        } else {
+            out.push_str("Ok(Value::Undefined)\n");
+        }
+        out.push_str("}\n");
+        Ok(())
+    }
+
+    /// One instruction as Rust, the stack `d` deep before it.
+    #[allow(clippy::too_many_lines)]
+    fn op(&self, op: &Op, d: usize, label: &str, class: usize) -> Result<String> {
+        let t = |k: usize| format!("std::mem::take(&mut s{k})");
+        let args = |n: usize| -> String {
+            (d - n..d).fold(String::new(), |mut s, k| {
+                let _ = write!(s, "{},", t(k));
+                s
+            })
+        };
+        Ok(match op {
+            Op::GetLocal { index } => format!("s{d} = l{index}.clone();"),
+            Op::SetLocal { index } => format!("l{index} = {};", t(d - 1)),
+            Op::Kill { index } => format!("l{index} = Value::Undefined;"),
+            Op::PushScope => format!("scope.push({});", t(d - 1)),
+            Op::PopScope => "scope.pop();".to_owned(),
+            Op::GetScopeObject { index } => {
+                format!("s{d} = scope.get({index}).cloned().unwrap_or_default();")
+            }
+            Op::GetLex { index } => {
+                format!(
+                    "s{d} = rt.get_lex(&scope, {})?;",
+                    self.operand(*index, label)?
+                )
+            }
+            Op::FindPropStrict { index } => format!(
+                "s{d} = rt.find_prop_strict(&scope, {})?;",
+                self.operand(*index, label)?
+            ),
+            Op::FindProperty { index } => {
+                format!(
+                    "s{d} = rt.find_prop(&scope, {});",
+                    self.operand(*index, label)?
+                )
+            }
+            Op::GetProperty { index } => format!(
+                "s{0} = rt.get_prop(&s{0}, {1})?;",
+                d - 1,
+                self.operand(*index, label)?
+            ),
+            Op::SetProperty { index } => format!(
+                "rt.set_prop(&s{}, {}, {})?;",
+                d - 2,
+                self.operand(*index, label)?,
+                t(d - 1)
+            ),
+            Op::InitProperty { index } => format!(
+                "rt.init_prop(&s{}, {}, {})?;",
+                d - 2,
+                self.operand(*index, label)?,
+                t(d - 1)
+            ),
+            Op::CallPropVoid { index, num_args } => {
+                let n = *num_args as usize;
+                format!(
+                    "rt.call_prop(&s{}, {}, &[{}])?;",
+                    d - n - 1,
+                    self.operand(*index, label)?,
+                    args(n)
+                )
+            }
+            Op::CallProperty { index, num_args } => {
+                let n = *num_args as usize;
+                format!(
+                    "s{0} = rt.call_prop(&s{0}, {1}, &[{2}])?;",
+                    d - n - 1,
+                    self.operand(*index, label)?,
+                    args(n)
+                )
+            }
+            Op::ConstructSuper { num_args } => {
+                let n = *num_args as usize;
+                format!(
+                    "rt.construct_super(&s{}, {class}, &[{}])?;",
+                    d - n - 1,
+                    args(n)
+                )
+            }
+            Op::NewClass { index } => {
+                format!("s{0} = rt.new_class({1}, {2})?;", d - 1, index.0, t(d - 1))
+            }
+            Op::PushByte { value } => {
+                format!("s{d} = Value::Int({});", i32::from(value.cast_signed()))
+            }
+            Op::PushShort { value } => format!("s{d} = Value::Int({value});"),
+            Op::PushString { value } => format!("s{d} = Value::str({:?});", self.string(*value)),
+            Op::PushNull => format!("s{d} = Value::Null;"),
+            Op::PushUndefined => format!("s{d} = Value::Undefined;"),
+            Op::PushTrue => format!("s{d} = Value::Bool(true);"),
+            Op::PushFalse => format!("s{d} = Value::Bool(false);"),
+            Op::Pop => format!("s{} = Value::Undefined;", d - 1),
+            Op::Dup => format!("s{d} = s{}.clone();", d - 1),
+            Op::Swap => format!("std::mem::swap(&mut s{}, &mut s{});", d - 2, d - 1),
+            Op::Add => format!("s{0} = rt.add({1}, {2})?;", d - 2, t(d - 2), t(d - 1)),
+            Op::Subtract | Op::Multiply | Op::Divide => {
+                let sym = match op {
+                    Op::Subtract => "-",
+                    Op::Multiply => "*",
+                    _ => "/",
+                };
+                format!(
+                    "s{0} = Value::Number(rt.to_number(&s{0})? {sym} rt.to_number(&s{1})?);",
+                    d - 2,
+                    d - 1
+                )
+            }
+            Op::DecrementI => {
+                format!(
+                    "s{0} = Value::Int(rt.to_int32(&s{0})?.wrapping_sub(1));",
+                    d - 1
+                )
+            }
+            Op::IncrementI => {
+                format!(
+                    "s{0} = Value::Int(rt.to_int32(&s{0})?.wrapping_add(1));",
+                    d - 1
+                )
+            }
+            Op::ConvertI => format!("s{0} = Value::Int(rt.to_int32(&s{0})?);", d - 1),
+            Op::ConvertD => format!("s{0} = Value::Number(rt.to_number(&s{0})?);", d - 1),
+            Op::CoerceA | Op::Label | Op::Nop => String::new(),
+            Op::ReturnVoid => "return Ok(Value::Undefined);".to_owned(),
+            Op::ReturnValue => format!("return Ok({});", t(d - 1)),
+            other => {
+                let n = format!("{other:?}");
+                let n = n.split([' ', '{', '(']).next().unwrap_or(&n).to_owned();
+                bail!(Unsupported {
+                    method: label.to_owned(),
+                    what: format!("opcode {n}")
+                })
+            }
+        })
+    }
+}
+
+/// (values popped, values pushed) of an instruction.
+fn effect(op: &Op, label: &str) -> Result<(usize, usize)> {
+    Ok(match op {
+        Op::GetLocal { .. }
+        | Op::GetScopeObject { .. }
+        | Op::GetLex { .. }
+        | Op::FindPropStrict { .. }
+        | Op::FindProperty { .. }
+        | Op::PushByte { .. }
+        | Op::PushShort { .. }
+        | Op::PushString { .. }
+        | Op::PushNull
+        | Op::PushUndefined
+        | Op::PushTrue
+        | Op::PushFalse
+        | Op::Dup => (0, 1),
+        Op::SetLocal { .. } | Op::PushScope | Op::Pop | Op::IfTrue { .. } | Op::IfFalse { .. } => {
+            (1, 0)
+        }
+        Op::ReturnValue => (1, 0),
+        Op::Kill { .. }
+        | Op::PopScope
+        | Op::ReturnVoid
+        | Op::Jump { .. }
+        | Op::CoerceA
+        | Op::Label
+        | Op::Nop => (0, 0),
+        Op::GetProperty { .. }
+        | Op::NewClass { .. }
+        | Op::DecrementI
+        | Op::IncrementI
+        | Op::ConvertI
+        | Op::ConvertD => (1, 1),
+        Op::SetProperty { .. } | Op::InitProperty { .. } | Op::IfNgt { .. } => (2, 0),
+        Op::Add | Op::Subtract | Op::Multiply | Op::Divide => (2, 1),
+        Op::Swap => (2, 2),
+        Op::CallPropVoid { num_args, .. } => (*num_args as usize + 1, 0),
+        Op::CallProperty { num_args, .. } => (*num_args as usize + 1, 1),
+        Op::ConstructSuper { num_args } => (*num_args as usize + 1, 0),
+        other => {
+            let n = format!("{other:?}");
+            let n = n.split([' ', '{', '(']).next().unwrap_or(&n).to_owned();
+            bail!(Unsupported {
+                method: label.to_owned(),
+                what: format!("opcode {n}")
+            })
+        }
+    })
+}

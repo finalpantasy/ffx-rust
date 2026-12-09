@@ -335,3 +335,93 @@ original runs (the plan's rule); then the next movie flips by default.
 - The `stage` members the movies read (the tool cannot type them).
 - Iggy's behaviour on uncaught AS3 errors and its for-in order.
 - Where the 4 `new TextField` sites are and whether any is drawn.
+
+## Milestone 1a: translator and runtime for `box*` (2026-12-09)
+
+Built (drawing not hooked up, `ffx-host` untouched):
+
+- `crates/ffx-ui-abc`: the translator, its own crate so a build script can
+  use it without compiling Ruffle's player (it depends on Ruffle's `swf`
+  reader only, same rev, so no second copy). Per method: decode with byte
+  offsets, split into blocks at branch targets, propagate the stack depth,
+  emit one Rust local per stack slot and per AS3 local, and a
+  `loop { match bb { .. } }` state machine when there is more than one
+  block (straight code otherwise). The 23 `box*` opcodes plus a few
+  neighbours (`Pop`, `Swap`, `Jump`, `IfTrue/False`, push constants,
+  `CallProperty`, `ReturnValue`, `ConvertI/D`, `Subtract`, `Multiply`);
+  anything else, runtime multinames, `arguments`/rest, exception handlers,
+  getters/setters and static methods are an `Unsupported` error naming the
+  method. Timelines, `SymbolClass`, shape/text/bitmap bounds, `DefineEditText`
+  and the fields' fonts' advances become static tables.
+- `crates/ffx-ui-rt`: `Value`, an arena of objects (no collection yet:
+  milestone 1 allocates a few hundred objects per tip), class table with
+  slot layout and method lookup, the by-name fallback (traits, builtin
+  natives, dynamic properties), scope-chain `findproperty`, the display
+  list with timelines (place/move/remove per frame, rewind keeps an object
+  when character and placing frame match, labels, `addFrameScript`,
+  `gotoAndPlay/Stop`, `play/stop`), `width` get/set (Ruffle's `set_width`
+  formula, scale through percent, rotation through degrees), `TextField`
+  `text`/`htmlText`/`textWidth`, `ExternalInterface.addCallback/call`.
+  Ticks only when the host ticks.
+- `crates/ffx-ui-native`: `build.rs` translates `box.swf`, `box_kr.swf`,
+  `box_ch.swf` from `FFX_GAME_DIR`'s archive into `OUT_DIR`
+  (`FFX_UI_DUMP=<dir>` also writes them out for review); empty registry
+  without the game.
+- `ffx-swf`: `Stage::display_list` (Ruffle's tree through the public
+  `focus_tracker` re-exports) and the example `ui-native-compare`.
+
+`textWidth` source: the field's font's `DefineFont3` advances, scaled by
+size / 20480 and truncated to the twip per glyph (device text: rounded to
+the pixel, kerning applied), the widest line; the size and kerning come
+from the initial HTML's first `<font>` (`size="32"` in all three movies,
+not the tag's height). This is Flash's rule as Ruffle's `font_like.rs`
+implements it; Iggy's own glyph layout in `FFX.exe` is the drawing track's
+to recover, and may differ.
+
+Check: `ui-native-compare` plays each movie natively and under Ruffle with
+`TipSystem::PlayTip`'s sequence (one tick, `OnPlay(0, tip)`,
+`IggyPlayerGotoFrameRS(0, 0)`, ticks until 2 after `Hide`) and compares
+after every step the tree (paths, ids, depths, names, matrices bit for
+bit, widths, clip frames), text and `textWidth`, and the outbound calls:
+
+```
+box.swf "Turbo x2": 42 steps compared, Hide at tick Some(37) native / Some(37) Ruffle, 0 differences, 0 native errors
+box.swf "Auto-Battle: on. Press the button again to turn it off.": 96 steps compared, Hide at tick Some(91) native / Some(91) Ruffle, 0 differences, 0 native errors
+box_kr.swf "Turbo x2": 40 steps compared, Hide at tick Some(35) native / Some(35) Ruffle, 0 differences, 0 native errors
+box_kr.swf "자동 전투 ON": 44 steps compared, Hide at tick Some(39) native / Some(39) Ruffle, 0 differences, 0 native errors
+box_ch.swf "Turbo x2": 40 steps compared, Hide at tick Some(35) native / Some(35) Ruffle, 0 differences, 0 native errors
+box_ch.swf "自动战斗 ON": 38 steps compared, Hide at tick Some(33) native / Some(33) Ruffle, 0 differences, 0 native errors
+TOTAL: 0 differences
+```
+
+Measured: 154 ops per movie -> 284 lines of method code, **1.84 lines per
+op** (one statement per op; tables excluded). Source per movie 100-194 KB,
+nearly all the font advance table (7,646 glyphs in `box.swf`). Build time
+added: `ffx-ui-native` 8.2 s debug / 8.0 s release from clean with the game
+(translation 1.4 s of it, mostly reading the archive), 1.7 s without. At
+1.84 lines/op, `escmenu` (71k ops) would be about 130k lines: worth
+splitting per class into modules and deduplicating fonts shared between
+movies before milestone 6.
+
+Iggy-vs-Flash points found (Ruffle = Flash here; each needs the
+`iggy-hud` replay to settle):
+
+1. **A goto from a frame script holds the playhead for the next tick.**
+   `frame17` loops with `gotoAndPlay("FullDisplayStart")` (frame 16);
+   Ruffle shows frame 16 on two consecutive ticks per loop (it queues
+   the goto until the script ends), so a tip stays up `2 * floor(textWidth / 30)`
+   ticks in the loop, not `floor(textWidth / 30)`. Without the hold the
+   native player called `Hide` 3 ticks early for "Turbo x2" and 31 for the
+   long tip. The runtime follows Ruffle (`Clip::skip`); the tip's on-screen
+   duration in an `iggy-hud` original run decides which Iggy does.
+2. `textWidth` rounding and kerning (above): Iggy's layout code not read yet.
+3. The text's format after `text = ` is the initial HTML's (size 32,
+   kerning on), as Flash keeps the first character's format.
+
+Milestone 1b (drawing hookup) needs: the `UiPlayer` trait over Ruffle's
+`Stage` and `ffx_ui_rt::Rt` with the per-movie `FFX_UI_NATIVE` switch in
+the host's Iggy layer; color transforms and filters carried in
+`FrameTag::Place` (not extracted yet: alpha fades are invisible to this
+comparison) and the clip depth / visibility; shape and glyph geometry
+(only bounds are tabled now) for the Iggy-draw rasterizer; and the
+`iggy-hud` gate run.

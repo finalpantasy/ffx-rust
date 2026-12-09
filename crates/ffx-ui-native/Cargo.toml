@@ -1,0 +1,17 @@
+[package]
+name = "ffx-ui-native"
+description = "The PC UI movies compiled from their AS3 at build time (FFX_GAME_DIR's movies -> OUT_DIR; empty without it)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+ffx-ui-rt = { path = "../ffx-ui-rt" }
+
+[build-dependencies]
+ffx-ui-abc = { path = "../ffx-ui-abc" }
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "ffx-ui-rt"
+description = "Runtime for the PC UI movies translated from AS3 (ffx-ui-abc): values, objects, the display list and timelines, ExternalInterface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true

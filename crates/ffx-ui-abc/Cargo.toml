@@ -1,0 +1,19 @@
+[package]
+name = "ffx-ui-abc"
+description = "The PC UI movies' ABC (AVM2 bytecode) and timelines translated to Rust source at build time (docs/formats/pc-ui-abc.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+ffx-vbf.workspace = true
+# Ruffle's SWF/ABC reader only (the same git rev as ffx-swf's ruffle_core, so
+# one copy is built); not ruffle_core, so build scripts using this crate do
+# not compile the player.
+swf = { git = "https://github.com/yutamago/ruffle", rev = "88ad6cf47337648eaac744fb38d87b066c50b27c" }
+
+[lints]
+workspace = true

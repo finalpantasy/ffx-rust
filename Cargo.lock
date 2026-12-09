@@ -1930,6 +1930,8 @@ name = "ffx-swf"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ffx-ui-native",
+ "ffx-ui-rt",
  "ffx-vbf",
  "futures",
  "image",
@@ -1958,6 +1960,27 @@ dependencies = [
  "thiserror 2.0.18",
  "toml",
 ]
+
+[[package]]
+name = "ffx-ui-abc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ffx-vbf",
+ "swf 0.3.0 (git+https://github.com/yutamago/ruffle?rev=88ad6cf47337648eaac744fb38d87b066c50b27c)",
+]
+
+[[package]]
+name = "ffx-ui-native"
+version = "0.1.0"
+dependencies = [
+ "ffx-ui-abc",
+ "ffx-ui-rt",
+]
+
+[[package]]
+name = "ffx-ui-rt"
+version = "0.1.0"
 
 [[package]]
 name = "ffx-uidraw"

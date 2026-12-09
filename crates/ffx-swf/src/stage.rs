@@ -934,3 +934,78 @@ mod tests {
         }
     }
 }
+
+/// One display object of a stage's tree (the comparison with the native
+/// player, `ffx-ui-rt`'s `Node`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Probe {
+    /// Names from the root, `/`-joined (`@<depth>` for unnamed ones).
+    pub path: String,
+    pub id: u16,
+    pub depth: i32,
+    pub name: String,
+    /// a, b, c, d.
+    pub abcd: [f32; 4],
+    /// tx, ty in twips.
+    pub t: [i32; 2],
+    pub text: Option<String>,
+    pub text_width: Option<f64>,
+    pub width: f64,
+    /// A clip's current frame (1-based).
+    pub frame: Option<u16>,
+}
+
+impl Stage {
+    /// The display tree now, depth first, children in render (depth) order.
+    pub fn display_list(&mut self) -> Vec<Probe> {
+        use ruffle_core::focus_tracker::{DisplayObject, TDisplayObject, TDisplayObjectContainer};
+        // the clip type lives in a private Ruffle module: no method path
+        #[allow(clippy::redundant_closure_for_method_calls)]
+        fn walk<'gc>(
+            ctx: &mut UpdateContext<'gc>,
+            o: DisplayObject<'gc>,
+            path: &str,
+            out: &mut Vec<Probe>,
+        ) {
+            let m = o.base().matrix();
+            let (text, text_width) = match o.as_edit_text() {
+                Some(e) => (
+                    Some(e.text().to_string()),
+                    Some(e.measure_text(ctx).0.to_pixels()),
+                ),
+                None => (None, None),
+            };
+            out.push(Probe {
+                path: path.to_owned(),
+                id: o.id(),
+                depth: o.depth(),
+                name: o.name().map(|n| n.to_string()).unwrap_or_default(),
+                abcd: [m.a, m.b, m.c, m.d],
+                t: [m.tx.get(), m.ty.get()],
+                text,
+                text_width,
+                width: o.width(),
+                frame: o.as_movie_clip().map(|c| c.current_frame()),
+            });
+            if let Some(c) = o.as_container() {
+                let kids: Vec<DisplayObject<'gc>> = c.iter_render_list().collect();
+                for k in kids {
+                    let n = k.name().map(|n| n.to_string()).unwrap_or_default();
+                    let seg = if n.is_empty() || n.starts_with("instance") {
+                        format!("@{}", k.depth())
+                    } else {
+                        n
+                    };
+                    walk(ctx, k, &format!("{path}/{seg}"), out);
+                }
+            }
+        }
+        self.lock().mutate_with_update_context(|ctx| {
+            let mut out = Vec::new();
+            if let Some(r) = ctx.stage.root_clip() {
+                walk(ctx, r, "root", &mut out);
+            }
+            out
+        })
+    }
+}
