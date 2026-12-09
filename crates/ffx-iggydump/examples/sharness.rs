@@ -41,7 +41,7 @@ fn hex(s: &str) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let verbose: usize = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(1);
+    let verbose: usize = args.get(2).map_or(1, |s| s.parse().unwrap());
     let text = std::fs::read_to_string(&args[1]).unwrap();
     let mut port: Vec<ffx_iggy_draw::Segment> = vec![];
     let mut perr: Option<String> = None;
@@ -56,7 +56,7 @@ fn main() {
         match v["f"].as_str().unwrap() {
             "screen-call" => {
                 call = v["call"].as_u64().unwrap();
-                cur_call = l.to_owned();
+                l.clone_into(&mut cur_call);
                 let mut edges = vec![];
                 let mut ls = vec![];
                 for e in v["edges"].as_array().unwrap() {

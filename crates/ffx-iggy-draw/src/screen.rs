@@ -146,7 +146,11 @@ fn quads(s: &mut Segment, xc: usize, xm: usize, xp: usize, yc: usize, ym: usize,
     tri(s, xc, yc, yp);
 }
 
-#[allow(clippy::too_many_lines, clippy::many_single_char_names, clippy::float_cmp)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::float_cmp
+)]
 fn closed_outline(
     p: &ScreenPath,
     style: &LineStyle,
@@ -227,10 +231,48 @@ fn closed_outline(
         } else {
             (m_in, m_out, p_out, p_in)
         };
-        let miter = if miter_on {
-            stroke::intersect(s_in, din, s_out, dout, 1.0)
-        } else {
+        let (cin, cout) = (ctrl[(k + n - 1) % n].is_some(), ctrl[k % n].is_some());
+        let miter = if !miter_on {
             None
+        } else if cin && cout {
+            // Two curve neighbours (`0x1004fd60`): the offset curves'
+            // control points (`0x1004eb60`), then where the two offset
+            // curves meet (`0x1004f800`); either failing falls back to the
+            // one-curve call of `0x1004fe74`.
+            let (ia, ib) = ((k + n - 1) % n, (k + 1) % n);
+            let (ca, cb) = (
+                ctrl[ia].unwrap_or_default(),
+                ctrl[k % n].unwrap_or_default(),
+            );
+            let far = |q: [f32; 2], d: [f32; 2]| {
+                let (m, p) = stroke::offsets(q, d[0], d[1], hw);
+                if minus_arc { p } else { m }
+            };
+            // The far end of the incoming edge is the previous corner's vertex
+            // on this side (state `+0x2c`/`+0x34` of the edge record, stored
+            // at the end of that join); for the first corner there is none yet.
+            let far_a = match corners.last() {
+                Some(pc) => {
+                    let v = &seg.vertices[if minus_arc { pc.p_out } else { pc.m_out }];
+                    [v.x, v.y]
+                }
+                None => far(pts[ia], [ca[0] - pts[ia][0], ca[1] - pts[ia][1]]),
+            };
+            let far_b = far(pts[ib], [pts[ib][0] - cb[0], pts[ib][1] - cb[1]]);
+            let sub = |u: [f32; 2], v: [f32; 2]| [u[0] - v[0], u[1] - v[1]];
+            // State null in `0x1004eb60`: no nearness test (p5 infinite).
+            let oa = stroke::intersect(s_in, sub(ca, pt), far_a, sub(pts[ia], ca), f32::INFINITY);
+            let ob = stroke::intersect(s_out, sub(cb, pt), far_b, sub(pts[ib], cb), f32::INFINITY);
+            let hit = oa
+                .zip(ob)
+                .and_then(|(oa, ob)| quad_hit([s_in, oa, far_a], [s_out, ob, far_b], 0));
+            hit.or_else(|| stroke::intersect(s_in, [-din[0], -din[1]], s_out, dout, f32::INFINITY))
+        } else if cin != cout {
+            // One curve neighbour: `0x1004fd60` goes to `0x1004fe74`, which
+            // calls `0x1004e880` with the incoming direction negated.
+            stroke::intersect(s_in, [-din[0], -din[1]], s_out, dout, f32::INFINITY)
+        } else {
+            stroke::intersect(s_in, din, s_out, dout, f32::INFINITY)
         };
         if miter_on && miter.is_none() && ctrl[k % n].is_none() && ctrl[(k + n - 1) % n].is_none() {
             return Err(NotPorted("nearly straight corner"));
@@ -286,17 +328,14 @@ fn closed_outline(
         };
         let ha = put(&mut seg, a, aa_e);
         let hb = put(&mut seg, bb, aa_e);
-        round(
-            &mut seg,
-            tol,
-            hw,
-            (a, ha),
-            (bb, hb),
-            (pt, c),
-            [-dout[0], -dout[1]],
-            din,
-            aa_e,
-        );
+        // The arc runs out-to-in when the turn is on the `p - n` side, in-to-out
+        // on the other (the `m` call site of `0x100516d0`).
+        let (from, to, n1, n2) = if minus_arc {
+            ((a, ha), (bb, hb), [-dout[0], -dout[1]], din)
+        } else {
+            ((bb, hb), (a, ha), din, [-dout[0], -dout[1]])
+        };
+        round(&mut seg, tol, hw, from, to, (pt, c), n1, n2, aa_e);
         let corner = if minus_arc {
             Corner {
                 c,
@@ -345,9 +384,9 @@ fn closed_outline(
                 tol,
                 hw,
                 (aa_c, aa_e),
-                (f.c, f.m_in, f.p_in),
-                [pts[1 % n], cp, pts[0]],
-                Some((l.c, l.m_out, l.p_out)),
+                (l.c, l.m_out, l.p_out),
+                [pts[0], cp, pts[1 % n]],
+                Some((f.c, f.m_in, f.p_in)),
             );
         }
         None => quads(&mut seg, f.c, f.m_in, f.p_in, l.c, l.m_out, l.p_out),
@@ -494,4 +533,50 @@ fn curve(
     });
     quads(s, a.0, a.1, a.2, b.0, b.1, b.2);
     b
+}
+
+/// `0x1004f800`: where the quadratics `a` and `b` meet. Both are split at
+/// t = 1/2; a half pair is entered when its bounding boxes (grown by
+/// `0x100b430c` = 0.1) overlap, in the order (right, right), (left, right),
+/// (right, left), (left, left). At depth 12 the answer is the mean of the
+/// two end points.
+#[allow(clippy::many_single_char_names)]
+fn quad_hit(a: [[f32; 2]; 3], b: [[f32; 2]; 3], depth: u32) -> Option<[f32; 2]> {
+    if depth == 12 {
+        return Some([(a[2][0] + b[2][0]) * 0.5, (a[2][1] + b[2][1]) * 0.5]);
+    }
+    let mid = |u: [f32; 2], v: [f32; 2]| [(u[0] + v[0]) * 0.5, (u[1] + v[1]) * 0.5];
+    let split = |q: [[f32; 2]; 3]| {
+        let l = mid(q[0], q[1]);
+        let r = mid(q[1], q[2]);
+        let m = mid(r, l);
+        ([q[0], l, m], [m, r, q[2]])
+    };
+    let bbox = |q: [[f32; 2]; 3]| {
+        let mut o = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
+        for p in q {
+            for (i, v) in p.iter().enumerate() {
+                o[i][0] = o[i][0].min(*v);
+                o[i][1] = o[i][1].max(*v);
+            }
+        }
+        o
+    };
+    let near = |p: [[f32; 2]; 2], q: [[f32; 2]; 2]| {
+        p[0][1] + 0.1 >= q[0][0]
+            && q[0][1] + 0.1 >= p[0][0]
+            && p[1][1] + 0.1 >= q[1][0]
+            && q[1][1] + 0.1 >= p[1][0]
+    };
+    let (al, ar) = split(a);
+    let (bl, br) = split(b);
+    for (p, q) in [(ar, br), (al, br), (ar, bl), (al, bl)] {
+        #[allow(clippy::collapsible_if)]
+        if near(bbox(p), bbox(q)) {
+            if let Some(h) = quad_hit(p, q, depth + 1) {
+                return Some(h);
+            }
+        }
+    }
+    None
 }

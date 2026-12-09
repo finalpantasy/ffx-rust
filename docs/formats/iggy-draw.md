@@ -761,12 +761,36 @@ state `+0x140..+0x160`, `+0x11c..+0x13c`, set up at `0x100541e8`) reuses
 that corner's handle (`+0x150`/`+0x12c`) instead of a new vertex.
 
 **Corners next to a curve** use `0x1004fd60` instead of `0x1004e880`
-(`0x100519d4`): both neighbours curves, an offset-curve intersection
-(`0x1004eb60` on each, then `0x1004f800`); one curve, `0x1004e880` with
-one direction negated (`0x1004fe74`), so a nearly straight corner still
-gets a miter. Unported, and the first miss of both movies (chocobo call 1
-draw 3, openingscreen call 1 draw 3: the original's first corner is a
-miter where the port finds none). Replay: `cargo run --release -p
+(`0x100519d4` for the `m` side, `0x10052e11` for the `p` side, flag 1 / 0).
+Ported 2026-12-09, from the disassembly:
+- One curve neighbour: `0x1004fe74`, always (not only as a retry),
+  `0x1004e880(s_in, -din, s_out, dout)`. The nearness test is off in the
+  screen path (state `+0x1c` is 0: vertices carry no offsets), so the port
+  passes an infinite `p5`.
+- Two curve neighbours: `0x1004eb60` per edge intersects the tangent line
+  through the offset point at the corner (direction control - corner) with
+  the tangent line through the offset point at the far end (direction far -
+  control; state null, so no nearness test). That gives each offset
+  quadratic's control point. `0x1004f800(out, A0, A1, A2, B0, B1, B2, depth)`
+  then splits both quadratics at t = 1/2 and recurses into the box-overlap
+  pairs (boxes grown by 0.1 = `0x100b430c`) in the order (right,right),
+  (left,right), (right,left), (left,left); at depth 12 it returns the mean of
+  the two end points (plus four tangent floats at `out + 8..0x14`, unused
+  so far). Either step failing falls back to the one-curve call.
+- The far-end offset point of the incoming edge is not recomputed: it is
+  the previous corner's vertex on that side (the join ends with
+  `edge +0x2c/+0x34 = (ebp-0x5c, ebp-0x4c)`, the corner's `m` / `p`
+  vertex). Only the first corner, which has no previous join, uses the raw
+  offset at the first point. The outgoing edge's far end is the raw offset at
+  its end point.
+- The close: the first edge's curve runs from corner 0 to corner 1 (start
+  first), like every other edge. A corner turning on the `m` side emits its
+  arc triangle fan in the opposite order (`from` and `to` swapped, tangents
+  swapped).
+Result: chocobo 70/79 (the other 9 draws are calls with a zero-length edge,
+not ported), box* 18/18; openingscreen 81/369, first miss call 1 draw 3 at
+vertex 23 (corner 5: the original has a miter, the port the two-curve path
+finds none; see next steps). Replay: `cargo run --release -p
 ffx-iggydump --example sharness -- <out>/<movie>/stages.jsonl [shown]`.
 
 
