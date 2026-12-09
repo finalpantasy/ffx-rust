@@ -174,6 +174,17 @@ impl ExternalInterfaceProvider for Provider {
     }
 }
 
+/// The root timeline's frame (1-based, 0 before its first), if it is a
+/// movie clip.
+fn root_frame(p: &mut Player) -> Option<u16> {
+    p.mutate_with_update_context(|ctx| {
+        ctx.stage
+            .root_clip()
+            .and_then(|r| r.as_movie_clip())
+            .map(|c| c.current_frame())
+    })
+}
+
 /// Converts a recorded Iggy argument to Ruffle's external value.
 #[must_use]
 pub fn to_value(a: &Arg) -> Value {
@@ -565,11 +576,49 @@ impl Stage {
             });
     }
 
-    /// One Flash frame (`IggyPlayerTickRS`).
+    /// One Flash frame (`IggyPlayerTickRS`). The first is
+    /// `IggyPlayerInitializeAndTickRS`: Iggy leaves the root on its first
+    /// frame with that frame's scripts run, so the AS3 callbacks they
+    /// register (`box.swf`'s `OnPlay`) are callable at once; Ruffle's first
+    /// frame leaves the root before its frame 1, so its next frame is run
+    /// too.
     pub fn tick(&mut self) {
         let dt = self.frame;
-        self.lock().tick(dt);
+        let mut p = self.lock();
+        p.tick(dt);
+        if self.ticks == 0 && root_frame(&mut p) == Some(0) {
+            p.run_frame();
+        }
+        drop(p);
         self.ticks += 1;
+    }
+
+    /// `IggyPlayerGotoFrameRS(frame, stop)`: the root timeline to `frame` (0-based),
+    /// stopped there when `stop`, else playing.
+    pub fn goto_frame(&mut self, frame: u32, stop: bool) {
+        self.lock().mutate_with_update_context(|ctx| {
+            let Some(clip) = ctx.stage.root_clip().and_then(|r| r.as_movie_clip()) else {
+                return;
+            };
+            let want = u16::try_from(frame.saturating_add(1)).unwrap_or(u16::MAX);
+            while clip.current_frame() > want {
+                let before = clip.current_frame();
+                clip.prev_frame(ctx);
+                if clip.current_frame() >= before {
+                    break;
+                }
+            }
+            while clip.current_frame() < want {
+                let before = clip.current_frame();
+                clip.next_frame(ctx);
+                if clip.current_frame() <= before {
+                    break;
+                }
+            }
+            if !stop {
+                clip.play();
+            }
+        });
     }
 
     /// `IggyPlayerCallFunctionRS`.

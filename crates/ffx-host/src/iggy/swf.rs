@@ -97,7 +97,7 @@ impl Drawn {
                 self.size.remove(p);
                 self.mouse.remove(p);
             }
-            Req::Event(p, _) | Req::Tick(p) | Req::Call(p, ..) => {
+            Req::Event(p, _) | Req::Tick(p) | Req::Call(p, ..) | Req::Goto(p, ..) => {
                 self.drop_image(*p);
             }
         }
@@ -111,6 +111,8 @@ enum Req {
     Event(u32, super::Event),
     Tick(u32),
     Call(u32, String, Vec<Value>),
+    /// `IggyPlayerGotoFrameRS(player, frame, stop)`.
+    Goto(u32, u32, bool),
     Draw(u32, Option<std::path::PathBuf>),
 }
 
@@ -124,6 +126,7 @@ impl Req {
             Req::Event(..) => "swf_event",
             Req::Tick(_) => "swf_tick",
             Req::Call(..) => "swf_call",
+            Req::Goto(..) => "swf_goto",
             Req::Draw(..) => "swf_draw",
         }
     }
@@ -276,6 +279,10 @@ pub(super) fn event(e: &mut Exec, p: u32, event: super::Event) {
 
 pub(super) fn tick(e: &mut Exec, p: u32) {
     ask(e, Req::Tick(p));
+}
+
+pub(super) fn goto_frame(e: &mut Exec, p: u32, frame: u32, stop: bool) {
+    ask(e, Req::Goto(p, frame, stop));
 }
 
 pub(super) fn call(e: &mut Exec, p: u32, name: &str, args: Vec<Value>) {
@@ -449,6 +456,12 @@ impl Stages {
             Req::Call(p, name, args) => {
                 if let Some(s) = self.players.get_mut(&p) {
                     s.call_values(&name, args.iter().map(to_ruffle).collect());
+                }
+                None
+            }
+            Req::Goto(p, frame, stop) => {
+                if let Some(s) = self.players.get_mut(&p) {
+                    s.goto_frame(frame, stop);
                 }
                 None
             }
@@ -724,6 +737,7 @@ mod tests {
             (Req::Event(7, Event::Move { x: 3, y: 2 }), "a mouse move"),
             (Req::Event(7, Event::None), "an event"),
             (Req::Call(7, "f".into(), vec![]), "call"),
+            (Req::Goto(7, 0, false), "goto"),
             (Req::Create(7, vec![], (1, 1)), "create"),
             (Req::Destroy(7), "destroy"),
         ] {

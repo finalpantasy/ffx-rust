@@ -418,6 +418,15 @@ fn ready_to_tick(e: &mut Exec, args: &Args) -> Ret {
     Ret::eax(u32::from(ready))
 }
 
+/// `IggyPlayerGotoFrameRS(player, frame, stop)`.
+fn goto_frame(e: &mut Exec, args: &Args) -> Ret {
+    #[cfg(feature = "swf")]
+    swf::goto_frame(e, a(args, 0), a(args, 1), a(args, 2) != 0);
+    #[cfg(not(feature = "swf"))]
+    let _ = (e, args);
+    Ret::eax(0)
+}
+
 fn tick(e: &mut Exec, args: &Args) -> Ret {
     let p = a(args, 0);
     let ticked = iggy(e).players.lock().is_ok_and(|mut ps| {
@@ -985,6 +994,13 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
         ready_to_tick,
     ),
     (IGGY, "_IggyPlayerTickRS@4", Conv::Stdcall, 1, tick),
+    (
+        IGGY,
+        "_IggyPlayerGotoFrameRS@12",
+        Conv::Stdcall,
+        3,
+        goto_frame,
+    ),
     (
         IGGY,
         "_IggyPlayerInitializeAndTickRS@4",
