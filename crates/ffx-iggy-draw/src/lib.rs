@@ -15,6 +15,7 @@
 
 pub mod flatten;
 pub mod stroke;
+pub mod triangulate;
 
 /// A 2x3 matrix as `swf_drawable_buildFills_10027aa0` passes it: the 2x2
 /// part `a b c d` (screen `x = a*px + b*py + tx`, `y = c*px + d*py + ty`)

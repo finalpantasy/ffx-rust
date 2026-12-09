@@ -308,6 +308,44 @@ vertex buffer fills (`0x1004e680`; one node suffices for box*), and the
 triangulator (`0x10048170`), whose calls are recorded only.
 
 
+### Triangulator (`crates/ffx-iggy-draw/src/triangulate.rs`)
+
+The capture compares `swf_triangulate_10048170`'s output (record `+8`
+vertices, count in its 8th argument; `+0xc` u16 indices, length in the
+7th) with the port: `triangulate a/45 match` per movie.
+
+- Source file `triangulate_ears.c`: ear clipping. `0x10048170` drops each
+  polyline's closing duplicate, sums the winding of all polylines, marks
+  the ones wound the other way as holes (each with its minimum-x point),
+  sorts by that point (`qsort`, comparator `0x10048070`), bridges each hole
+  into the outer polyline whose crossing (`0x10047f90`) is the largest x
+  left of it (`0x10047da0`, `0x10047a20`), then copies every outer
+  polyline with more than 2 points into one vertex array and clips each
+  (`0x10046ab0`) with its first vertex as the index base.
+- `0x10046ab0` (ported): nodes reversed when the polygon's area is
+  positive; clean-up passes (exact repeats; points within one pixel,
+  `1 / (scale * p5)`, of the next unless the cut crosses, `0x10046190`,
+  only above 4 points); reflex = turn `< 0.001`; spikes (prev and next
+  within 0.001) cut first; then from the current node, the first node
+  with turn `>= 0` and no reflex node inside (`0x10046330`: edge tests
+  with tolerance `|area| * 1e-4`, the ear's own neighbours excluded) is
+  cut, else the last convex one; each cut (`0x10046890`) emits
+  `(next, cur, prev)` and the search resumes at `prev`. A reflex node
+  leaves the set once its turn exceeds 0.001.
+- vb1's interior order (`14,13,16 14,16,15`) is reproduced (unit test).
+
+Results (box, box_kr, box_ch): every single-winding fill matches (25, 25,
+24). Not ported: the 20 calls per movie with holes (curve glyph-like
+shapes: shape 10 and the text outlines), which stop at hole bridging;
+and one box_ch call whose 19th triangle differs (original cuts node 45,
+the port node 11 after both cut node 9): the port scans every reflex
+node, the original queries its grid (`0x100465d0` builds it with 0.005
+padding, `0x100466d0` fills it) once there are 4 or more, so the likely
+cause is a reflex point the grid lookup does not return. The full
+buffer (fringe + interior as `MakeVertexBufferEnd` sees it) is not yet
+compared; shape 10's 8 missing points are most likely removed by the
+one-pixel clean-up pass above, not yet confirmed (shape 10 has holes).
+
 ## Port plan (box*.swf first)
 
 Parity tests: these functions are in `iggy_w32.dll`, not `FFX.exe`, so

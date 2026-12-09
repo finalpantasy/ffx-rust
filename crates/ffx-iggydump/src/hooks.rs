@@ -300,8 +300,63 @@ unsafe extern "C" fn hook_triangulate(
             *(out_n as *const W),
         )
     };
+    // Outputs: record +8 (`edges`) the vertex array, `out_n` its count;
+    // `out_v` the u16 index array, `out_i` its length.
+    let vtx_p = unsafe { *(edges as *const W) };
+    let got_v = if vtx_p == 0 {
+        Vec::new()
+    } else {
+        unsafe { f32s(vtx_p, cnt as usize * 2) }
+    };
+    let got_i: Vec<u16> = if vp == 0 || ip > 0x10_0000 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(vp as *const u16, ip as usize).to_vec() }
+    };
+    let verdict = match ffx_iggy_draw::triangulate::triangulate(&polys, inv_scale) {
+        Ok((v, i)) => {
+            let mine_v: Vec<f32> = v.concat();
+            let vb = |x: &[f32]| x.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+            let ok = vb(&mine_v) == vb(&got_v) && i == got_i;
+            tally("triangulate", ok);
+            if ok {
+                "match".to_owned()
+            } else if vb(&mine_v) != vb(&got_v) {
+                let k = mine_v
+                    .iter()
+                    .zip(&got_v)
+                    .position(|(a, b)| a.to_bits() != b.to_bits());
+                format!(
+                    "vertices: first diff float {k:?}, lengths {} vs {}",
+                    mine_v.len(),
+                    got_v.len()
+                )
+            } else {
+                let k = i.iter().zip(&got_i).position(|(a, b)| a != b);
+                format!(
+                    "indices: first diff {k:?}, lengths {} vs {}; mine [{}]",
+                    i.len(),
+                    got_i.len(),
+                    i.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }
+        }
+        Err(e) => {
+            tally("triangulate", false);
+            format!("not ported: {e}")
+        }
+    };
     line(format!(
-        "{{\"f\":\"triangulate\",\"inv_scale\":{inv_scale:?},\"r\":{r},\"polys\":[{}],\"segs\":[{}],\"vp\":{vp},\"ip\":{ip},\"n\":{cnt}}}",
+        "{{\"f\":\"triangulate\",\"port\":{verdict:?},\"ov\":[{}],\"oi\":[{}],\"inv_scale\":{inv_scale:?},\"r\":{r},\"polys\":[{}],\"segs\":[{}],\"vp\":{vp},\"ip\":{ip},\"n\":{cnt}}}",
+        fl(&got_v),
+        got_i
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
         polys
             .iter()
             .map(|p| format!(
