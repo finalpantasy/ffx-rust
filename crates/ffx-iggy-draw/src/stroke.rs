@@ -75,6 +75,21 @@ pub(crate) fn intersect(
     d2: [f32; 2],
     p5: f32,
 ) -> Option<[f32; 2]> {
+    intersect_flag(a, d1, b, d2, p5).map(|r| r.0)
+}
+
+/// [`intersect`] with the flag `0x1004e880` stores through its last
+/// argument: set when the meeting point lies past the end of an edge (`t >
+/// -1` and `u >= 1`, or `t <= -1` and `u < 1`). The screen path then builds
+/// no corner region for the curve next to it (`0x10054715`).
+#[allow(clippy::many_single_char_names)]
+pub(crate) fn intersect_flag(
+    a: [f32; 2],
+    d1: [f32; 2],
+    b: [f32; 2],
+    d2: [f32; 2],
+    p5: f32,
+) -> Option<([f32; 2], bool)> {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let dot = d2[1] * d1[1] + d2[0] * d1[0];
@@ -100,7 +115,8 @@ pub(crate) fn intersect(
     if !t.is_finite() {
         return None;
     }
-    Some(if t > -1.0 {
+    let flag = if t > -1.0 { u >= 1.0 } else { u < 1.0 };
+    let p = if t > -1.0 {
         [d1[0] * t + a[0], t * d1[1] + a[1]]
     } else if u < 1.0 {
         [d2[0] * u + b[0], d2[1] * u + b[1]]
@@ -108,7 +124,8 @@ pub(crate) fn intersect(
         [d2[0] * 0.999 + b[0], d2[1] * 0.999 + b[1]]
     } else {
         [a[0] - d1[0] * 0.999, a[1] - d1[1] * 0.999]
-    })
+    };
+    Some((p, flag))
 }
 
 /// Vertex indices a corner leaves for the edge quads: outside of the

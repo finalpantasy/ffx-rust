@@ -118,7 +118,31 @@ struct Corner {
     m_out: usize,
     p_in: usize,
     p_out: usize,
+    /// Regions for the curve leaving / arriving at this corner.
+    out_region: Option<Region>,
+    in_region: Option<Region>,
 }
+
+/// The corner region of `0x100541e8` / `0x10054738`: two half-planes (both
+/// `ax * x + ay * y + c < 0`) near a mitered corner. An offset point of a curve
+/// inside it reuses the corner's miter handle instead of a new vertex
+/// (`0x10050b20`). `m_side`: the miter is on the `p - n` side.
+#[derive(Clone, Copy)]
+struct Region {
+    m_side: bool,
+    planes: [[f32; 3]; 2],
+    handle: usize,
+}
+
+impl Region {
+    fn contains(&self, p: [f32; 2]) -> bool {
+        self.planes
+            .iter()
+            .all(|l| 0.0 > l[1] * p[1] + l[0] * p[0] + l[2])
+    }
+}
+
+type Regions = [Option<Region>; 2];
 
 fn put(s: &mut Segment, p: [f32; 2], aa: i16) -> usize {
     s.vertices.push(StrokeVertex {
@@ -158,6 +182,33 @@ fn closed_outline(
     screen: &dyn Fn(&Edge) -> [f32; 2],
     tol: f32,
 ) -> Result<Segment, NotPorted> {
+    // `0x10054ac0` drops an edge whose end equals the previous end (a curve
+    // too when its control equals both) and turns a curve whose control
+    // equals its end or the previous end into a line.
+    let mut kept: Vec<Edge> = Vec::with_capacity(edges.len());
+    for e in edges {
+        let Some(prev) = kept.last().map(screen) else {
+            kept.push(*e);
+            continue;
+        };
+        let pt = screen(e);
+        let mut e = *e;
+        if e.kind == EdgeKind::Curve {
+            let c = screen(&Edge {
+                x: e.cx,
+                y: e.cy,
+                ..e
+            });
+            if c == pt || c == prev {
+                e.kind = EdgeKind::Line;
+            }
+        }
+        if e.kind != EdgeKind::Curve && pt == prev {
+            continue;
+        }
+        kept.push(e);
+    }
+    let edges = &kept[..];
     let first = (edges[0].x, edges[0].y);
     let last = edges[edges.len() - 1];
     if (last.x, last.y) != first || edges.len() < 4 {
@@ -232,7 +283,10 @@ fn closed_outline(
             (m_in, m_out, p_out, p_in)
         };
         let (cin, cout) = (ctrl[(k + n - 1) % n].is_some(), ctrl[k % n].is_some());
-        let miter = if !miter_on {
+        let neg = [-din[0], -din[1]];
+        // The meeting point, the flag of `0x1004e880` (set: no corner region)
+        // and the two directions it was built from (state `+0x8c..+0x80`).
+        let miter_full = if !miter_on {
             None
         } else if cin && cout {
             // Two curve neighbours (`0x1004fd60`): the offset curves'
@@ -265,15 +319,22 @@ fn closed_outline(
             let ob = stroke::intersect(s_out, sub(cb, pt), far_b, sub(pts[ib], cb), f32::INFINITY);
             let hit = oa
                 .zip(ob)
-                .and_then(|(oa, ob)| quad_hit([s_in, oa, far_a], [s_out, ob, far_b], 0));
-            hit.or_else(|| stroke::intersect(s_in, [-din[0], -din[1]], s_out, dout, f32::INFINITY))
+                .and_then(|(oa, ob)| quad_hit([s_in, oa, far_a], [s_out, ob, far_b], 0))
+                .map(|(p, d1, d2)| (p, false, d1, d2));
+            hit.or_else(|| {
+                stroke::intersect_flag(s_in, neg, s_out, dout, f32::INFINITY)
+                    .map(|(p, f)| (p, f, neg, dout))
+            })
         } else if cin != cout {
             // One curve neighbour: `0x1004fd60` goes to `0x1004fe74`, which
             // calls `0x1004e880` with the incoming direction negated.
-            stroke::intersect(s_in, [-din[0], -din[1]], s_out, dout, f32::INFINITY)
+            stroke::intersect_flag(s_in, neg, s_out, dout, f32::INFINITY)
+                .map(|(p, f)| (p, f, neg, dout))
         } else {
-            stroke::intersect(s_in, din, s_out, dout, f32::INFINITY)
+            stroke::intersect_flag(s_in, din, s_out, dout, f32::INFINITY)
+                .map(|(p, f)| (p, f, din, dout))
         };
+        let miter = miter_full.map(|m| m.0);
         if miter_on && miter.is_none() && ctrl[k % n].is_none() && ctrl[(k + n - 1) % n].is_none() {
             return Err(NotPorted("nearly straight corner"));
         }
@@ -294,6 +355,8 @@ fn closed_outline(
                 m_out: hm,
                 p_in: hp,
                 p_out: hp,
+                out_region: None,
+                in_region: None,
             };
             if let Some(pc) = corners.last().copied() {
                 let e = (k + n - 1) % n;
@@ -308,6 +371,7 @@ fn closed_outline(
                             a,
                             [pts[e], cp, pts[k]],
                             Some(b),
+                            &[None, None],
                         );
                     }
                     None => quads(&mut seg, a.0, a.1, a.2, b.0, b.1, b.2),
@@ -336,6 +400,45 @@ fn closed_outline(
             ((bb, hb), (a, ha), din, [-dout[0], -dout[1]])
         };
         round(&mut seg, tol, hw, from, to, (pt, c), n1, n2, aa_e);
+        let (out_reg, in_reg) = match miter_full {
+            Some((mp, false, d1, d2)) if miter_on => {
+                let m_side = !minus_arc;
+                let h = hs_out;
+                let out = cout.then(|| {
+                    let (ax, ay) = if m_side {
+                        (-d1[1], d1[0])
+                    } else {
+                        (d1[1], -d1[0])
+                    };
+                    Region {
+                        m_side,
+                        planes: [
+                            [ax, ay, -(mp[1] * ay + mp[0] * ax)],
+                            [din[0], din[1], -(mp[0] * din[0] + mp[1] * din[1])],
+                        ],
+                        handle: h,
+                    }
+                });
+                let inn = cin.then(|| {
+                    let (ax, ay) = if m_side {
+                        (d2[1], -d2[0])
+                    } else {
+                        (-d2[1], d2[0])
+                    };
+                    let (bx, by) = (-dout[0], -dout[1]);
+                    Region {
+                        m_side,
+                        planes: [
+                            [ax, ay, -(ay * mp[1] + mp[0] * ax)],
+                            [bx, by, -(bx * pt[0] + pt[1] * by)],
+                        ],
+                        handle: h,
+                    }
+                });
+                (out, inn)
+            }
+            _ => (None, None),
+        };
         let corner = if minus_arc {
             Corner {
                 c,
@@ -343,6 +446,8 @@ fn closed_outline(
                 m_out: ha,
                 p_in: hs_in,
                 p_out: hs_out,
+                out_region: out_reg,
+                in_region: in_reg,
             }
         } else {
             Corner {
@@ -351,6 +456,8 @@ fn closed_outline(
                 m_out: hs_out,
                 p_in: hb,
                 p_out: ha,
+                out_region: out_reg,
+                in_region: in_reg,
             }
         };
         if let Some(pc) = corners.last().copied() {
@@ -369,6 +476,7 @@ fn closed_outline(
                         a,
                         [pts[e], cp, pts[k]],
                         Some(b),
+                        &[pc.out_region, corner.in_region],
                     );
                 }
                 None => quads(&mut seg, a.0, a.1, a.2, b.0, b.1, b.2),
@@ -387,6 +495,7 @@ fn closed_outline(
                 (l.c, l.m_out, l.p_out),
                 [pts[0], cp, pts[1 % n]],
                 Some((f.c, f.m_in, f.p_in)),
+                &[l.out_region, f.in_region],
             );
         }
         None => quads(&mut seg, f.c, f.m_in, f.p_in, l.c, l.m_out, l.p_out),
@@ -501,7 +610,7 @@ fn cubic(s: &mut Segment, tol: f32, hc: usize, q: [[f32; 2]; 4], ha: usize, hb: 
 /// `mid - (p0 + c) / 2`, AA edge, then the centre), and every leaf ends
 /// with the edge quads from its start handles to its end handles. Handles
 /// are `(centre, p - n, p + n)`.
-#[allow(clippy::many_single_char_names)]
+#[allow(clippy::many_single_char_names, clippy::too_many_arguments)]
 fn curve(
     s: &mut Segment,
     tol: f32,
@@ -510,6 +619,7 @@ fn curve(
     a: (usize, usize, usize),
     q: [[f32; 2]; 3],
     b: Option<(usize, usize, usize)>,
+    regs: &Regions,
 ) -> (usize, usize, usize) {
     let [p0, c, p2] = q;
     let mx = (c[0] * 2.0 + p2[0] + p0[0]) * 0.25;
@@ -519,15 +629,23 @@ fn curve(
     if ey * ey + ex * ex > tol {
         let l = [(p0[0] + c[0]) * 0.5, (p0[1] + c[1]) * 0.5];
         let r = [(c[0] + p2[0]) * 0.5, (c[1] + p2[1]) * 0.5];
-        let m = curve(s, tol, hw, aa, a, [p0, l, [mx, my]], None);
-        return curve(s, tol, hw, aa, m, [[mx, my], r, p2], b);
+        let m = curve(s, tol, hw, aa, a, [p0, l, [mx, my]], None, regs);
+        return curve(s, tol, hw, aa, m, [[mx, my], r, p2], b, regs);
     }
     let b = b.unwrap_or_else(|| {
         let tx = mx - (p0[0] + c[0]) * 0.5;
         let ty = my - (p0[1] + c[1]) * 0.5;
         let (m, p) = stroke::offsets([mx, my], tx, ty, hw);
-        let hm = put(s, m, aa.1);
-        let hp = put(s, p, aa.1);
+        // An offset point inside a corner region reuses its handle (`0x10050c49`,
+        // `0x10050f9e`); `m` tries the first region, then the second.
+        let pick = |pt: [f32; 2], m_side: bool| {
+            regs.iter()
+                .flatten()
+                .find(|r| r.m_side == m_side && r.contains(pt))
+                .map(|r| r.handle)
+        };
+        let hm = pick(m, true).unwrap_or_else(|| put(s, m, aa.1));
+        let hp = pick(p, false).unwrap_or_else(|| put(s, p, aa.1));
         let hc = put(s, [mx, my], aa.0);
         (hc, hm, hp)
     });
@@ -535,15 +653,23 @@ fn curve(
     b
 }
 
+/// Meeting point and the two end tangents.
+type Hit = ([f32; 2], [f32; 2], [f32; 2]);
+
 /// `0x1004f800`: where the quadratics `a` and `b` meet. Both are split at
 /// t = 1/2; a half pair is entered when its bounding boxes (grown by
 /// `0x100b430c` = 0.1) overlap, in the order (right, right), (left, right),
 /// (right, left), (left, left). At depth 12 the answer is the mean of the
 /// two end points.
 #[allow(clippy::many_single_char_names)]
-fn quad_hit(a: [[f32; 2]; 3], b: [[f32; 2]; 3], depth: u32) -> Option<[f32; 2]> {
+fn quad_hit(a: [[f32; 2]; 3], b: [[f32; 2]; 3], depth: u32) -> Option<Hit> {
     if depth == 12 {
-        return Some([(a[2][0] + b[2][0]) * 0.5, (a[2][1] + b[2][1]) * 0.5]);
+        // Also the end tangents of both pieces (`out + 8..0x14`).
+        return Some((
+            [(a[2][0] + b[2][0]) * 0.5, (a[2][1] + b[2][1]) * 0.5],
+            [a[2][0] - a[1][0], a[2][1] - a[1][1]],
+            [b[2][0] - b[1][0], b[2][1] - b[1][1]],
+        ));
     }
     let mid = |u: [f32; 2], v: [f32; 2]| [(u[0] + v[0]) * 0.5, (u[1] + v[1]) * 0.5];
     let split = |q: [[f32; 2]; 3]| {

@@ -463,8 +463,8 @@ box.swf port: stroke 46/46 match, triangulate 46/46 match, from-swf 46/46 match,
 box_kr.swf, box_ch.swf: the same
 speed_2.swf port: triangulate 1/1 match, from-swf 1/1 match, buffer 1/1 match
 speed_4, invincible, enemy_0, enemy_1, autobattle, autobattle_disable, freecamera, time_stop: the same
-chocobo.swf port: stroke 133/133 match, triangulate 133/133 match, morph-built 79/79 match, inline 158/158 match, screen-path 0/79 match, from-swf 46/46 match, buffer 46/46 match
-openingscreen.swf (900 frames) port: stroke 425/425 match, triangulate 425/425 match, from-swf 48/48 match, buffer 48/48 match, morph-built 369/369 match, inline 738/738 match, screen-path 0/369 match
+chocobo.swf port: stroke 133/133 match, triangulate 133/133 match, morph-built 79/79 match, inline 158/158 match, screen-path 79/79 match, from-swf 46/46 match, buffer 46/46 match
+openingscreen.swf (900 frames) port: stroke 425/425 match, triangulate 425/425 match, from-swf 48/48 match, buffer 48/48 match, morph-built 369/369 match, inline 738/738 match, screen-path 369/369 match
 box.swf, box_kr.swf, box_ch.swf (10 frames): screen-path 18/18 each (closed straight outlines, `ffx_iggy_draw::screen`, 2026-12-09)
 ```
 
@@ -604,7 +604,7 @@ Each fill record is drawn inline (buffer 0) as two draws: the fringe
 120 frames), `738/738` (openingscreen). Draws with AA 8 and 19, offsets 0
 and screen positions (flags 4, `c28` the identity) come from another path,
 `0x1007d019` -> `gr_strokepath_10057eb0`. That path is not ported and is
-tallied as `screen-path` (chocobo 0/79, openingscreen 0/369).
+tallied as `screen-path` (chocobo 79/79, openingscreen 369/369 after the 2026-12-09 ports below).
 
 Located (2026-12-09, from the disassembly; not ported): the screen-path
 draws are the **line styles of morph shapes**, which is why their count
@@ -732,7 +732,7 @@ What the capture shows (chocobo, 120 frames, 79 calls):
 
 **Ported for closed straight outlines (2026-12-09, from the disassembly; box, box_kr, box_ch 18/18).** Per corner (the end of each edge, the start point last): the centre (AA 19), then on the side the turn test of the fill band (`dout.x din.y <= dout.y din.x`: the `p - n` side gets the arc) does not round, either the miter (`0x1004e880`, `p5` 1) when state `+8` is set (`0x10057c50`: style byte 0 nonzero copies argument 10, else set unless argument 10 is 0 and the colour is opaque) or the two offsets (incoming, outgoing); then the round side's outgoing and incoming offsets and the round join `0x1004f040` between them: one triangle `(c, out, in)` when `|out - in|^2 <= tol^2`; else a cubic from `out` to `in` with tangents `-dout` and `din` (normalised with an x87 reciprocal rounded to f32), its control length `L = (s + t) / 2` solved from `(arc midpoint - chord midpoint) * 8/3` (`0x100b4300`), rejected (one triangle) outside `[0, 1.25 hw]` (`0x100b42fc`); `0x1004ebe0` splits it at t = 1/2 (de Casteljau, at most 16 levels) while the cubic midpoint `((p1 + p2) * 3 + p3 + p0) / 8` (3.0 `0x100b42f8`, 0.125 `0x100b37dc`) is more than `tol^2` (squared distance) from the chord midpoint, emitting each piece's end (AA 8, offsets 0) and the fan `(c, prev, end)`. Then the edge into the corner: `(P.m, N.c, P.c) (P.m, N.m, N.c) (P.c, N.p, P.p) (P.c, N.c, N.p)` with `m`/`p` the `p - n`/`p + n` handles of P (outgoing) and N (incoming); after the start corner, the closing edge with P the first corner (incoming) and N the start corner (outgoing). Vertices are not deduplicated or deferred: within a node `0x1004e4c0` only re-emits handles from an earlier node. One node per stroke (a move or line style change ends it).
 
-Still not ported (`NotPorted`): curves (`0x10054d20`, `0x1004f040` with the curve body), nearly straight corners with the miter on (no intersection), open strokes. So `screen-path` is 0/79 and 0/369. Each miss is in one of:
+Still not ported (`NotPorted`): nearly straight corners with the miter on and no curve neighbour (no intersection), open strokes. (Curves and the rest are ported below; `screen-path` is 79/79 and 369/369.) The list that follows is the original plan. Each miss is in one of:
 the curve body (`0x10054d20` and `0x1004f040`: subdivision count and the
 point placement), the centre-line join of `0x100516d0` (state `+0x14`
 set) and the close `0x10056130`. Next: find where the curve is subdivided
@@ -787,11 +787,41 @@ Ported 2026-12-09, from the disassembly:
   first), like every other edge. A corner turning on the `m` side emits its
   arc triangle fan in the opposite order (`from` and `to` swapped, tangents
   swapped).
-Result: chocobo 70/79 (the other 9 draws are calls with a zero-length edge,
-not ported), box* 18/18; openingscreen 81/369, first miss call 1 draw 3 at
-vertex 23 (corner 5: the original has a miter, the port the two-curve path
-finds none; see next steps). Replay: `cargo run --release -p
+Result at that commit: chocobo 70/79, box* 18/18, openingscreen 81/369 (see the next paragraph for the rest). Replay: `cargo run --release -p
 ffx-iggydump --example sharness -- <out>/<movie>/stages.jsonl [shown]`.
+
+**Final two ports (2026-12-09; chocobo 79/79, openingscreen 369/369, box* 18/18).**
+- Duplicate points (`0x10054ac0`, run from `0x10057eb0` for every line and
+  curve edge): an edge whose end equals the previous end (state `+0x50`,
+  exact float compare, after the morph lerp) is dropped; a curve whose
+  control equals its end or the previous end becomes a line (and is then
+  dropped if the end repeats). The original never sees a zero-length edge.
+  This was every "zero-length edge" miss (9 chocobo draws, 42 openingscreen).
+- Corner regions (`0x100541e8` before a curve is emitted, `0x10054738` at
+  the end of the join for the next curve; both cleared at `0x10054715`).
+  They exist only with state `+8` set, a curve on that side, and the flag
+  `0x1004e880` returns through its last argument clear. That flag is set
+  when the meeting point is past an edge end: `(t > -1 && u >= 1) || (t <=
+  -1 && u < 1)`; the two-curve hit of `0x1004f800` clears it. A region is
+  two half-planes (both `a*x + b*y + c < 0`) and a handle, always the
+  corner's miter vertex `M`; the side is the miter side (`!minus_arc` is the
+  `p - n` handle). With `d1`, `d2` the directions the meeting point was built
+  from (`-din`, `dout`; for two curves the end tangents `A2 - A1`, `B2 - B1`
+  of the depth-12 pieces of `0x1004f800`, written at `out + 8..0x14`):
+  - leaving curve (set at the end of the corner's join): plane A normal
+    `(-d1.y, d1.x)` (miter on the `p - n` side) or `(d1.y, -d1.x)`, through
+    `M`; plane B normal `din`, through `M`;
+  - arriving curve (set before the curve is emitted): plane A normal
+    `(d2.y, -d2.x)` or `(-d2.y, d2.x)`, through `M`; plane B normal `-dout`,
+    through the corner point.
+  In `0x10050b20` a leaf that emits its own midpoint tests the `p - n` offset
+  point against the leaving-curve region, then the arriving one (only those
+  on the `p - n` side, flag +0x154/+0x130 set), and the `p + n` point against
+  the regions on the other side; inside both planes, the point takes the
+  region's handle and no vertex is emitted (the centre always is). The first
+  edge's arriving region is saved (`+0x164`) and restored at the close.
+  Remaining lead: `0x1004fee0` with `0x100b4318` when state `+0x14` is clear
+  (not needed by any capture so far).
 
 
 ## Port plan (box*.swf first)
