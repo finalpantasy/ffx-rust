@@ -328,6 +328,16 @@ pub fn gdraw_like() {
 }
 
 impl Render {
+    /// How a movie of vector text without bitmaps draws ([`vector_text`]):
+    /// 8 samples, close to `GDraw`'s one-pixel edge feathering.
+    #[must_use]
+    pub fn gdraw_vector_text() -> Self {
+        Self {
+            quality: Some("8x8".to_owned()),
+            ss: 0,
+        }
+    }
+
     /// How `GDraw` draws (WP12 measurements, docs/formats/pc-ui.md
     /// "Ruffle"): one sample (stage quality `low`; `GDraw` has no MSAA).
     #[must_use]
@@ -419,6 +429,27 @@ fn top_level_tags(data: &[u8]) -> (Vec<u16>, bool) {
 fn shapes_only(data: &[u8]) -> bool {
     let (codes, whole) = top_level_tags(data);
     whole && codes.iter().all(|c| SHAPE_ONLY_TAGS.contains(c))
+}
+
+/// Whether a movie is vector text without bitmaps: read to its `End` tag,
+/// at least one text tag (11, 33, 37) and no bitmap tag (6, 20, 21, 35, 36,
+/// 90, `JPEGTables` 8). Of the game's 19 movies only the HUD tip's
+/// `box.swf`, `box_ch.swf` and `box_kr.swf` are: an outlined font
+/// (`DefineFont3`) drawn as shapes, and a frame of thin lines. `GDraw`
+/// feathers those edges over a pixel; with one sample Ruffle drops the
+/// tip's 1 px frame at the top and bottom and draws the glyphs hard
+/// (iggy-hud shots), so these draw with 8 samples
+/// ([`Render::gdraw_vector_text`]). `data` is the `.swf` as the game reads
+/// it; one that does not parse is not vector text.
+#[must_use]
+pub fn vector_text(data: &[u8]) -> bool {
+    let Ok(s) = swf::decompress_swf(data) else {
+        return false;
+    };
+    let (codes, whole) = top_level_tags(&s.data);
+    whole
+        && codes.iter().any(|c| [11, 33, 37].contains(c))
+        && !codes.iter().any(|c| [6, 8, 20, 21, 35, 36, 90].contains(c))
 }
 
 /// What a movie holds, for `swf-dump`: the counts of its top-level bitmap
@@ -827,6 +858,57 @@ mod tests {
             super::Render::gdraw_for(&[]).quality.as_deref(),
             Some("low")
         );
+    }
+
+    #[test]
+    fn vector_text_is_text_without_bitmaps() {
+        let end = tag(0, &[]);
+        let text = movie(
+            &[
+                tag(75, &[0; 20]),
+                tag(37, &[0; 20]),
+                tag(1, &[]),
+                end.clone(),
+            ]
+            .concat(),
+        );
+        let text_bitmap = movie(
+            &[
+                tag(37, &[0; 20]),
+                tag(20, &[0; 20]),
+                tag(1, &[]),
+                end.clone(),
+            ]
+            .concat(),
+        );
+        let shapes = movie(&[tag(2, &[0; 20]), tag(1, &[]), end].concat());
+        assert!(super::vector_text(&text));
+        assert!(!super::vector_text(&text_bitmap));
+        assert!(!super::vector_text(&shapes));
+        assert!(!super::vector_text(b"junk"));
+        assert_eq!(
+            super::Render::gdraw_vector_text().quality.as_deref(),
+            Some("8x8")
+        );
+    }
+
+    /// The game's 19 movies: only the HUD tip's `box*.swf` are vector text
+    /// (`FFX_GAME_DIR`; skipped without it).
+    #[test]
+    fn of_the_games_movies_only_the_tip_boxes_are_vector_text() {
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("skipped: FFX_GAME_DIR is not set");
+            return;
+        };
+        let vbf = std::path::Path::new(&dir).join("data/FFX_Data.vbf");
+        let Ok(movies) = crate::flash_movies(&vbf) else {
+            eprintln!("skipped: {}", vbf.display());
+            return;
+        };
+        for (name, data) in &movies {
+            let boxes = ["box.swf", "box_ch.swf", "box_kr.swf"].contains(&name.as_str());
+            assert_eq!(super::vector_text(data), boxes, "{name}");
+        }
     }
 
     /// The game's 19 movies: only the autosave chocobo is shapes only

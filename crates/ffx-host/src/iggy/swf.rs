@@ -671,11 +671,14 @@ fn stage_thread(inbox: Receiver<ToStage>) {
     }
 }
 
-/// How a movie is drawn: [`Render::gdraw_for`] (8 samples for a movie of
-/// shapes only) when `vector_aa`, else [`Render::gdraw`] (one sample) for
-/// every movie.
+/// How a movie is drawn: 8 samples for vector text without bitmaps
+/// (`box.swf`, the HUD tips: [`ffx_swf::stage::vector_text`]), else
+/// [`Render::gdraw_for`] (8 samples for a movie of shapes only) when
+/// `vector_aa`, else [`Render::gdraw`] (one sample).
 fn render_for(swf: &[u8], vector_aa: bool) -> Render {
-    if vector_aa {
+    if ffx_swf::stage::vector_text(swf) {
+        Render::gdraw_vector_text()
+    } else if vector_aa {
         Render::gdraw_for(swf)
     } else {
         Render::gdraw()
