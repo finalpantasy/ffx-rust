@@ -873,3 +873,136 @@ Iggy questions added:
    yes for SWF <= 9)?
 4. Broadcast order of `enterFrame` (Ruffle: first registration order, off-stage
    objects included).
+
+## Milestone 1b: the native draw path, design (2026-12-09)
+
+### How a movie reaches the screen today (read from the code)
+
+**Original.** `FFX.exe` calls the 41 Iggy imports in `iggy_w32.dll`. At
+startup `IggyGDraw_setup_00a3baf0` makes the GDraw context
+(`gdraw_createContext_00a35780`, which fills the 35-slot function table at
+`0x01a85828`) and hands it to `IggySetGDraw`. `IggyPlayerDraw` (in the DLL)
+walks the display list, tessellates (the stages `ffx-iggy-draw` ports) and
+calls table slots (`MakeVertexBufferBegin/End`, `RenderingBegin`,
+`RenderTileBegin`, `DrawIndexedTriangles`, ...) on the game's D3D11 device.
+
+**Rust port, Ruffle path** (`crates/ffx-host/src/iggy.rs`, feature `swf`).
+The DLL is gone: each import is a host function. `IggySetGDraw` records
+nothing the draw uses. `IggyPlayerCreateFromMemory` starts an
+`ffx_swf::stage::Stage` (Ruffle, one thread per player);
+`CallFunctionRS`, `TickRS`, `SetDisplaySize`, `DispatchEventRS` go to it.
+`IggyPlayerDraw` (`iggy::draw`) takes the stage's premultiplied RGBA image
+(`swf::draw`) and `Gfx::composite`s it over `GDraw`'s target view at the
+origin `IggyPlayer_tickDraw_00a3d9f0` set (`GDRAW_STATE +0x780/+0x6c8`).
+So today **the ported GDraw device is never called for a movie**: the image
+is a bitmap blended by the host's own D3D11 layer. Without the `swf`
+feature the players are null.
+
+**Native today.** `ffx-ui-native` (generated from the movies) +
+`ffx-ui-rt::Rt` run the AS3 and the timeline (`tick`, `call`, `take_calls`,
+`snapshot() -> Vec<Node>`: path, id, depth, matrix, colour transform, clip
+depth, visibility, blend, ratio, filters, text). Nothing draws it:
+`ui-native-compare` (ffx-swf example) only compares `Node` lists with
+Ruffle's. `MovieDef.statics` holds shape **bounds only**; shape and glyph
+geometry are not in the generated tables, and there is no `UiPlayer` trait
+or `FFX_UI_NATIVE` reader in the code yet (the switch above is design).
+
+### The native path
+
+```text
+IggyPlayer* import (ffx-host)            host thread / render thread
+   -> UiPlayer (trait)  --- Ruffle impl (ffx-swf Stage, image -> composite)
+                        --- Native impl:
+        Rt (ffx-ui-rt)           call/tick/dispatch  -> display list
+        DisplayList::flatten()   Nodes -> ordered DrawItems (matrix, cxform,
+                                 clip depth -> mask levels, blend, fills)
+        ffx-iggy-draw            shape records + matrix -> FillMesh /
+                                 stroke band -> vertex + index bytes
+        GdrawSink (trait, 35 slots, the ffx-iggydump table)
+           --- GuestSink : Exec::call_stdcall(table[slot], words) on the
+                           render thread (the ported GDraw runs: pixels match)
+           --- RecordSink: the same jsonl as ffx-iggydump (parity, tests)
+```
+
+Pieces, in build order (each ends in a check):
+
+1. **Geometry in the tables.** The translator emits, per shape id, its
+   records (`ShapeRecord`, as `MorphDef` has them), fill and line styles
+   (`FillDef`/`LineDef` exist), and per bitmap the pixel source. `statics`
+   keeps the bounds. Additive to `ffx-ui-abc` (`tables.statics` at
+   `lib.rs` ~l.637); it is not in the box translation yet. Check: record
+   counts equal `ffx-swf`'s parse of `box.swf`.
+2. **`Rt::snapshot` carries what the draw needs**: it already has matrix,
+   `ColorTransform`, `clip_depth`, `visible`, `blend`, `ratio`; keep it the
+   single source (no second walk). Add a `draw_list()` that returns Nodes in
+   depth-first draw order with the character id (shape/morph/text/bitmap).
+3. **`ffx-ui-draw` (new crate, additive)**: `DisplayList -> Vec<GdrawCall>`.
+   Per item: matrix twips->pixels, `Matrix{a,b,c,d,tx,ty}` of
+   `ffx-iggy-draw`, `shape::tessellate` per fill (`Params::new(matrix, sx,
+   sy)`), `shape::buffer` for the bytes, then the state words of
+   "Draw stream" (id, flags, kind, blend, stencil masks, colour times
+   cxform, scissor, texgen). Vertex buffers are cached per (shape, matrix
+   scale) as Iggy does (made in frame 1, reused: 45 `MakeVertexBuffer*` once,
+   then 48 draws a frame for box). Masks: stencil-only draw (flags 0,
+   write 2) then content with test 2 (box). Text/glyph layout is the part not
+   in `ffx-iggy-draw` yet: box tips need it (`textbox`), so the first slice
+   must either carry glyph shapes from `DefineFont3` through the same shape
+   path or stay on Ruffle for text-bearing movies (the icons and `speed_*`
+   have no text and are one bitmap draw each: the cheapest native movies).
+4. **`GdrawSink` + `GuestSink`.** One trait method per slot (names and `ret n`
+   counts already in `ffx-iggydump/src/dump.rs`; do not edit that crate, copy
+   the signatures). `GuestSink` needs guest memory for the 0x80-byte render
+   state, the matrix and colour blocks the state points at (`+0x18 +0x28
+   +0x2c`), and vertex/index buffers (`IggyGDrawMallocAnnotated` is
+   already a host function): build them with `Exec`'s heap, then
+   `call_stdcall(read(0x01a85828 + 4*slot), &words)`. Calls must run on the
+   render thread inside the game's `IggyPlayerDraw` (the target view and
+   origin are set just before it), `RenderingBegin/End` bracketing exactly
+   as the log of the original shows (two nested pairs, one tile).
+5. **`UiPlayer` + switch**, in `ffx-host::iggy`: `trait UiPlayer { call,
+   tick, ready_to_tick, dispatch_mouse, set_display_size, draw }`. Ruffle's
+   `draw` returns the image to composite; native's `draw` emits the sink
+   calls and returns nothing to composite. Creation reads
+   `FFX_UI_NATIVE` once (`box,chocobo` names match the archive's file stem;
+   `all` = every movie present in `ffx_ui_native::MOVIES`; `none` or unset
+   = Ruffle; a name not in `MOVIES` falls back to Ruffle and logs once).
+   Ruffle stays the default until a movie passes its gate.
+
+### Parity: the original's GDraw call stream
+
+The target is what the DLL sends GDraw per frame, so compare calls, not
+pixels, first:
+
+- **Reference** (exists): `ffx-iggydump` (i686, loads the game's
+  `iggy_w32.dll`, 35 recording stubs) writes `frameNNN.jsonl` per movie: one
+  object per call, with the render state's first 0x80 bytes and the vertices
+  each draw reads, `vbN.vtx/.idx`, texture bytes. This is the original's
+  stream, produced offline with no game window. It needs a driver script per
+  movie that matches the real sequence (box: `OnPlay(0, text)`,
+  `GotoFrameRS`; the same steps `ui-native-compare` already has).
+- **Candidate**: `RecordSink` writes the same jsonl from the native path
+  (same JSON field order, handles renumbered by creation order, floats as
+  hex bits), driven by the same step list.
+- **Compare**: a small Rust binary in the new crate (not in `ffx-iggydump`):
+  per frame, calls in order, then per call the arguments after normalization;
+  vertex/index bytes compared byte for byte (the `ffx-iggy-draw` rule); render
+  state words compared field by field with the table above; first difference
+  printed with call index. Gate: 0 differences over 60 frames for box,
+  box_kr, box_ch; then the same for the other movies.
+- **Spread rule**: two `ffx-iggydump` runs of one movie must agree first
+  (draw id and dynamic pointers may vary): the allowed spread is what these two
+  differ in; native must stay inside it (the plan's rule).
+- **In game**: the hook's capture (`docs/drawdiff.md`, `scene-gate.sh`
+  `iggy-hud` replay) of an original run against an `ffx-rust` run with
+  `FFX_UI_NATIVE=box`: with Ruffle those items are in `rust.txt` as "by
+  design"; with native they should leave `rust.txt` (GDraw's draws are then the
+  same D3D11 stream), which is the end-to-end proof.
+
+### Why the box slice was not built in this pass
+
+It is not a small step: geometry is not in the tables (1), `Rt` has no draw
+list (2), the draw-state builder and sinks (3, 4) are new, the tip's text
+needs glyph shapes (3), and the host does not depend on `ffx-ui-native` yet
+(5). The smallest worthwhile first slice is a `RecordSink` + compare of a
+code-less icon (`speed_2`: one bitmap draw), then `box`; the host hookup
+comes after the compare passes at 0 differences.
