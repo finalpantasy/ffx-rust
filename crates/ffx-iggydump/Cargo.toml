@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+ffx-iggy-draw = { path = "../ffx-iggy-draw" }
 ffx-vbf = { path = "../ffx-vbf" }
 swf = { git = "https://github.com/yutamago/ruffle", rev = "88ad6cf47337648eaac744fb38d87b066c50b27c" }
 

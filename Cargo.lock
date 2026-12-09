@@ -1559,10 +1559,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ffx-iggy-draw"
+version = "0.1.0"
+
+[[package]]
 name = "ffx-iggydump"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ffx-iggy-draw",
  "ffx-vbf",
  "swf 0.3.0 (git+https://github.com/yutamago/ruffle?rev=88ad6cf47337648eaac744fb38d87b066c50b27c)",
 ]

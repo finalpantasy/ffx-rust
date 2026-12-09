@@ -233,6 +233,43 @@ outline offsets, corner copies and the triangle order above, checked bit
 for bit against `vb1.vtx` / `vb1.idx`; then flattening (step 4) against
 `vb41`'s interior points.
 
+## Port status (`crates/ffx-iggy-draw`, stage capture)
+
+`ffx-iggydump` redirects the two calls `swf_drawable_buildFills_10027aa0`
+makes (`call` at `0x10027ea6` to the stroker, `0x10028008` to the
+triangulator) to recording forwarders, writes each call to
+`<movie>/stages.jsonl` and byte-compares the stroker output with the Rust
+port (`<movie> port: stroke m/n match`; `IGGYDUMP_NO_HOOKS=1` turns it off).
+
+Settled by the capture (box.swf, shape 3, the tip background):
+
+- **`p5` is 1.0** here and the matrix is the full shape-to-screen matrix:
+  `m = [0.9772832, 0, 0, 4.4561057]`, `t = (0.10666667, 72.83721)` (the
+  tip box is stretched 4.46x vertically), so the tolerance is
+  `0.25 / 4.456` shape px. Screen `x = py*b + tx + px*a`, `y = d*py + ty + px*c`.
+- **Stroker output list**: node words `0` next, `2` u16 indices, `3`
+  vertices (16 bytes, format 1, screen space), `4` index count, `5` vertex
+  count. Shape 3: one node, 13 vertices, 33 indices (the 11 fringe
+  triangles of "Worked example").
+- **Fringe vertices sit exactly on the screen-space corners**; the AA width
+  is all in the int16 offsets. `155.00002` is the map back:
+  `(763.5336 - 72.83721) * (1 / 4.4561057)` in `f32`
+  (`x' = (y - ty) * i1 + (x - tx) * i0`, inverse `[d, -b, -c, a] / det`).
+- **Offsets truncate**: `0x100516d0` stores `(int)v` clamped to int16, no
+  rounding; that is where `31` comes from (a unit normal a hair below 1
+  times `32 / half-width`, half-width `(DAT_100c8068 / p5) * 0.5`).
+- Stroker input: the fill outline in shape space (shape 3:
+  `(206.15, 155) (206.15, 0) (0, 0) (0, 155)`, flag 0, extra word 8),
+  walked backwards unless `flip` xor `det < 0`.
+- Flattening: `0x10048c50` emits nothing at depth 33 and beyond;
+  `0x100488d0` drops a point when the fill style word is 0 or the point
+  repeats. Both ported (`ffx_iggy_draw::flatten`), not yet oracle-checked.
+
+Not ported: the stroker's join state machine (`0x10054ac0` point adder ->
+`0x100516d0`, 2,064 decompiled lines, writes AA level and offsets;
+`0x10056130` close, with `0x10054d20`, `0x1004e750` the per-edge normal)
+and the triangulator. All 45 stroke calls per box* movie mismatch there.
+
 ## Port plan (box*.swf first)
 
 Parity tests: these functions are in `iggy_w32.dll`, not `FFX.exe`, so

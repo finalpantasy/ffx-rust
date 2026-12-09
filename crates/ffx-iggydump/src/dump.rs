@@ -878,6 +878,9 @@ pub fn main(args: &[String]) -> Result<()> {
         if m.is_null() {
             bail!("LoadLibrary iggy_w32.dll failed");
         }
+        if std::env::var_os("IGGYDUMP_NO_HOOKS").is_none() {
+            crate::hooks::install(m);
+        }
         Api::load(m)?
     };
     let api = API.get_or_init(|| api);
@@ -972,6 +975,20 @@ pub fn main(args: &[String]) -> Result<()> {
                 write_raw(&n, &b);
             }
             (api.destroy)(p);
+            let stages = crate::hooks::take_lines();
+            if !stages.is_empty() {
+                std::fs::write(
+                    dir.join("stages.jsonl"),
+                    stages.join(
+                        "
+",
+                    ) + "
+",
+                )?;
+            }
+            let l = format!("{name} port: {}", crate::hooks::take_tally());
+            println!("{l}");
+            let _ = writeln!(summary, "{l}");
             let l = flush("destroy.jsonl", &format!("{name} destroy"));
             let _ = writeln!(summary, "{l}");
         }

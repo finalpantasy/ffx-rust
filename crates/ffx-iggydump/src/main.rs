@@ -34,6 +34,8 @@ mod shapes;
 
 #[cfg(all(windows, target_arch = "x86"))]
 mod dump;
+#[cfg(all(windows, target_arch = "x86"))]
+mod hooks;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();

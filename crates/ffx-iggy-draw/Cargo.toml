@@ -1,0 +1,13 @@
+[package]
+name = "ffx-iggy-draw"
+description = "Iggy 1.2.37's shape tessellation (iggy_w32.dll), ported to Rust: flattening, the AA edge band, triangulation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true
