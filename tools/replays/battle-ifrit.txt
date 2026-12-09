@@ -40,7 +40,8 @@ press circle 4 30
 press down 4 30
 shot $OUT\battle-ifrit-2.bmp
 press circle 4 0
-waitfor 0x00c64ca0:4 54020000 ffffffff 600
+# No wait on the magic ID here: it reads 0x254 on the developers' save but 0x130 on
+# the stand-in save (battle-ifrit-s5.txt), so the effect state below is the gate.
 waitfor *0x011334d4+0x9a0b:1 05 ff 1500
 wait 150
 shot $OUT\battle-ifrit-3.bmp
