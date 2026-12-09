@@ -127,7 +127,7 @@ unsafe fn polylines(p: W, n: W) -> Vec<Polyline> {
 
 fn fl(v: &[f32]) -> String {
     v.iter()
-        .map(|x| format!("{:?}", x))
+        .map(|x| format!("{x:?}"))
         .collect::<Vec<_>>()
         .join(",")
 }
