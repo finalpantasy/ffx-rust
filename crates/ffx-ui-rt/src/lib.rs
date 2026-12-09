@@ -202,16 +202,126 @@ impl Rect {
     }
 }
 
+/// A colour transform as the SWF carries it: multipliers in 8.8 fixed
+/// point (`Fixed8` raw, 256 = 1.0) and additive terms, r, g, b, a.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorTransform {
+    pub mult: [i16; 4],
+    pub add: [i16; 4],
+}
+
+impl ColorTransform {
+    pub const IDENTITY: Self = Self {
+        mult: [256; 4],
+        add: [0; 4],
+    };
+}
+
+impl Default for ColorTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// A display filter as the SWF carries it (raw fixed-point values:
+/// `Fixed16` for blur, angle and distance, `Fixed8` for strength; colours
+/// r, g, b, a; the flags byte as stored).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Filter {
+    DropShadow {
+        color: [u8; 4],
+        blur_x: i32,
+        blur_y: i32,
+        angle: i32,
+        distance: i32,
+        strength: i16,
+        flags: u8,
+    },
+    Blur {
+        blur_x: i32,
+        blur_y: i32,
+        flags: u8,
+    },
+    Glow {
+        color: [u8; 4],
+        blur_x: i32,
+        blur_y: i32,
+        strength: i16,
+        flags: u8,
+    },
+    Bevel {
+        shadow: [u8; 4],
+        highlight: [u8; 4],
+        blur_x: i32,
+        blur_y: i32,
+        angle: i32,
+        distance: i32,
+        strength: i16,
+        flags: u8,
+    },
+    ColorMatrix([f32; 20]),
+}
+
+/// What a `PlaceObject` sets besides the character: each field only when
+/// the tag carries it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Fields {
+    pub matrix: Option<Matrix>,
+    pub color: Option<ColorTransform>,
+    pub ratio: Option<u16>,
+    /// `BlendMode` as stored (0 and 1 normal, 2 layer .. 14 hardlight).
+    pub blend: Option<u8>,
+    /// Only from SWF 11 on (older players ignore the flag).
+    pub visible: Option<bool>,
+    pub filters: Option<&'static [Filter]>,
+    /// Set on the first placement only.
+    pub clip_depth: Option<i32>,
+}
+
+impl Fields {
+    /// A tag that sets nothing but the character.
+    pub const NONE: Fields = Fields {
+        matrix: None,
+        color: None,
+        ratio: None,
+        blend: None,
+        visible: None,
+        filters: None,
+        clip_depth: None,
+    };
+
+    /// Merges a later tag's fields over these (Flash's goto merge).
+    fn merge(&mut self, n: &Fields) {
+        self.matrix = n.matrix.or(self.matrix);
+        self.color = n.color.or(self.color);
+        self.ratio = n.ratio.or(self.ratio);
+        self.blend = n.blend.or(self.blend);
+        self.visible = n.visible.or(self.visible);
+        self.filters = n.filters.or(self.filters);
+    }
+
+    /// A placement met while rewinding: every field but visibility, name
+    /// and clip depth gets its default when the tag leaves it out.
+    fn rewind_defaults(&mut self) {
+        self.matrix.get_or_insert(Matrix::IDENTITY);
+        self.color.get_or_insert(ColorTransform::IDENTITY);
+        self.ratio.get_or_insert(0);
+        self.blend.get_or_insert(0);
+        self.filters.get_or_insert(&[]);
+    }
+}
+
 /// One timeline tag of a frame.
 #[derive(Debug, Clone, Copy)]
 pub enum FrameTag {
-    /// `PlaceObject2/3`: `id` 0 moves the object at `depth`.
+    /// `PlaceObject2/3`: `id` 0 modifies the object at `depth`; `replace`
+    /// (with an id) keeps the object and changes a shape's character.
     Place {
         depth: i32,
         id: u16,
         replace: bool,
-        matrix: Option<Matrix>,
         name: Option<&'static str>,
+        fields: Fields,
     },
     Remove {
         depth: i32,
@@ -303,6 +413,13 @@ pub struct Node {
     pub width: f64,
     /// A clip's current frame (1-based).
     pub frame: Option<u16>,
+    pub color: ColorTransform,
+    /// 0: not a mask.
+    pub clip_depth: i32,
+    pub visible: bool,
+    pub blend: u8,
+    pub ratio: u16,
+    pub filters: Vec<Filter>,
 }
 
 struct Clip {
@@ -334,6 +451,12 @@ struct Disp {
     depth: i32,
     name: String,
     matrix: Matrix,
+    color: ColorTransform,
+    clip_depth: i32,
+    visible: bool,
+    blend: u8,
+    ratio: u16,
+    filters: &'static [Filter],
     /// Set by a script transform: the timeline no longer moves it (AS3).
     script: bool,
     removed: bool,
@@ -545,7 +668,7 @@ impl Rt {
                     self.errors.push(format!("script init: {e}"));
                 }
             }
-            match self.instantiate(0, None, 0, 1, Some("root1"), None) {
+            match self.instantiate(0, None, 0, 1, Some("root1"), &Fields::default()) {
                 Ok(r) => self.root = Some(r),
                 Err(e) => self.errors.push(format!("root: {e}")),
             }
@@ -616,6 +739,12 @@ impl Rt {
                 DKind::Clip(c) => Some(c.frame),
                 _ => None,
             },
+            color: d.color,
+            clip_depth: d.clip_depth,
+            visible: d.visible,
+            blend: d.blend,
+            ratio: d.ratio,
+            filters: d.filters.to_vec(),
         });
         if let DKind::Clip(c) = &d.kind {
             for (&depth, &k) in &c.children {
@@ -655,7 +784,7 @@ impl Rt {
         depth: i32,
         place_frame: u16,
         name: Option<&str>,
-        matrix: Option<Matrix>,
+        fields: &Fields,
     ) -> AsResult<u32> {
         let timeline = self.timeline_of(id);
         let kind = if let Some(t) = timeline {
@@ -709,7 +838,13 @@ impl Rt {
                 id,
                 depth,
                 name: name.clone(),
-                matrix: matrix.unwrap_or(Matrix::IDENTITY),
+                matrix: fields.matrix.unwrap_or(Matrix::IDENTITY),
+                color: fields.color.unwrap_or_default(),
+                clip_depth: fields.clip_depth.unwrap_or(0),
+                visible: fields.visible.unwrap_or(true),
+                blend: fields.blend.unwrap_or(0),
+                ratio: fields.ratio.unwrap_or(0),
+                filters: fields.filters.unwrap_or(&[]),
                 script: false,
                 removed: false,
                 parent,
@@ -757,25 +892,25 @@ impl Rt {
                 depth,
                 id,
                 replace,
-                matrix,
                 name,
+                fields,
             } => {
                 let existing = self.clip(o).and_then(|c| c.children.get(&depth).copied());
-                if id == 0 {
-                    if let Some(k) = existing
-                        && let Some(m) = matrix
-                        && let Some(d) = self.disp_mut(k)
-                        && !d.script
-                    {
-                        d.matrix = m;
+                if id == 0 || replace {
+                    // Modify, or Replace: the object stays (Flash's
+                    // `apply_place_object`); a replace gives a shape its
+                    // new character. Neither creates a missing object.
+                    if let Some(k) = existing {
+                        if replace {
+                            self.replace_character(k, id, frame);
+                        }
+                        self.set_fields(k, &fields);
                     }
                 } else {
-                    let keep = existing.and_then(|k| self.disp(k).map(|d| d.matrix));
                     if let Some(k) = existing {
                         self.remove(o, depth, k);
                     }
-                    let m = matrix.or(if replace { keep } else { None });
-                    self.instantiate(id, Some(o), depth, frame, name, m)?;
+                    self.instantiate(id, Some(o), depth, frame, name, &fields)?;
                 }
             }
             FrameTag::Remove { depth } => {
@@ -785,6 +920,58 @@ impl Rt {
             }
         }
         Ok(())
+    }
+
+    /// A tag's fields on a placed object, unless a script has transformed
+    /// it (then the timeline leaves it alone, AS3). Name and clip depth are
+    /// set by the first placement only.
+    fn set_fields(&mut self, k: u32, f: &Fields) {
+        let Some(d) = self.disp_mut(k) else { return };
+        if d.script {
+            return;
+        }
+        if let Some(m) = f.matrix {
+            d.matrix = m;
+        }
+        if let Some(c) = f.color {
+            d.color = c;
+        }
+        if let Some(r) = f.ratio {
+            d.ratio = r;
+        }
+        if let Some(b) = f.blend {
+            d.blend = b;
+        }
+        if let Some(v) = f.visible {
+            d.visible = v;
+        }
+        if let Some(x) = f.filters {
+            d.filters = x;
+        }
+    }
+
+    /// `PlaceObject` replace: a shape, morph shape, static text or bitmap
+    /// takes the new character; a clip or text field keeps its own. The placing frame
+    /// becomes this one either way.
+    fn replace_character(&mut self, k: u32, id: u16, frame: u16) {
+        // a sprite or text field never replaces a shape's graphic
+        let shared =
+            self.timeline_of(id).is_some() || self.movie.texts.iter().any(|(c, _)| *c == id);
+        let bounds = self
+            .movie
+            .statics
+            .iter()
+            .find(|(c, _)| *c == id)
+            .map(|(_, r)| *r);
+        if let Some(d) = self.disp_mut(k) {
+            d.place_frame = frame;
+            if let DKind::Static(r) = &mut d.kind
+                && !shared
+            {
+                *r = bounds.unwrap_or(Rect::INVALID);
+                d.id = id;
+            }
+        }
     }
 
     fn remove(&mut self, parent: u32, depth: i32, k: u32) {
@@ -866,8 +1053,9 @@ impl Rt {
                 }
             }
         } else {
-            // the timeline's state at `target`
-            let mut state: BTreeMap<i32, (u16, u16, Matrix, Option<&'static str>)> =
+            // the timeline's state at `target`: Flash's goto merge, every
+            // placement's missing fields at their defaults but visibility
+            let mut state: BTreeMap<i32, (u16, u16, Option<&'static str>, Fields)> =
                 BTreeMap::new();
             for f in 1..=target {
                 for tag in t.frames.get(usize::from(f) - 1).copied().unwrap_or(&[]) {
@@ -875,19 +1063,26 @@ impl Rt {
                         FrameTag::Place {
                             depth,
                             id,
-                            matrix,
+                            replace,
                             name,
-                            ..
+                            fields,
                         } => {
-                            if id == 0 {
-                                if let (Some(s), Some(m)) = (state.get_mut(&depth), matrix) {
-                                    s.2 = m;
+                            let mut n = fields;
+                            if id != 0 && !replace {
+                                n.rewind_defaults();
+                            }
+                            match state.get_mut(&depth) {
+                                Some(s) => {
+                                    if id != 0 {
+                                        s.0 = id;
+                                        s.1 = f;
+                                    }
+                                    s.3.merge(&n);
                                 }
-                            } else {
-                                state.insert(
-                                    depth,
-                                    (id, f, matrix.unwrap_or(Matrix::IDENTITY), name),
-                                );
+                                None if id != 0 && !replace => {
+                                    state.insert(depth, (id, f, name, n));
+                                }
+                                None => {}
                             }
                         }
                         FrameTag::Remove { depth } => {
@@ -907,12 +1102,8 @@ impl Rt {
                         .is_some_and(|s| s.0 == d.id && s.1 == d.place_frame)
                 });
                 if same {
-                    let m = state[&depth].2;
-                    if let Some(d) = self.disp_mut(k)
-                        && !d.script
-                    {
-                        d.matrix = m;
-                    }
+                    let fields = state[&depth].3;
+                    self.set_fields(k, &fields);
                 } else {
                     self.remove(o, depth, k);
                 }
@@ -920,11 +1111,11 @@ impl Rt {
             if let Some(c) = self.clip_mut(o) {
                 c.frame = target;
             }
-            for (depth, (id, f, m, name)) in state {
+            for (depth, (id, f, name, fields)) in state {
                 if self
                     .clip(o)
                     .is_some_and(|c| !c.children.contains_key(&depth))
-                    && let Err(e) = self.instantiate(id, Some(o), depth, f, name, Some(m))
+                    && let Err(e) = self.instantiate(id, Some(o), depth, f, name, &fields)
                 {
                     errs.push(e.0);
                 }
@@ -1180,6 +1371,8 @@ impl Rt {
                     "name" => Value::str(&d.name),
                     "x" => Value::Number(f64::from(m.tx) / 20.0),
                     "y" => Value::Number(f64::from(m.ty) / 20.0),
+                    "visible" => Value::Bool(d.visible),
+                    "alpha" => Value::Number(f64::from(d.color.mult[3]) / 256.0),
                     "parent" => d.parent.map_or(Value::Null, |p| Value::Object(ObjRef(p))),
                     _ => match (&d.kind, name) {
                         (DKind::Text { text, .. }, "text" | "htmlText") => {
@@ -1287,6 +1480,22 @@ impl Rt {
                         } else {
                             d.matrix.ty = t;
                         }
+                        d.script = true;
+                    }
+                    return Ok(());
+                }
+                "visible" => {
+                    let v = val.to_bool();
+                    if let Some(d) = self.disp_mut(o) {
+                        d.visible = v;
+                    }
+                    return Ok(());
+                }
+                "alpha" => {
+                    let a = self.to_number(&val)?;
+                    if let Some(d) = self.disp_mut(o) {
+                        // `Fixed8::from_f64`: truncated, saturated
+                        d.color.mult[3] = (a * 256.0) as i16;
                         d.script = true;
                     }
                     return Ok(());
@@ -1725,18 +1934,21 @@ mod tests {
                     depth: 1,
                     id: 2,
                     replace: false,
-                    matrix: None,
                     name: Some("box"),
+                    fields: Fields::NONE,
                 }],
                 &[FrameTag::Place {
                     depth: 1,
                     id: 0,
                     replace: false,
-                    matrix: Some(Matrix {
-                        tx: 200,
-                        ..Matrix::IDENTITY
-                    }),
                     name: None,
+                    fields: Fields {
+                        matrix: Some(Matrix {
+                            tx: 200,
+                            ..Matrix::IDENTITY
+                        }),
+                        ..Fields::NONE
+                    },
                 }],
             ],
             labels: &[("start", 1)],

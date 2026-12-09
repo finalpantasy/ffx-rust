@@ -7,7 +7,21 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const NATIVE: &[&str] = &["box.swf", "box_kr.swf", "box_ch.swf"];
+const NATIVE: &[&str] = &[
+    "box.swf",
+    "box_kr.swf",
+    "box_ch.swf",
+    "autobattle.swf",
+    "autobattle_disable.swf",
+    "enemy_0.swf",
+    "enemy_1.swf",
+    "invincible.swf",
+    "freecamera.swf",
+    "time_stop.swf",
+    "speed_2.swf",
+    "speed_4.swf",
+    "chocobo.swf",
+];
 
 #[allow(clippy::cast_precision_loss)]
 fn main() {

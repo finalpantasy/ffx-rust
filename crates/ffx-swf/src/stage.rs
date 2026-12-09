@@ -953,6 +953,16 @@ pub struct Probe {
     pub width: f64,
     /// A clip's current frame (1-based).
     pub frame: Option<u16>,
+    /// Colour transform: `Fixed8` multipliers (raw), then additive terms;
+    /// r, g, b, a.
+    pub color: ([i16; 4], [i16; 4]),
+    pub clip_depth: i32,
+    pub visible: bool,
+    /// Ruffle's blend mode name (`Normal`, `Layer` ..).
+    pub blend: String,
+    pub ratio: u16,
+    /// Each filter's `Debug` (the `swf` crate's filter types).
+    pub filters: Vec<String>,
 }
 
 impl Stage {
@@ -986,6 +996,23 @@ impl Stage {
                 text_width,
                 width: o.width(),
                 frame: o.as_movie_clip().map(|c| c.current_frame()),
+                color: {
+                    let c = o.base().color_transform();
+                    (
+                        [
+                            c.r_multiply.get(),
+                            c.g_multiply.get(),
+                            c.b_multiply.get(),
+                            c.a_multiply.get(),
+                        ],
+                        [c.r_add, c.g_add, c.b_add, c.a_add],
+                    )
+                },
+                clip_depth: o.clip_depth(),
+                visible: o.visible(),
+                blend: format!("{:?}", o.blend_mode()),
+                ratio: o.ratio(),
+                filters: o.filters().iter().map(|f| format!("{f:?}")).collect(),
             });
             if let Some(c) = o.as_container() {
                 let kids: Vec<DisplayObject<'gc>> = c.iter_render_list().collect();

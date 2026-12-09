@@ -1,10 +1,16 @@
-//! Plays `box.swf`, `box_kr.swf` and `box_ch.swf` translated to Rust
-//! (`ffx-ui-native`, built with `FFX_GAME_DIR`) and under Ruffle with the
-//! same calls as `TipSystem::PlayTip` (one tick, `OnPlay(0, tip)`,
-//! `IggyPlayerGotoFrameRS(0, 0)`, then ticks until the movie calls `Hide`),
-//! and compares after every step: the display tree (paths, character ids,
-//! depths, names, matrices, widths), text fields (text, `textWidth`) and
-//! the outbound `ExternalInterface` calls. Exit status 1 on a difference.
+//! Plays the native movies (`ffx-ui-native`, built with `FFX_GAME_DIR`)
+//! natively and under Ruffle with the calls the game makes, and compares
+//! after every step: the display tree (paths, character ids, depths, names,
+//! matrices, widths, clip frames, colour transforms, clip depths,
+//! visibility, blend modes, ratios, filters), text fields (text,
+//! `textWidth`) and the outbound `ExternalInterface` calls. Exit status 1 on
+//! a difference.
+//!
+//! The sequences: `box*` as `TipSystem::PlayTip` (one tick, `OnPlay(0, tip)`,
+//! `IggyPlayerGotoFrameRS(0, 0)`, ticks until 2 after `Hide`); the icons
+//! as `IconPanel_showIcon` (created, then one tick per game update while
+//! shown); `speed_2`/`speed_4` with `SpdCtrl`'s `OnEnable()` /
+//! `OnDisable()`; `chocobo` (the autosave icon) ticked past its last frame.
 //!
 //! ```text
 //! FFX_GAME_DIR=... ui-native-compare [<max diffs shown per run>]
@@ -12,9 +18,22 @@
 
 use anyhow::{Context, Result, bail};
 use ffx_swf::stage::{GameFont, Gpu, Probe, Render, Stage};
-use ffx_ui_rt::{Node, Rt, Value};
+use ffx_ui_rt::{Filter, Node, Rt, Value};
 use ruffle_core::external::Value as RValue;
+use ruffle_core::swf;
 
+/// One host action on a movie.
+#[derive(Clone, Copy)]
+enum Step {
+    Tick(usize),
+    /// `IggyPlayerCallFunctionRS(name, ..)` with string arguments.
+    Call(&'static str, &'static [&'static str]),
+    /// `OnPlay(0, tip)`, `IggyPlayerGotoFrameRS(0, 0)`, ticks until 2
+    /// after `Hide` (`TipSystem::PlayTip`).
+    Tip(&'static str),
+}
+
+const TIP_MOVIES: &[&str] = &["box.swf", "box_kr.swf", "box_ch.swf"];
 const TIPS: &[(&str, &[&str])] = &[
     (
         "box.swf",
@@ -32,6 +51,33 @@ const TIPS: &[(&str, &[&str])] = &[
         &["Turbo x2", "\u{81ea}\u{52a8}\u{6218}\u{6597} ON"],
     ),
 ];
+/// The code-less icons: a one-frame timeline, ticked while shown.
+const ICONS: &[&str] = &[
+    "autobattle.swf",
+    "autobattle_disable.swf",
+    "enemy_0.swf",
+    "enemy_1.swf",
+    "invincible.swf",
+    "freecamera.swf",
+    "time_stop.swf",
+];
+/// F1 toggles the speed: `OnEnable` when shown, `OnDisable` when hidden.
+const SPEED: &[Step] = &[
+    Step::Tick(3),
+    Step::Call("OnEnable", &[]),
+    Step::Tick(20),
+    Step::Call("OnDisable", &[]),
+    Step::Tick(20),
+    Step::Call("OnEnable", &[]),
+    Step::Tick(5),
+    Step::Call("OnEnable", &[]),
+    Step::Tick(5),
+    Step::Call("OnDisable", &[]),
+    Step::Call("OnDisable", &[]),
+    Step::Tick(5),
+];
+/// 70 frames and a `stop`: past the end twice over.
+const CHOCOBO: &[Step] = &[Step::Tick(160)];
 const MAX_TICKS: usize = 400;
 
 fn native_value(v: &Value) -> String {
@@ -51,6 +97,106 @@ fn ruffle_value(v: &RValue) -> String {
     }
 }
 
+/// The swf crate's blend mode names in `BlendMode` order (0 and 1 normal).
+const BLEND: &[&str] = &[
+    "Normal",
+    "Normal",
+    "Layer",
+    "Multiply",
+    "Screen",
+    "Lighten",
+    "Darken",
+    "Difference",
+    "Add",
+    "Subtract",
+    "Invert",
+    "Alpha",
+    "Erase",
+    "Overlay",
+    "HardLight",
+];
+
+fn color(c: [u8; 4]) -> swf::Color {
+    swf::Color {
+        r: c[0],
+        g: c[1],
+        b: c[2],
+        a: c[3],
+    }
+}
+
+/// A native filter as the swf crate's filter (Ruffle's render filters wrap
+/// the same types), for its `Debug`.
+fn filter_debug(f: &Filter) -> String {
+    use swf::{Fixed8, Fixed16};
+    let x = |v: i32| Fixed16::from_bits(v);
+    let f = match *f {
+        Filter::DropShadow {
+            color: c,
+            blur_x,
+            blur_y,
+            angle,
+            distance,
+            strength,
+            flags,
+        } => swf::Filter::DropShadowFilter(Box::new(swf::DropShadowFilter {
+            color: color(c),
+            blur_x: x(blur_x),
+            blur_y: x(blur_y),
+            angle: x(angle),
+            distance: x(distance),
+            strength: Fixed8::from_bits(strength),
+            flags: swf::DropShadowFilterFlags::from_bits_retain(flags),
+        })),
+        Filter::Blur {
+            blur_x,
+            blur_y,
+            flags,
+        } => swf::Filter::BlurFilter(Box::new(swf::BlurFilter {
+            blur_x: x(blur_x),
+            blur_y: x(blur_y),
+            flags: swf::BlurFilterFlags::from_bits_retain(flags),
+        })),
+        Filter::Glow {
+            color: c,
+            blur_x,
+            blur_y,
+            strength,
+            flags,
+        } => swf::Filter::GlowFilter(Box::new(swf::GlowFilter {
+            color: color(c),
+            blur_x: x(blur_x),
+            blur_y: x(blur_y),
+            strength: Fixed8::from_bits(strength),
+            flags: swf::GlowFilterFlags::from_bits_retain(flags),
+        })),
+        Filter::Bevel {
+            shadow,
+            highlight,
+            blur_x,
+            blur_y,
+            angle,
+            distance,
+            strength,
+            flags,
+        } => swf::Filter::BevelFilter(Box::new(swf::BevelFilter {
+            shadow_color: color(shadow),
+            highlight_color: color(highlight),
+            blur_x: x(blur_x),
+            blur_y: x(blur_y),
+            angle: x(angle),
+            distance: x(distance),
+            strength: Fixed8::from_bits(strength),
+            flags: swf::BevelFilterFlags::from_bits_retain(flags),
+        })),
+        Filter::ColorMatrix(matrix) => {
+            swf::Filter::ColorMatrixFilter(Box::new(swf::ColorMatrixFilter { matrix }))
+        }
+    };
+    format!("{f:?}")
+}
+
+#[allow(clippy::many_single_char_names)]
 fn compare(step: &str, n: &[Node], r: &[Probe], diffs: &mut Vec<String>) {
     if n.len() != r.len() {
         let np: Vec<&str> = n.iter().map(|x| x.path.as_str()).collect();
@@ -99,113 +245,169 @@ fn compare(step: &str, n: &[Node], r: &[Probe], diffs: &mut Vec<String>) {
         if a.width.to_bits() != b.width.to_bits() {
             d.push(format!("width {} / {}", a.width, b.width));
         }
+        let c = (a.color.mult, a.color.add);
+        if c != b.color {
+            d.push(format!("color {c:?} / {:?}", b.color));
+        }
+        if a.clip_depth != b.clip_depth {
+            d.push(format!("clip depth {} / {}", a.clip_depth, b.clip_depth));
+        }
+        if a.visible != b.visible {
+            d.push(format!("visible {} / {}", a.visible, b.visible));
+        }
+        let blend = BLEND.get(usize::from(a.blend)).copied().unwrap_or("?");
+        if blend != b.blend {
+            d.push(format!("blend {blend} / {}", b.blend));
+        }
+        if a.ratio != b.ratio {
+            d.push(format!("ratio {} / {}", a.ratio, b.ratio));
+        }
+        let fl: Vec<String> = a.filters.iter().map(filter_debug).collect();
+        if fl != b.filters {
+            d.push(format!("filters {fl:?} / {:?}", b.filters));
+        }
         if !d.is_empty() {
             diffs.push(format!("{step} {}: {}", a.path, d.join("; ")));
         }
     }
 }
 
+#[derive(Default)]
 struct Run {
     steps: usize,
+    ticks: usize,
     hide: (Option<usize>, Option<usize>),
     diffs: Vec<String>,
     errors: Vec<String>,
 }
 
-fn run(gpu: &Gpu, font: &GameFont, swf: &[u8], name: &str, tip: &str) -> Result<Run> {
+struct Pair<'a> {
+    rt: Rt,
+    st: Stage,
+    out: Run,
+    name: &'a str,
+}
+
+impl Pair<'_> {
+    fn check(&mut self, step: &str) {
+        compare(
+            step,
+            &self.rt.snapshot(),
+            &self.st.display_list(),
+            &mut self.out.diffs,
+        );
+        let a: Vec<String> = self
+            .rt
+            .take_calls()
+            .iter()
+            .map(|c| {
+                let args: Vec<String> = c.args.iter().map(native_value).collect();
+                format!("{}({})", c.name, args.join(","))
+            })
+            .collect();
+        let b: Vec<String> = std::mem::take(&mut self.st.answers.borrow_mut().asked)
+            .iter()
+            .map(|c| {
+                let args: Vec<String> = c.args.iter().map(ruffle_value).collect();
+                format!("{}({})", c.name, args.join(","))
+            })
+            .collect();
+        let t = self.out.ticks;
+        if a.iter().any(|c| c.starts_with("Hide(")) && self.out.hide.0.is_none() {
+            self.out.hide.0 = Some(t);
+        }
+        if b.iter().any(|c| c.starts_with("Hide(")) && self.out.hide.1.is_none() {
+            self.out.hide.1 = Some(t);
+        }
+        if a != b {
+            self.out
+                .diffs
+                .push(format!("{step}: calls native {a:?} / Ruffle {b:?}"));
+        }
+        self.out.steps += 1;
+    }
+
+    fn tick(&mut self) {
+        self.rt.tick();
+        self.st.tick();
+        self.out.ticks += 1;
+        let s = format!("tick {}", self.out.ticks);
+        self.check(&s);
+    }
+
+    fn call(&mut self, f: &str, args: &[Value], rargs: Vec<RValue>) -> Result<()> {
+        let r = self.rt.call(f, args);
+        if !matches!(r, Some(Ok(_))) {
+            bail!("{}: native {f} {r:?}", self.name);
+        }
+        if self.st.call_values(f, rargs) == RValue::Null {
+            bail!("{}: Ruffle has no {f}", self.name);
+        }
+        self.check(f);
+        Ok(())
+    }
+
+    fn step(&mut self, s: Step) -> Result<()> {
+        match s {
+            Step::Tick(n) => (0..n).for_each(|_| self.tick()),
+            Step::Call(f, args) => {
+                let n: Vec<Value> = args.iter().map(|a| Value::str(a)).collect();
+                let r = args
+                    .iter()
+                    .map(|a| RValue::String((*a).to_owned()))
+                    .collect();
+                self.call(f, &n, r)?;
+            }
+            Step::Tip(tip) => {
+                self.call(
+                    "OnPlay",
+                    &[Value::Int(0), Value::str(tip)],
+                    vec![RValue::Number(0.0), RValue::String(tip.to_owned())],
+                )?;
+                self.rt.goto_frame(0, false);
+                self.st.goto_frame(0, false);
+                self.check("goto 0");
+                while self.out.ticks < MAX_TICKS {
+                    self.tick();
+                    if let (Some(a), Some(b)) = self.out.hide
+                        && self.out.ticks >= a.max(b) + 2
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Creates the movie both ways (`IggyPlayerCreateFromMemory`, then
+/// `InitializeAndTickRS`: the first tick) and plays `steps`.
+fn run(gpu: &Gpu, font: Option<&GameFont>, swf: &[u8], name: &str, steps: &[Step]) -> Result<Run> {
     let def = ffx_ui_native::movie(name)
         .with_context(|| format!("{name} not translated (FFX_GAME_DIR at build?)"))?;
-    let mut rt = Rt::new(def);
-    let mut st = Stage::new(
+    let st = Stage::new(
         gpu,
         swf,
         &format!("file:///{name}"),
         (1280, 720),
-        Some(font),
+        font,
         &Render::default(),
     )?;
-    let mut out = Run {
-        steps: 0,
-        hide: (None, None),
-        diffs: Vec::new(),
-        errors: Vec::new(),
+    let mut p = Pair {
+        rt: Rt::new(def),
+        st,
+        out: Run::default(),
+        name,
     };
-    let calls = |step: &str, rt: &mut Rt, st: &mut Stage, out: &mut Run, tick: usize| {
-        let a: Vec<String> = rt
-            .take_calls()
-            .iter()
-            .map(|c| {
-                format!(
-                    "{}({})",
-                    c.name,
-                    c.args
-                        .iter()
-                        .map(native_value)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            })
-            .collect();
-        let b: Vec<String> = std::mem::take(&mut st.answers.borrow_mut().asked)
-            .iter()
-            .map(|c| {
-                format!(
-                    "{}({})",
-                    c.name,
-                    c.args
-                        .iter()
-                        .map(ruffle_value)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            })
-            .collect();
-        if a.iter().any(|c| c.starts_with("Hide(")) && out.hide.0.is_none() {
-            out.hide.0 = Some(tick);
-        }
-        if b.iter().any(|c| c.starts_with("Hide(")) && out.hide.1.is_none() {
-            out.hide.1 = Some(tick);
-        }
-        if a != b {
-            out.diffs
-                .push(format!("{step}: calls native {a:?} / Ruffle {b:?}"));
-        }
-    };
-    let check = |step: &str, rt: &mut Rt, st: &mut Stage, out: &mut Run, tick: usize| {
-        compare(step, &rt.snapshot(), &st.display_list(), &mut out.diffs);
-        calls(step, rt, st, out, tick);
-        out.steps += 1;
-    };
-    rt.tick();
-    st.tick();
-    check("init", &mut rt, &mut st, &mut out, 0);
-    let r = rt.call("OnPlay", &[Value::Int(0), Value::str(tip)]);
-    if !matches!(r, Some(Ok(_))) {
-        bail!("{name}: native OnPlay {r:?}");
+    p.rt.tick();
+    p.st.tick();
+    p.check("init");
+    for s in steps {
+        p.step(*s)?;
     }
-    let rr = st.call_values(
-        "OnPlay",
-        vec![RValue::Number(0.0), RValue::String(tip.to_owned())],
-    );
-    if rr == RValue::Null {
-        bail!("{name}: Ruffle has no OnPlay");
-    }
-    check("OnPlay", &mut rt, &mut st, &mut out, 0);
-    rt.goto_frame(0, false);
-    st.goto_frame(0, false);
-    check("goto 0", &mut rt, &mut st, &mut out, 0);
-    for t in 1..=MAX_TICKS {
-        rt.tick();
-        st.tick();
-        check(&format!("tick {t}"), &mut rt, &mut st, &mut out, t);
-        if let (Some(a), Some(b)) = out.hide
-            && t >= a.max(b) + 2
-        {
-            break;
-        }
-    }
-    out.errors = std::mem::take(&mut rt.errors);
-    Ok(out)
+    p.out.errors = std::mem::take(&mut p.rt.errors);
+    Ok(p.out)
 }
 
 fn main() -> Result<()> {
@@ -214,28 +416,49 @@ fn main() -> Result<()> {
     let game = std::env::var_os("FFX_GAME_DIR").context("FFX_GAME_DIR")?;
     let movies = ffx_swf::flash_movies(&std::path::PathBuf::from(game).join("data/FFX_Data.vbf"))?;
     let gpu = Gpu::new()?;
-    let mut total = 0;
+    let mut plays: Vec<(&str, String, Vec<Step>)> = Vec::new();
     for (name, tips) in TIPS {
-        let (_, swf) = movies.iter().find(|(n, _)| n == name).context("movie")?;
-        let font = GameFont::from_swf(swf)?;
         for tip in *tips {
-            let r = run(&gpu, &font, swf, name, tip)?;
-            println!(
-                "{name} {tip:?}: {} steps compared, Hide at tick {:?} native / {:?} Ruffle, {} differences, {} native errors",
-                r.steps,
-                r.hide.0,
-                r.hide.1,
-                r.diffs.len(),
-                r.errors.len()
-            );
-            for d in r.diffs.iter().take(show) {
-                println!("  {d}");
-            }
-            for e in &r.errors {
-                println!("  error: {e}");
-            }
-            total += r.diffs.len() + r.errors.len();
+            plays.push((name, format!("{tip:?}"), vec![Step::Tip(tip)]));
         }
+    }
+    for name in ICONS {
+        plays.push((name, "shown".into(), vec![Step::Tick(30)]));
+    }
+    for name in ["speed_2.swf", "speed_4.swf"] {
+        plays.push((name, "OnEnable/OnDisable".into(), SPEED.to_vec()));
+    }
+    plays.push(("chocobo.swf", "autosave".into(), CHOCOBO.to_vec()));
+    let mut total = 0;
+    for (name, what, steps) in &plays {
+        let (_, swf) = movies.iter().find(|(n, _)| n == name).context("movie")?;
+        let font = if TIP_MOVIES.contains(name) {
+            Some(GameFont::from_swf(swf)?)
+        } else {
+            None
+        };
+        let r = run(&gpu, font.as_ref(), swf, name, steps)?;
+        let hide = if r.hide == (None, None) {
+            String::new()
+        } else {
+            format!(
+                ", Hide at tick {:?} native / {:?} Ruffle",
+                r.hide.0, r.hide.1
+            )
+        };
+        println!(
+            "{name} {what}: {} steps compared{hide}, {} differences, {} native errors",
+            r.steps,
+            r.diffs.len(),
+            r.errors.len()
+        );
+        for d in r.diffs.iter().take(show) {
+            println!("  {d}");
+        }
+        for e in &r.errors {
+            println!("  error: {e}");
+        }
+        total += r.diffs.len() + r.errors.len();
     }
     println!("TOTAL: {total} differences");
     if total > 0 {

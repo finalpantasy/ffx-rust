@@ -73,9 +73,18 @@ pub fn flash_movies(vbf: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>> {
 pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
     let buf = swf::decompress_swf(data).map_err(|e| anyhow!("{name}: {e}"))?;
     let parsed = swf::parse_swf(&buf).map_err(|e| anyhow!("{name}: {e}"))?;
-    let mut tables = Tables::default();
+    let mut tables = Tables {
+        version: parsed.header.version(),
+        ..Tables::default()
+    };
     let mut abcs = Vec::new();
     let root = timeline(&parsed.tags, &mut tables);
+    if let Some(what) = tables.unsupported.first() {
+        bail!(Unsupported {
+            method: format!("{name} timeline"),
+            what: what.clone()
+        });
+    }
     for tag in &parsed.tags {
         match tag {
             swf::Tag::DoAbc(b) => abcs.push(*b),
@@ -197,6 +206,10 @@ struct Tables {
     fonts: BTreeMap<u16, String>,
     symbols: BTreeMap<u16, String>,
     font_users: BTreeSet<u16>,
+    /// The SWF version (the visibility flag counts from 11 on).
+    version: u8,
+    /// Timeline features the runtime does not model.
+    unsupported: Vec<String>,
 }
 
 fn rect(r: &swf::Rectangle<swf::Twips>) -> [i32; 4] {
@@ -240,6 +253,61 @@ fn f32_lit(v: f32) -> String {
     format!("f32::from_bits({:#x})", v.to_bits())
 }
 
+fn color_lit(c: swf::Color) -> String {
+    format!("[{}, {}, {}, {}]", c.r, c.g, c.b, c.a)
+}
+
+/// One `PlaceObject3` filter as an `ffx_ui_rt::Filter` literal (raw
+/// fixed-point values).
+fn filter(f: &swf::Filter) -> std::result::Result<String, String> {
+    Ok(match f {
+        swf::Filter::DropShadowFilter(d) => format!(
+            "Filter::DropShadow {{ color: {}, blur_x: {}, blur_y: {}, angle: {}, distance: {}, strength: {}, flags: {} }}, ",
+            color_lit(d.color),
+            d.blur_x.get(),
+            d.blur_y.get(),
+            d.angle.get(),
+            d.distance.get(),
+            d.strength.get(),
+            d.flags.bits()
+        ),
+        swf::Filter::BlurFilter(b) => format!(
+            "Filter::Blur {{ blur_x: {}, blur_y: {}, flags: {} }}, ",
+            b.blur_x.get(),
+            b.blur_y.get(),
+            b.flags.bits()
+        ),
+        swf::Filter::GlowFilter(g) => format!(
+            "Filter::Glow {{ color: {}, blur_x: {}, blur_y: {}, strength: {}, flags: {} }}, ",
+            color_lit(g.color),
+            g.blur_x.get(),
+            g.blur_y.get(),
+            g.strength.get(),
+            g.flags.bits()
+        ),
+        swf::Filter::BevelFilter(b) => format!(
+            "Filter::Bevel {{ shadow: {}, highlight: {}, blur_x: {}, blur_y: {}, angle: {}, distance: {}, strength: {}, flags: {} }}, ",
+            color_lit(b.shadow_color),
+            color_lit(b.highlight_color),
+            b.blur_x.get(),
+            b.blur_y.get(),
+            b.angle.get(),
+            b.distance.get(),
+            b.strength.get(),
+            b.flags.bits()
+        ),
+        swf::Filter::ColorMatrixFilter(m) => format!(
+            "Filter::ColorMatrix([{}]), ",
+            m.matrix
+                .iter()
+                .map(|v| f32_lit(*v))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => return Err(format!("filter {other:?}")),
+    })
+}
+
 /// A tag list as a `TimelineDef` literal, filling `tables` from the
 /// definitions it meets (sprites recurse).
 fn timeline(tags: &[swf::Tag<'_>], tables: &mut Tables) -> String {
@@ -263,27 +331,65 @@ fn timeline(tags: &[swf::Tag<'_>], tables: &mut Tables) -> String {
                     swf::PlaceObjectAction::Modify => (0, false),
                     swf::PlaceObjectAction::Replace(id) => (id, true),
                 };
-                let matrix = p.matrix.map_or_else(
-                    || "None".to_owned(),
-                    |m| {
-                        format!(
-                            "Some(Matrix {{ a: {}, b: {}, c: {}, d: {}, tx: {}, ty: {} }})",
-                            f32_lit(m.a.to_f32()),
-                            f32_lit(m.b.to_f32()),
-                            f32_lit(m.c.to_f32()),
-                            f32_lit(m.d.to_f32()),
-                            m.tx.get(),
-                            m.ty.get()
-                        )
-                    },
-                );
+                let mut fields = String::new();
+                if let Some(m) = p.matrix {
+                    let _ = write!(
+                        fields,
+                        "matrix: Some(Matrix {{ a: {}, b: {}, c: {}, d: {}, tx: {}, ty: {} }}), ",
+                        f32_lit(m.a.to_f32()),
+                        f32_lit(m.b.to_f32()),
+                        f32_lit(m.c.to_f32()),
+                        f32_lit(m.d.to_f32()),
+                        m.tx.get(),
+                        m.ty.get()
+                    );
+                }
+                if let Some(c) = &p.color_transform {
+                    let _ = write!(
+                        fields,
+                        "color: Some(ColorTransform {{ mult: [{}, {}, {}, {}], add: [{}, {}, {}, {}] }}), ",
+                        c.r_multiply.get(),
+                        c.g_multiply.get(),
+                        c.b_multiply.get(),
+                        c.a_multiply.get(),
+                        c.r_add,
+                        c.g_add,
+                        c.b_add,
+                        c.a_add
+                    );
+                }
+                if let Some(r) = p.ratio {
+                    let _ = write!(fields, "ratio: Some({r}), ");
+                }
+                if let Some(b) = p.blend_mode {
+                    let _ = write!(fields, "blend: Some({}), ", b as u8);
+                }
+                // the flag is read from SWF 11 on only (Flash, Ruffle)
+                if let Some(v) = p.is_visible
+                    && tables.version >= 11
+                {
+                    let _ = write!(fields, "visible: Some({v}), ");
+                }
+                if let Some(d) = p.clip_depth {
+                    let _ = write!(fields, "clip_depth: Some({d}), ");
+                }
+                if let Some(fs) = &p.filters {
+                    let mut list = String::new();
+                    for f in fs {
+                        match filter(f) {
+                            Ok(s) => list.push_str(&s),
+                            Err(e) => tables.unsupported.push(e),
+                        }
+                    }
+                    let _ = write!(fields, "filters: Some(&[{list}]), ");
+                }
                 let name = p.name.map_or_else(
                     || "None".to_owned(),
                     |n| format!("Some({:?})", n.to_str_lossy(swf::UTF_8)),
                 );
                 let _ = write!(
                     cur,
-                    "FrameTag::Place {{ depth: {}, id: {id}, replace: {replace}, matrix: {matrix}, name: {name} }}, ",
+                    "FrameTag::Place {{ depth: {}, id: {id}, replace: {replace}, name: {name}, fields: Fields {{ {fields}..Fields::NONE }} }}, ",
                     p.depth
                 );
             }

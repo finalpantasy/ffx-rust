@@ -425,3 +425,92 @@ the host's Iggy layer; color transforms and filters carried in
 comparison) and the clip depth / visibility; shape and glyph geometry
 (only bounds are tabled now) for the Iggy-draw rasterizer; and the
 `iggy-hud` gate run.
+
+## Milestone 2: the icons, `speed_2`/`speed_4`, `chocobo` (2026-12-09)
+
+Built (no drawing, `ffx-host` untouched):
+
+- **Timeline fields.** `FrameTag::Place` carries `Fields`: matrix, colour
+  transform (`Fixed8` multipliers and additive terms, raw), ratio, blend
+  mode, visibility (emitted only for SWF 11 and later, as Flash and Ruffle
+  read the flag), filters (`Filter`: drop shadow, blur, glow, bevel, colour
+  matrix, raw fixed-point values; any other kind is `Unsupported`) and clip
+  depth. The display objects keep them; `Node` reports them.
+- **Place semantics** follow Ruffle's `apply_place_object` and
+  `goto_place_object`: a modify sets only the fields the tag carries, and
+  nothing on an object a script has transformed; name and clip depth are
+  set by the first placement only; a replace keeps the object (a shape or
+  morph shape takes the new character, a clip or text field keeps its own)
+  and moves its placing frame, and creates nothing when the depth is empty
+  (1a removed and re-created it). A rewind merges the tags up to the
+  target, and a placement's missing fields take their defaults, all but
+  visibility, which persists.
+- **AS3:** `visible` and `alpha` get/set (`alpha` sets the `Fixed8` alpha
+  multiplier, truncated, and marks the object script-transformed).
+- `ffx-ui-native` now translates the 13 movies: `box*`, the seven
+  code-less icons, `speed_2`, `speed_4` (6 methods, 69 ops each:
+  `addCallback("OnEnable"/"OnDisable")`, the `LogoNormal`/`LogoDisable`
+  children's `visible`) and `chocobo` (4 methods, 45 ops). Translation of
+  all 13: 1.5 s.
+
+Fields the movies use (tags carrying them): `box.swf` 32 colour
+transforms (the tip's fades), 2 clip depths (masks), 1 blend mode, 1
+filter; `chocobo.swf` 10 colour transforms, 10 ratios (morph shapes), 8
+filters, 1 replace; the icons and `speed_*` none.
+
+Check: `ui-native-compare` now compares, after every step, the colour
+transform, clip depth, visibility, blend mode, ratio and filters too
+(filters as the `swf` crate's `Debug`, which Ruffle's render filters wrap).
+Sequences: `box*` as before; the icons as `IconPanel_showIcon` (created,
+the first tick, then 30 ticks); `speed_2`/`speed_4`: 3 ticks, `OnEnable()`,
+20 ticks, `OnDisable()`, 20 ticks, `OnEnable()` twice with 5 ticks between,
+`OnDisable()` twice, 5 ticks; `chocobo`: 160 ticks (70 frames, a `stop`).
+No Iggy call log of `iggy-hud` or `event-besaid` was found on this machine,
+so the sequences come from "Iggy calls" in `pc-ui.md` (the game calls
+`OnEnable()` / `OnDisable()` with no arguments and never calls
+`GotoFrameRS` on these screens).
+
+```
+box.swf "Turbo x2": 42 steps compared, Hide at tick Some(37) native / Some(37) Ruffle, 0 differences, 0 native errors
+box.swf "Auto-Battle: on. Press the button again to turn it off.": 96 steps compared, Hide at tick Some(91) native / Some(91) Ruffle, 0 differences, 0 native errors
+box_kr.swf "Turbo x2": 40 steps compared, Hide at tick Some(35) native / Some(35) Ruffle, 0 differences, 0 native errors
+box_kr.swf "자동 전투 ON": 44 steps compared, Hide at tick Some(39) native / Some(39) Ruffle, 0 differences, 0 native errors
+box_ch.swf "Turbo x2": 40 steps compared, Hide at tick Some(35) native / Some(35) Ruffle, 0 differences, 0 native errors
+box_ch.swf "自动战斗 ON": 38 steps compared, Hide at tick Some(33) native / Some(33) Ruffle, 0 differences, 0 native errors
+autobattle.swf shown: 31 steps compared, 0 differences, 0 native errors
+autobattle_disable.swf shown: 31 steps compared, 0 differences, 0 native errors
+enemy_0.swf shown: 31 steps compared, 0 differences, 0 native errors
+enemy_1.swf shown: 31 steps compared, 0 differences, 0 native errors
+invincible.swf shown: 31 steps compared, 0 differences, 0 native errors
+freecamera.swf shown: 31 steps compared, 0 differences, 0 native errors
+time_stop.swf shown: 31 steps compared, 0 differences, 0 native errors
+speed_2.swf OnEnable/OnDisable: 65 steps compared, 0 differences, 0 native errors
+speed_4.swf OnEnable/OnDisable: 65 steps compared, 0 differences, 0 native errors
+chocobo.swf autosave: 161 steps compared, 181 differences, 0 native errors
+TOTAL: 181 differences
+```
+
+The 181 `chocobo` differences are all `width` of the two morph shapes in
+`_bird` (`root/_bird/@1` 80 steps, `@2` 101 steps; native 0, Ruffle 6.85
+to 46 px). Everything else agrees, the frames, ids (after the replace
+fix), colour transforms, ratios and filters included. This is a gap of the
+native tables, not a Ruffle-vs-Iggy difference: `DefineMorphShape` is not
+tabled, so a morph has no bounds. Ruffle's engine bounds of a morph are the
+bounds of the interpolated shape (`build_morph_frame`: each edge's points
+lerped with `b = ratio / 65535`, then `calculate_shape_bounds`, curves by
+their extrema), which needs the morph's edge records. `chocobo`'s AS3 never
+reads `width`, so playback is already identical; the bounds come with the
+shape geometry the drawing track tables (milestone 1b).
+
+Iggy-vs-Flash questions added (each for an original run's Iggy log):
+
+1. Does Iggy read `PlaceObject3`'s visibility flag in a SWF older than 11,
+   and does it persist through a rewind as in Flash?
+2. Does a replace on an empty depth create the object under Iggy (Flash
+   and Ruffle: no)?
+3. `speed_*` with `OnEnable()` twice or `OnDisable()` twice: the game's
+   `SpdCtrl_Tick` may never do this; the Iggy log would show.
+
+Next: table `DefineMorphShape` (start and end edges, line widths) and port
+Ruffle's interpolation and bounds, which closes `chocobo`'s widths; then
+milestone 1b (the `UiPlayer` switch and drawing) can take all 13 movies.
