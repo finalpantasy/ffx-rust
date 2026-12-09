@@ -464,9 +464,24 @@ box.swf port: stroke 46/46 match, triangulate 46/46 match, from-swf 46/46 match,
 box_kr.swf, box_ch.swf: the same
 speed_2.swf port: triangulate 1/1 match, from-swf 1/1 match, buffer 1/1 match
 speed_4, invincible, enemy_0, enemy_1, autobattle, autobattle_disable, freecamera, time_stop: the same
-chocobo.swf port: stroke 66/66 match, triangulate 66/66 match, morph-built 12/12 match, from-swf 46/46 match, buffer 43/46 match
-openingscreen.swf port: stroke 1/1 match, triangulate 1/1 match, from-swf 0/1 match, buffer 0/1 match
+chocobo.swf port: stroke 133/133 match, triangulate 133/133 match, morph-built 79/79 match, inline 158/158 match, screen-path 0/79 match, from-swf 46/46 match, buffer 46/46 match
+openingscreen.swf (900 frames) port: stroke 425/425 match, triangulate 425/425 match, from-swf 47/48 match, buffer 48/48 match, morph-built 369/369 match, inline 738/738 match, screen-path 0/369 match
 ```
+
+(120 frames, except where noted.) The capture now moves what a
+buildFills call left behind, when no buffer followed it, to an inline pool
+as the next call starts (`makeVertexBuffer` makes one call per buffer).
+Inline draws are compared against that pool.
+
+**openingscreen's one miss** (vb1, shape 414, a 660x70 bitmap fill):
+buildFills skips a bitmap rectangle's AA band only when the fill's
+character (`+0x3c`) has type byte `+0x14 == 4` (`0x10027d81..0x10027d90`,
+now ported as `Shape::bitmap_chars`). The icons' bitmaps are 4. Shape 414's
+is 3 (logged as `bmchar`), though it is also a `DefineBitsLossless` in the
+SWF. It is probably the localized texture the movie asks for with
+`getLocByStr("Loc_Texture_...")`, but that is unconfirmed. The port, built
+from the SWF, still takes 4 and drops the band. Next: find what Iggy types
+3 (its character loader).
 
 Newly ported or settled:
 
@@ -519,28 +534,69 @@ one buffer (vb375, shape 414, 17 vertices) is mixed in the check with a
 came (`660 x 70`), the same queueing issue as the morphs; it needs a
 longer run and the inline-draw comparison.
 
-## Draw stream (first reading)
+## Draw stream
 
-What `DrawIndexedTriangles` receives (`frameNNN.jsonl`: `prim`, `rs`, the
-render state's first 0x80 bytes). Read so far, chocobo frame 1 (45 draws):
+What `DrawIndexedTriangles` receives. The dump writes the raw first 0x80
+bytes (`rs`) and a decoded form (`st`) for every draw. The layout comes
+from GDraw's own reader, `gdraw_setRenderState_00a3c6c0` in FFX.exe
+(ported in M4 as `ffx_glue_other::h4b_g::set_render_state`). The values
+below were checked against the dumps (120 frames each; openingscreen 900).
 
-- **Primitive** (8 words): vertices, indices (pointers for inline draws,
-  byte offsets into the buffer otherwise), vertex count, index count,
-  vertex format (1 AA shape, 0 `float2`), then 3 words that are not
-  uniforms.
-- **Render state** words `+0`..`+8`: a small id (0, 1, 2: likely the
-  texture or blend slot), a flag word (3, 4, 0x13), `0x301`; `+0x1c` a
-  texture handle when textured (the dump names them in `rs_tex`); `+0x30
-  .. +0x3c` four floats `1, 1, 1, 0.5` (the colour transform's multiply,
-  alpha 0.5 here), `+0x50 ..` the 2x3 world matrix as floats (`0.193,
-  -0, 0, -8.43; -0, 0.193, 0, -12.9` for a chocobo part).
-- Not yet decoded: blend mode, scissor and stencil (masks; GDraw slots 28
-  and 29 are null in FFX.exe's table, so masks go through the stencil
-  state in `rs`), the add part of the colour transform, the texgen matrix
-  of gradient and bitmap fills, and per-movie tables of these. Source for
-  the layout: GDraw's `gdraw_d3d1x_shared.inl` render state, already ported
-  in M4 (`docs/formats/pc-ui.md`, "How Iggy draws"); match the 0x80 bytes
-  against that struct next.
+| Offset | Field | Read by GDraw as | Seen |
+|---|---|---|---|
+| `+0x00` | draw id (int) | depth `1 - (id + 1) * k` (`0x00b7a960`) | rises in draw order |
+| `+0x04` | flags | bit 0 depth test, bit 1 depth write (`getDepthStencilState(flags >> 1 & 1, flags & 1, ..)`), bit 2 screen space (state `+0x7a4`/`+0x7a8` scale, not the matrix), bit 3 scissor on | 3 shapes; 11 (3 + scissor) in box; 0 mask writes; 4 the screen-space draws; 19 (3 + 0x10, not read by setRenderState) in openingscreen |
+| `+0x08` byte | texgen on | 8 words from `+0x50` go to vertex constants `+0x30` | 1 on gradient and bitmap fills |
+| `+0x09` byte | kind | pixel shader `n + 3 * kind`; kind 4 adds `+0x70` | 0 solid, 1 bitmap or linear gradient (icons 64x64, box's 64x1 ramp), 3 radial gradient (chocobo's type-0x12 fills, 64x1 ramps); 4 (focal) unseen |
+| `+0x0a`, `+0x0b` | sampler wrap, filter | sampler `+0x7b4 + 4 * (a + 4 * b)` | always 0 here |
+| `+0x0c` byte | blend | `OMSetBlendState(+0x7d4 + 4 * blend)` | 1 everywhere except 3 on some chocobo and openingscreen gradient fills |
+| `+0x0d` byte | blend-5 pixel shader | `+0x9c + 8 * b` | unused (blend 5 unseen) |
+| `+0x10` byte | stencil test mask | `getDepthStencilState(.., r.b[0x10], r.b[0x11])`, ref 0xff | box: 1 and 2 on masked draws |
+| `+0x11` byte | stencil write mask | the same; also a stencil-only draw (no pixel shader) | box: 2 on the mask's own draws (flags 0) |
+| `+0x18` | colour-transform add (pointer to 4 `i16`, / `0x00b170c0`); `+6` nonzero selects the alpha-add shader | pixel constants `+0x10` | null in every movie here |
+| `+0x1c` | texture handle | view + sampler | the 64x1 ramps, icon bitmaps |
+| `+0x28` | pointer to 4 floats | vertex constants `+0x20` | the inverse 2x2 of the world matrix (speed: `[0.05, 0, 0, 0.0889]` for matrix `[20, 0, 0, 11.25]`): scales the AA offsets |
+| `+0x2c` | pointer to the 2x3 matrix | vertex constants (with the depth) | shape to screen |
+| `+0x30..+0x3c` | colour (4 floats) | pixel constants `+0` | solid fills: the fill colour times the colour transform (chocobo `[0.247, 0.212, 0.063, 0.5..1]`); textured: the multiply (`[1, 1, 1, 1]`) |
+| `+0x40..+0x4c` | scissor rect (ints) | flag 8 only, less the target origin | box's clipped tip |
+| `+0x50..+0x6c` | texgen, 2 planes of 4 | vertex constants `+0x30` | `u = 0.193 x - 8.43`, `v = 0.193 y - 12.9` (a chocobo gradient) |
+| `+0x70..+0x7c` | focal constants | kind 4 only | unused |
+
+Blend states (`0x00c85ab0` in FFX.exe `.data`, three words each: enable,
+source, destination; D3D11 blend ids; made by `0x00a35670` with write mask
+0xf, a source of 9 gets alpha source 7):
+
+| Index | Enable, src, dst | Meaning |
+|---|---|---|
+| 0 | 0, ONE, ZERO | off |
+| 1 | 1, ONE, INV_SRC_ALPHA | premultiplied alpha (every shape) |
+| 2 | 1, DEST_COLOR, INV_SRC_ALPHA | multiply |
+| 3 | 1, ONE, ONE | add (chocobo's glow, openingscreen) |
+| 4, 5 | 0, ONE, ZERO | filter and the special mode (blend 5 handled apart) |
+
+**Masks (box).** First a stencil-only draw with flags 0 (no depth) and
+stencil write 2. Then the masked content draws with stencil test 2 and
+flags 3. A draw with stencil test 1 belongs to another mask level. FFX.exe's
+mask callbacks (GDraw slots 28 and 29) are null, so masks are only this
+stencil state.
+
+**Draw kinds by movie** (`st` tuples, counts over the run): box has solid
+fills (blend 1, some scissored, some stencilled), one linear-gradient fill
+(kind 1) and its mask. Each icon and speed movie is one bitmap draw
+(kind 1, texgen, 64x64). chocobo has solid, linear (kind 1) and radial
+(kind 3) fills, some additive (blend 3). openingscreen is mostly radial
+(kind 3) and linear (kind 1) fills. No movie uses a colour-transform add,
+wrap or filter modes, focal gradients or blend 5.
+
+**Draws without a buffer.** Morphs never get `MakeVertexBufferBegin/End`.
+Each fill record is drawn inline (buffer 0) as two draws: the fringe
+(format 1) and the interior as bare `float2` (format 0), each indexed from
+0. The port's records match every one of them: `inline 158/158` (chocobo,
+120 frames), `738/738` (openingscreen). Draws with AA 8 and 19, offsets 0
+and screen positions (flags 4, `c28` the identity) come from another path,
+`0x1007d019` -> `gr_strokepath_10057eb0`. That path is not ported and is
+tallied as `screen-path` (chocobo 0/79, openingscreen 0/369).
+
 
 ## Port plan (box*.swf first)
 

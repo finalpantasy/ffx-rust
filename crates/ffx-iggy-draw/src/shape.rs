@@ -47,6 +47,11 @@ pub struct Edge {
 pub struct Shape {
     pub edges: Vec<Edge>,
     pub fill_types: Vec<u8>,
+    /// Per fill, the type byte (`+0x14`) of its bitmap character (fill
+    /// `+0x3c`); buildFills skips a bitmap rectangle's AA band only when it
+    /// is 4 (`0x10027d8c`): the icons' lossless bitmaps are 4,
+    /// openingscreen's shape 414 bitmap is 3. Missing entries count as 4.
+    pub bitmap_chars: Vec<u8>,
 }
 
 /// A morph shape at `ratio`: the polygonalizer's path for a nonzero 7th
@@ -94,6 +99,7 @@ pub fn morph(start: &Shape, end: &[Vec<Edge>], ratio: f32) -> Shape {
     Shape {
         edges,
         fill_types: start.fill_types.clone(),
+        bitmap_chars: start.bitmap_chars.clone(),
     }
 }
 
@@ -372,7 +378,8 @@ pub fn tessellate(shape: &Shape, params: &Params) -> Result<Vec<FillMesh>, NotPo
         let flip = winding(&mut polys);
         // The default branch (`DAT_100ccd30`, `DAT_100ccd38` clear): a
         // bitmap fill whose one polyline is an axis-aligned rectangle.
-        let bitmap = (0x40..=0x43).contains(&shape.fill_types[s]);
+        let bitmap = (0x40..=0x43).contains(&shape.fill_types[s])
+            && shape.bitmap_chars.get(s).copied().unwrap_or(4) == 4;
         let skip = bitmap && polys.len() == 1 && axis_rect(&polys[0].points);
         if params.aa_level >= 8 && !skip {
             let mut segs = stroke::aa_mesh(m, params.p5, params.aa_width, &polys, flip)?;
@@ -473,6 +480,7 @@ mod tests {
                 e(Line, 206.15, 155.0, 0, 1),
             ],
             fill_types: vec![0],
+            bitmap_chars: Vec::new(),
         };
         let p = polygonalize(&shape, 1, 0.25);
         assert_eq!(p.len(), 1);
@@ -524,6 +532,7 @@ mod tests {
                 e(Line, 6.0, 4.0, 0, 1),
             ],
             fill_types: vec![0],
+            bitmap_chars: Vec::new(),
         };
         let end = vec![
             vec![e(Move, 10.0, 0.0, 0, 0), e(Line, 12.0, 0.0, 0, 0)],

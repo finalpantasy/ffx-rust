@@ -297,6 +297,83 @@ unsafe extern "system" fn g_clear_id() -> W {
     0
 }
 
+/// The render state decoded by GDraw's reading of it
+/// (`gdraw_setRenderState_00a3c6c0`, `ffx_glue_other::h4b_g::set_render_state`).
+unsafe fn state_decoded(r: W) -> String {
+    // SAFETY: Iggy's GDrawRenderState: 0x80 bytes and the blocks its
+    // pointers name (+0x18 four i16, +0x28 four words, +0x2c six floats).
+    unsafe {
+        let w = words(r, 32);
+        let b = |o: usize| *((r as usize + o) as *const u8);
+        let f = |k: usize| f32::from_bits(w[k]);
+        let cx = if w[6] == 0 {
+            "null".to_owned()
+        } else {
+            let p = w[6] as usize as *const i16;
+            format!("[{},{},{},{}]", *p, *p.add(1), *p.add(2), *p.add(3))
+        };
+        let ptr4 = |p: W, n: usize| -> String {
+            if p == 0 {
+                "null".into()
+            } else {
+                let v: Vec<String> = words(p, n)
+                    .iter()
+                    .map(|x| f32::from_bits(*x).to_string())
+                    .collect();
+                format!("[{}]", v.join(","))
+            }
+        };
+        let flags = w[1];
+        format!(
+            "\"st\":{{\"id\":{},\"flags\":{flags},\"texgen_on\":{},\"kind\":{},\"wrap\":{},\"filter\":{},\"blend\":{},\"blend5_ps\":{},\"stencil_test\":{},\"stencil_write\":{},\"cx_add\":{cx},\"tex\":{},\"c28\":{},\"matrix\":{},\"cx_mul\":[{},{},{},{}],\"scissor\":{},\"texgen\":[{}],\"focal\":{}}}",
+            w[0] as i32,
+            b(8),
+            b(9),
+            b(0xa),
+            b(0xb),
+            b(0xc),
+            b(0xd),
+            b(0x10),
+            b(0x11),
+            with(|s| s
+                .texs
+                .get(&(w[7] as usize))
+                .map_or_else(|| format!("\"{:x}\"", w[7]), |t| format!("\"t{}\"", t.id))),
+            ptr4(w[10], 4),
+            if flags & 4 == 0 {
+                ptr4(w[11], 6)
+            } else {
+                "\"state scale\"".into()
+            },
+            f(12),
+            f(13),
+            f(14),
+            f(15),
+            if flags & 8 == 0 {
+                "null".to_owned()
+            } else {
+                format!(
+                    "[{},{},{},{}]",
+                    w[16] as i32, w[17] as i32, w[18] as i32, w[19] as i32
+                )
+            },
+            if b(8) == 0 {
+                String::new()
+            } else {
+                (20..28)
+                    .map(|k| f(k).to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            },
+            if b(9) == 4 {
+                format!("[{},{},{},{}]", f(28), f(29), f(30), f(31))
+            } else {
+                "null".into()
+            }
+        )
+    }
+}
+
 /// The render state's first 0x80 bytes, with texture handles named.
 unsafe fn state_json(r: W) -> String {
     // SAFETY: Iggy's GDrawRenderState (larger than 0x80 bytes).
@@ -315,8 +392,9 @@ unsafe fn state_json(r: W) -> String {
         .iter()
         .map(|x| format!("{}", f32::from_bits(*x)))
         .collect();
+    let dec = unsafe { state_decoded(r) };
     format!(
-        "\"rs\":{},\"rs_f\":[{}],\"rs_tex\":[{}]",
+        "\"rs\":{},\"rs_f\":[{}],\"rs_tex\":[{}],{dec}",
         hexw(&w),
         fl.join(","),
         tex.join(",")
@@ -405,6 +483,9 @@ unsafe extern "system" fn g_draw(r: W, p: W, buf: W, _s: W) -> W {
         s.draws += 1;
         s.draws
     });
+    if buf == 0 {
+        crate::hooks::compare_inline(n, fmt, &vtx, &idx);
+    }
     log(format!(
         "{{\"f\":\"DrawIndexedTriangles\",\"n\":{n},\"fmt\":{fmt},\"nv\":{nv},\"ni\":{ni},\"prim\":{},\"prim_f\":[{}],\"vb\":{vb},{st},\"v\":[{}],\"i\":[{}]}}",
         hexw(&pw),

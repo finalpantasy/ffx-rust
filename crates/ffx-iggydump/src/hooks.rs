@@ -536,6 +536,7 @@ static FROM_SWF: Mutex<Vec<Result<Vec<ffx_iggy_draw::shape::FillMesh>, String>>>
 /// Parses the movie about to play: its shapes and glyphs are what the
 /// end-to-end check builds the buffers from.
 pub fn set_movie(data: &[u8]) {
+    reset_inline();
     let mut c = crate::swfshape::candidates(data);
     c.extend(crate::swfshape::bitmaps(data));
     *MOVIE.lock().unwrap() = c;
@@ -583,7 +584,14 @@ unsafe fn iggy_shape(sh: W) -> (ffx_iggy_draw::shape::Shape, usize) {
     let fill_types = (0..count)
         .map(|i| unsafe { *((styles as usize + i * 0x3c + 4) as *const u8) })
         .collect();
-    (Shape { edges, fill_types }, count)
+    (
+        Shape {
+            edges,
+            fill_types,
+            bitmap_chars: Vec::new(),
+        },
+        count,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,7 +618,26 @@ unsafe extern "C" fn hook_build_fills(
     let aa = pl(0x193c) as i32;
     let cull = [pl(0x1d0c), pl(0x1d10), pl(0x1d14)];
     let aa_width = unsafe { *((ORIG.lock().unwrap()[0] - STROKE + 0x100c_8068) as *const f32) };
+    flush_orphans();
     let r = unsafe { f(player, p2, sh, mat, p5, sx, sy, p8, p9, p10, out) };
+    // Each fill's character (`+0x3c`) type byte `+0x14`: buildFills skips
+    // the AA band of a bitmap rectangle only when it is 4 (`0x10027d8c`).
+    let bmchar: Vec<i32> = {
+        let st = unsafe { *((sh as usize + 0x18) as *const W) };
+        (0..styles)
+            .map(|i| unsafe {
+                if !(0x40..=0x43).contains(&cap.fill_types[i]) {
+                    return -1;
+                }
+                let c = *((st as usize + i * 0x3c + 0x3c) as *const W);
+                if c == 0 {
+                    -1
+                } else {
+                    i32::from(*((c as usize + 0x14) as *const u8))
+                }
+            })
+            .collect()
+    };
     let params = Params {
         matrix: Matrix {
             a: m[0],
@@ -704,7 +731,7 @@ unsafe extern "C" fn hook_build_fills(
         ));
     }
     line(format!(
-        "{{\"f\":\"buildFills\",\"m\":[{}],\"p5\":{p5:?},\"sx\":{sx:?},\"sy\":{sy:?},\"p8\":{p8:?},\"p9\":{p9},\"p10\":{p10},\"aa\":{aa},\"tol\":{tol:?},\"styles\":{styles},\"records\":{},\"swf\":{note:?},\"err\":{:?}}}",
+        "{{\"f\":\"buildFills\",\"m\":[{}],\"p5\":{p5:?},\"sx\":{sx:?},\"sy\":{sy:?},\"p8\":{p8:?},\"p9\":{p9},\"p10\":{p10},\"aa\":{aa},\"tol\":{tol:?},\"styles\":{styles},\"bmchar\":{bmchar:?},\"records\":{},\"swf\":{note:?},\"err\":{:?}}}",
         fl(&m),
         cap.edges.len(),
         res.as_ref().err().cloned().unwrap_or_default()
@@ -712,11 +739,101 @@ unsafe extern "C" fn hook_build_fills(
     if p9 == 0 {
         FROM_SWF.lock().unwrap().push(res);
     } else {
-        // A morph gets no MakeVertexBuffer: its mesh is not in the next
-        // buffer (chocobo.swf), so it is tallied apart, not compared yet.
+        // A morph gets no MakeVertexBuffer: Iggy draws it inline
+        // (`DrawIndexedTriangles` with buffer 0), so its records go to the
+        // inline pool and its stage calls leave the next buffer alone.
         tally("morph-built", res.is_ok());
+        PARTS.lock().unwrap().clear();
+        to_inline(&note, res);
     }
     r
+}
+
+/// Per-record buffers the port built that no `MakeVertexBufferEnd` took
+/// (morphs, and buildFills calls whose buffer never came): candidates for
+/// the inline draws.
+/// (label, vertex bytes, index bytes).
+type Built = (String, Vec<u8>, Vec<u8>);
+static INLINE: Mutex<Vec<Built>> = Mutex::new(Vec::new());
+
+fn to_inline(label: &str, res: Result<Vec<ffx_iggy_draw::shape::FillMesh>, String>) {
+    let Ok(meshes) = res else { return };
+    let mut pool = INLINE.lock().unwrap();
+    for (k, m) in meshes.iter().enumerate() {
+        // Drawn as two draws: the fringe (format 1) and the interior as bare
+        // float2 (format 0), each with its own indices from 0.
+        let fringe = ffx_iggy_draw::shape::FillMesh {
+            fringe: m.fringe.clone(),
+            aa: true,
+            ..Default::default()
+        };
+        let interior = ffx_iggy_draw::shape::FillMesh {
+            interior: m.interior.clone(),
+            indices: m.indices.clone(),
+            ..Default::default()
+        };
+        for (part, mm) in [("fringe", fringe), ("interior", interior)] {
+            let (v, i) = ffx_iggy_draw::shape::buffer(std::slice::from_ref(&mm));
+            if !v.is_empty() {
+                pool.push((format!("{label} record {k} {part}"), v, i));
+            }
+        }
+    }
+}
+
+/// Moves what an earlier buildFills left (no buffer followed it) to the
+/// inline pool; called as each buildFills starts, since
+/// `swf_drawable_makeVertexBuffer_10028c20` makes one call per buffer.
+fn flush_orphans() {
+    let left = std::mem::take(&mut *FROM_SWF.lock().unwrap());
+    PARTS.lock().unwrap().clear();
+    for r in left {
+        to_inline("orphan", r);
+    }
+}
+
+/// An inline draw (buffer 0) against the inline pool: tallies `inline`
+/// when the pool has an entry with these exact vertex and index bytes.
+pub fn compare_inline(n: u32, fmt: i32, vtx: &[u8], idx: &[u8]) {
+    let pool = INLINE.lock().unwrap();
+    if pool.is_empty() {
+        return;
+    }
+    // Screen-space draws (AA 8 and 19, offsets 0, from `0x1007d019` ->
+    // `gr_strokepath_10057eb0`) are not buildFills meshes: tallied apart.
+    if fmt == 1
+        && vtx
+            .chunks_exact(16)
+            .any(|c| i16::from_le_bytes([c[8], c[9]]) == 19)
+    {
+        tally("screen-path", false);
+        return;
+    }
+    let hit = pool.iter().find(|(_, v, i)| v == vtx && i == idx);
+    let near = pool
+        .iter()
+        .find(|(_, v, _)| v.len() == vtx.len())
+        .map(|(l, v, i)| {
+            let k = v
+                .chunks_exact(8)
+                .zip(vtx.chunks_exact(8))
+                .position(|(a, b)| a != b);
+            format!("{l}: vertex diff at {k:?}, indices equal {}", i == idx)
+        });
+    tally("inline", hit.is_some());
+    line(format!(
+        "{{\"f\":\"inline\",\"draw\":{n},\"fmt\":{fmt},\"nv\":{},\"port\":{:?}}}",
+        vtx.len() / if fmt == 0 { 8 } else { 16 },
+        hit.map_or_else(
+            || format!("no match; same size: {near:?}"),
+            |h| format!("match {}", h.0)
+        )
+    ));
+}
+
+/// Clears the inline pool (a new movie).
+pub fn reset_inline() {
+    INLINE.lock().unwrap().clear();
 }
 
 /// The end-to-end check: the buffer the port builds from the SWF for the

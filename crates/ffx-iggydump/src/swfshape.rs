@@ -7,6 +7,16 @@ use ffx_iggy_draw::shape::{Edge, EdgeKind, Shape};
 use swf::{FillStyle, ShapeRecord, Tag};
 
 /// The SWF fill style type byte.
+/// The bitmap character type byte Iggy keeps for a fill (0 for others).
+fn bitmap_char(f: &FillStyle) -> u8 {
+    match f {
+        // Iggy gives some bitmaps type 3 (openingscreen shape 414's, a
+        // DefineBitsLossless like the icons' type-4 ones); which: open.
+        FillStyle::Bitmap { .. } => 4,
+        _ => 0,
+    }
+}
+
 fn fill_type(f: &FillStyle) -> u8 {
     match f {
         FillStyle::Color(_) => 0x00,
@@ -30,6 +40,7 @@ fn fill_type(f: &FillStyle) -> u8 {
 pub fn convert(recs: &[ShapeRecord], fills: &[FillStyle], unit: impl Fn(i32) -> f32) -> Vec<Shape> {
     let mut groups = Vec::new();
     let mut fill_types: Vec<u8> = fills.iter().map(fill_type).collect();
+    let mut bitmap_chars: Vec<u8> = fills.iter().map(bitmap_char).collect();
     let (mut f0, mut f1) = (0u16, 0u16);
     let (mut x, mut y) = (0i32, 0i32);
     let mut edges = Vec::new();
@@ -56,6 +67,10 @@ pub fn convert(recs: &[ShapeRecord], fills: &[FillStyle], unit: impl Fn(i32) -> 
                         fill_types: std::mem::replace(
                             &mut fill_types,
                             s.fill_styles.iter().map(fill_type).collect(),
+                        ),
+                        bitmap_chars: std::mem::replace(
+                            &mut bitmap_chars,
+                            s.fill_styles.iter().map(bitmap_char).collect(),
                         ),
                     });
                     f0 = c.fill_style_0.map_or(0, idx);
@@ -115,7 +130,11 @@ pub fn convert(recs: &[ShapeRecord], fills: &[FillStyle], unit: impl Fn(i32) -> 
             }
         }
     }
-    groups.push(Shape { edges, fill_types });
+    groups.push(Shape {
+        edges,
+        fill_types,
+        bitmap_chars,
+    });
     groups
 }
 
@@ -349,6 +368,7 @@ pub fn bitmaps(data: &[u8]) -> Vec<(String, Shape)> {
                     e(EdgeKind::Line, 0.0, 0.0),
                 ],
                 fill_types: vec![0x41],
+                bitmap_chars: vec![4],
             },
         ));
     }
