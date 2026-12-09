@@ -484,7 +484,7 @@ byte-compatible, and the original stays untouched next to it.
   own ABC-bytecode translator (not a hand port, not a runtime VM), and the
   drawing is Iggy's own: the GDraw device is already ported (M4,
   `docs/formats/pc-ui.md`, "How Iggy draws"); what is left is Iggy's
-  player side in `FFX.exe` (shape tessellation with the edge fringe, glyph
+  player side in `iggy_w32.dll` (shape tessellation with the edge fringe, glyph
   layout, the display list), recovered from its machine code, so shapes,
   text, anti-aliasing and blending match pixel for pixel.
   Ruffle stays behind a per-movie switch until each translated movie
@@ -494,7 +494,7 @@ byte-compatible, and the original stays untouched next to it.
   `escmenu.swf` last. First work: an inventory of every movie's ABC (the
   opcodes, the Flash APIs and the Iggy calls actually used) as the
   translator's coverage list, and the recovery of Iggy's player-side
-  drawing from `FFX.exe`.
+  drawing from `iggy_w32.dll` (`docs/formats/iggy-draw.md`).
 - **Pure Rust.** No C libraries: pure-Rust VP8/VP9, Vorbis and Matroska
   decoders (existing crates, or our own port where the game's use is
   small). The CRT and STL become Rust `std`. One exception: Unicorn runs
