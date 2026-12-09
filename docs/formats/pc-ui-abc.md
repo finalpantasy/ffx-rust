@@ -663,3 +663,52 @@ translator or runtime resolves differently. That is the next thing to
 trace, then `textFrame`'s width (native 1920, Ruffle 500 from the
 `width` setter path). `ENTER_FRAME` listeners, `Timer` and `Tween` timing
 are still not built: the caption's scroll needs them after these.
+
+### Milestone 3, fourth step: `openingscreen` at 0 differences
+
+Four causes, each found by reading the generated code and Ruffle's source,
+fixed in that order (differences after each: 9505, 9397, 8856, 216, 0):
+
+1. Slot default values. `BitmapTextField`'s `_scale` is never written by
+   any op: its trait carries the value (`vkind` Double,
+   `0x3f92f1a9fbe76c8b`, about 0.0185; times `fontSize` 30 = 0.555). AS3
+   compilers put a constant initializer there, not in the constructor. The
+   translator dropped `TraitKind::Slot`'s `value`. `ClassDef::slots` and
+   the activation layout are now `(name, type, Lit)` (`ffx_ui_rt::Slot`),
+   `Lit::Type` meaning "the type's default"; `slot_init` coerces an `int`
+   constant into a `Number` or `uint` slot. Class (static) and script
+   slot defaults are not read yet (all 17 runs match without them; check
+   them before milestone 4).
+2. Frame script order. A child placed on its parent's new frame queued its
+   frame 1 before the parent's frame was queued, so `SpecialTextLeft_2`'s
+   `frame1` (`width = 500`) ran before the root's `frame156`
+   (`width = 1920`) and lost. Ruffle's `run_frame_scripts` runs a clip's
+   own script, then its render list (children by depth); `run_pending`
+   now runs each batch in that tree order (clips outside the tree after,
+   in queue order).
+3. Twips from AS3 `x`/`y`: Ruffle's `Twips::from_pixels` truncates toward
+   zero (NaN 0); the runtime rounded (13145 vs 13144 for one glyph).
+4. Matrix bits. `scaleY` now builds `c`/`d` from `rotation + skew` as
+   Ruffle's `set_scale_y` does: on an unrotated clip that is
+   `-sin(0 + -0.0) * s` = -0.0 where `atan2(-c, d)` gave +0.0 (the
+   comparison checks the `f32` bits). A NaN scale builds 0. Transformed
+   bounds round ties to even (Ruffle's `round_to_i32`), not half away
+   from zero: a 0.555-scaled glyph is 388 twips wide, not 389.
+
+Result: `openingscreen.swf until Finish: 265 steps compared, 0
+differences, 0 native errors`, `TOTAL: 0 differences` over all 17 runs.
+`ENTER_FRAME` listeners, `Timer` and `Tween` timing are still not built;
+nothing before `Finish` in this run depends on them.
+
+Iggy-vs-Flash questions added:
+
+1. Twip conversion of `x`/`y` (truncate, as Ruffle and Flash) and of
+   transformed bounds (ties to even): what Iggy does is not established;
+   these follow Ruffle.
+2. Frame script order for a child placed on its parent's new frame
+   (parent first): Ruffle's and Flash Player 10+'s order, not checked
+   against Iggy.
+3. The sign of a zero matrix entry: Iggy draws the same either way; it
+   matters only to the bit-exact comparison.
+
+Next: milestone 4, the shared framework and `pausemenu`.

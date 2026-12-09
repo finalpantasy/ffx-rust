@@ -115,14 +115,16 @@ impl Matrix {
         ty: 0,
     };
 
-    /// A twip point, rounded to the twip as Flash does.
+    /// A twip point, rounded to the twip as Flash does: ties to even
+    /// (Ruffle's `round_to_i32`; 0.555 x 700 = 388.5 twips is 388), NaN and
+    /// infinities 0, out of range `i32::MIN`.
     #[must_use]
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn point(&self, x: i32, y: i32) -> (i32, i32) {
         let (fx, fy) = (x as f32, y as f32);
         (
-            ((self.a * fx + self.c * fy).round() as i32).wrapping_add(self.tx),
-            ((self.b * fx + self.d * fy).round() as i32).wrapping_add(self.ty),
+            round_to_i32(self.a * fx + self.c * fy).wrapping_add(self.tx),
+            round_to_i32(self.b * fx + self.d * fy).wrapping_add(self.ty),
         )
     }
 
@@ -642,8 +644,8 @@ pub struct ClassDef {
     pub local: &'static str,
     pub super_name: &'static str,
     pub dynamic: bool,
-    /// (name, type local name).
-    pub slots: &'static [(&'static str, &'static str)],
+    /// (name, type local name, default), trait order.
+    pub slots: &'static [Slot],
     pub methods: &'static [(&'static str, MethodFn)],
     pub init: MethodFn,
     pub cinit: MethodFn,
@@ -772,7 +774,7 @@ enum Kind {
         scope: Vec<Value>,
     },
     /// A method's activation object: its slot names and types.
-    Activation(&'static [(&'static str, &'static str)]),
+    Activation(&'static [Slot]),
 }
 
 struct Object {
@@ -871,7 +873,7 @@ impl Rt {
                 .iter()
                 .rev()
                 .flat_map(|&k| self.movie.classes[k].slots.iter())
-                .map(|(_, t)| slot_default(t))
+                .map(|(_, t, lit)| slot_init(t, *lit))
                 .collect()
         });
         self.objs.push(Object {
@@ -910,7 +912,7 @@ impl Rt {
         let mut off = 0;
         for k in self.chain(c).into_iter().rev() {
             let slots = self.movie.classes[k].slots;
-            if let Some(i) = slots.iter().rposition(|(n, _)| *n == name) {
+            if let Some(i) = slots.iter().rposition(|(n, _, _)| *n == name) {
                 return Some(off + i);
             }
             off += slots.len();
@@ -925,8 +927,8 @@ impl Rt {
                 self.movie.classes[k]
                     .slots
                     .iter()
-                    .find(|(n, _)| *n == name)
-                    .map(|(_, t)| *t)
+                    .find(|(n, _, _)| *n == name)
+                    .map(|(_, t, _)| *t)
             })
             .unwrap_or("*")
     }
@@ -1436,23 +1438,37 @@ impl Rt {
         self.pending.push((o, target));
     }
 
+    /// Runs the queued frame scripts. Each batch runs in display-tree order,
+    /// a parent before its children and siblings by depth (Ruffle's
+    /// `run_frame_scripts`: own script, then the render list), not in the
+    /// order the clips were placed: a child placed on its parent's new
+    /// frame queues its frame 1 before the parent's frame is queued.
+    /// Clips outside the tree keep their queue order, after it.
     fn run_pending(&mut self) {
         while !self.pending.is_empty() {
-            let (o, f) = self.pending.remove(0);
-            let script = self
-                .clip(o)
-                .filter(|c| c.frame == f)
-                .and_then(|c| c.scripts.get(&f).cloned());
-            if let Some(s) = script
-                && let Err(e) = {
-                    self.in_script = true;
-                    let r = self.call_value(&s, &Value::Object(ObjRef(o)), &[]);
-                    self.in_script = false;
-                    r
-                }
-            {
-                self.errors.push(format!("frame {f}: {e}"));
+            let order = self.clips();
+            let mut batch = std::mem::take(&mut self.pending);
+            batch.sort_by_key(|(o, _)| order.iter().position(|k| k == o).unwrap_or(usize::MAX));
+            for (o, f) in batch {
+                self.run_frame_script(o, f);
             }
+        }
+    }
+
+    fn run_frame_script(&mut self, o: u32, f: u16) {
+        let script = self
+            .clip(o)
+            .filter(|c| c.frame == f)
+            .and_then(|c| c.scripts.get(&f).cloned());
+        if let Some(s) = script
+            && let Err(e) = {
+                self.in_script = true;
+                let r = self.call_value(&s, &Value::Object(ObjRef(o)), &[]);
+                self.in_script = false;
+                r
+            }
+        {
+            self.errors.push(format!("frame {f}: {e}"));
         }
     }
 
@@ -1812,7 +1828,10 @@ impl Rt {
                 "x" | "y" => {
                     let px = self.to_number(&val)?;
                     if let Some(d) = self.disp_mut(o) {
-                        let t = (px * 20.0).round() as i32;
+                        // Truncated toward zero, NaN to 0 (Ruffle's
+                        // `Twips::from_pixels`): 657.25 px is 13145 twips,
+                        // 657.2499... is 13144.
+                        let t = (px * 20.0) as i32;
                         if name == "x" {
                             d.matrix.tx = t;
                         } else {
@@ -2195,6 +2214,55 @@ fn set_dynamic(map: &mut Vec<(String, Value)>, name: &str, v: Value) {
     }
 }
 
+/// Ruffle's `render::matrix::round_to_i32`.
+#[allow(clippy::cast_possible_truncation)]
+fn round_to_i32(f: f32) -> i32 {
+    if !f.is_finite() {
+        0
+    } else if f < 2_147_483_648.0_f32 {
+        f.round_ties_even() as i32
+    } else {
+        i32::MIN
+    }
+}
+
+/// A slot trait's declared default value (the ABC's `vindex`/`vkind`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lit {
+    /// None given: the type's default (`slot_default`).
+    Type,
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i32),
+    Num(f64),
+    Str(&'static str),
+}
+
+/// One slot: (name, type local name, default value).
+pub type Slot = (&'static str, &'static str, Lit);
+
+/// A slot's initial value: its declared default coerced to the slot type
+/// (AVM2 stores `var x:Number = 1` as an `int` constant), or the type's.
+fn slot_init(ty: &str, lit: Lit) -> Value {
+    let v = match lit {
+        Lit::Type => return slot_default(ty),
+        Lit::Undefined => Value::Undefined,
+        Lit::Null => Value::Null,
+        Lit::Bool(b) => Value::Bool(b),
+        Lit::Int(i) => Value::Int(i),
+        Lit::Num(n) => Value::Number(n),
+        Lit::Str(s) => Value::str(s),
+    };
+    match (ty, &v) {
+        ("Number" | "uint", Value::Int(i)) => Value::Number(f64::from(*i)),
+        // A whole `Number` constant in an `int` slot.
+        #[allow(clippy::cast_possible_truncation)]
+        ("int", Value::Number(n)) => Value::Int(*n as i32),
+        _ => v,
+    }
+}
+
 fn slot_default(ty: &str) -> Value {
     match ty {
         "int" => Value::Int(0),
@@ -2334,7 +2402,7 @@ mod tests {
             local: "Main",
             super_name: "MovieClip",
             dynamic: true,
-            slots: &[("box", "Shape")],
+            slots: &[("box", "Shape", Lit::Type)],
             methods: &[("hello", hello), ("register", register)],
             getters: &[],
             setters: &[],

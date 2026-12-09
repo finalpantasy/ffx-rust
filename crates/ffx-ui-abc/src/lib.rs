@@ -21,7 +21,7 @@ use std::fmt::Write as _;
 
 use anyhow::{Context, Result, anyhow, bail};
 use swf::avm2::read::Reader;
-use swf::avm2::types::{AbcFile, Index, Method, Multiname, Namespace, Op, TraitKind};
+use swf::avm2::types::{AbcFile, DefaultValue, Index, Method, Multiname, Namespace, Op, TraitKind};
 use swf::extensions::ReadSwfExt;
 
 /// An opcode (or ABC feature) the translator does not handle yet.
@@ -123,8 +123,18 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
             for tr in &inst.traits {
                 let tname = t.bare(tr.name);
                 match &tr.kind {
-                    TraitKind::Slot { type_name, .. } | TraitKind::Const { type_name, .. } => {
-                        let _ = write!(slots, "({tname:?}, {:?}), ", t.bare(*type_name));
+                    TraitKind::Slot {
+                        type_name, value, ..
+                    }
+                    | TraitKind::Const {
+                        type_name, value, ..
+                    } => {
+                        let _ = write!(
+                            slots,
+                            "({tname:?}, {:?}, {}), ",
+                            t.bare(*type_name),
+                            t.default_lit(value.as_ref())
+                        );
                     }
                     TraitKind::Method { method, .. }
                     | TraitKind::Getter { method, .. }
@@ -728,6 +738,45 @@ enum Flow {
 }
 
 impl Translator<'_> {
+    /// A slot trait's default value (`vindex`/`vkind`) as an `ffx_ui_rt::Lit`
+    /// expression. AS3 compilers put a constant initializer
+    /// (`var _scale:Number = 0.555;`) here, not in the constructor.
+    fn default_lit(&self, v: Option<&DefaultValue>) -> String {
+        let pool = &self.abc.constant_pool;
+        match v {
+            None => "Lit::Type".into(),
+            Some(DefaultValue::Int(i)) => format!(
+                "Lit::Int({})",
+                pool.ints
+                    .get((i.0 as usize).wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(0)
+            ),
+            Some(DefaultValue::Uint(i)) => format!(
+                "Lit::Num({}_f64)",
+                pool.uints
+                    .get((i.0 as usize).wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(0)
+            ),
+            Some(DefaultValue::Double(i)) => format!(
+                "Lit::Num(f64::from_bits({:#x}))",
+                pool.doubles
+                    .get((i.0 as usize).wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(f64::NAN)
+                    .to_bits()
+            ),
+            Some(DefaultValue::String(i)) => format!("Lit::Str({:?})", self.string(*i)),
+            Some(DefaultValue::True) => "Lit::Bool(true)".into(),
+            Some(DefaultValue::False) => "Lit::Bool(false)".into(),
+            Some(DefaultValue::Null) => "Lit::Null".into(),
+            Some(DefaultValue::Undefined) => "Lit::Undefined".into(),
+            // A `Namespace` constant: not used by the UI movies.
+            Some(_) => "Lit::Type".into(),
+        }
+    }
+
     fn string(&self, i: Index<String>) -> String {
         i.0.checked_sub(1)
             .and_then(|k| self.abc.constant_pool.strings.get(k as usize))
@@ -994,17 +1043,26 @@ impl Translator<'_> {
             .iter()
             .filter_map(|tr| match &tr.kind {
                 TraitKind::Slot {
-                    slot_id, type_name, ..
+                    slot_id,
+                    type_name,
+                    value,
                 }
                 | TraitKind::Const {
-                    slot_id, type_name, ..
-                } => Some((*slot_id, self.bare(tr.name), self.bare(*type_name))),
+                    slot_id,
+                    type_name,
+                    value,
+                } => Some((
+                    *slot_id,
+                    self.bare(tr.name),
+                    self.bare(*type_name),
+                    self.default_lit(value.as_ref()),
+                )),
                 _ => None,
             })
             .collect();
         slots.sort_by_key(|s| s.0);
-        for (_, n, ty) in slots {
-            let _ = write!(act, "({n:?}, {ty:?}), ");
+        for (_, n, ty, lit) in slots {
+            let _ = write!(act, "({n:?}, {ty:?}, {lit}), ");
         }
         *self.activation.borrow_mut() = act;
         for k in 0..max_depth {

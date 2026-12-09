@@ -6,7 +6,7 @@
 #![allow(clippy::match_same_arms, clippy::unnecessary_wraps)]
 
 use super::{
-    AsError, AsResult, BUILTIN_CLASSES, Kind, MethodFn, ObjRef, Rt, Value, number_to_string,
+    AsError, AsResult, BUILTIN_CLASSES, Kind, MethodFn, ObjRef, Rt, Slot, Value, number_to_string,
     set_dynamic, type_error,
 };
 
@@ -23,9 +23,12 @@ impl Rt {
     }
 
     /// `newactivation`: an object with the method's captured locals as slots.
-    pub fn new_activation(&mut self, slots: &'static [(&'static str, &'static str)]) -> Value {
+    pub fn new_activation(&mut self, slots: &'static [Slot]) -> Value {
         let k = self.alloc(None, Kind::Activation(slots));
-        self.objs[k as usize].slots = slots.iter().map(|(_, t)| super::slot_default(t)).collect();
+        self.objs[k as usize].slots = slots
+            .iter()
+            .map(|(_, t, lit)| super::slot_init(t, *lit))
+            .collect();
         Value::Object(ObjRef(k))
     }
 
@@ -54,7 +57,7 @@ impl Rt {
         };
         let i = (id as usize).wrapping_sub(1);
         let ty = match &self.objs[r.0 as usize].kind {
-            Kind::Activation(s) => s.get(i).map_or("*", |(_, t)| *t),
+            Kind::Activation(s) => s.get(i).map_or("*", |(_, t, _)| *t),
             _ => "*",
         };
         let v = self.coerce(v, ty)?;
@@ -331,7 +334,7 @@ impl Rt {
                 Some(Ok(self.obj(None, Kind::Method { f, this })))
             }
             Kind::Activation(s) => {
-                let i = s.iter().position(|(n, _)| *n == name)?;
+                let i = s.iter().position(|(n, _, _)| *n == name)?;
                 Some(Ok(self.objs[o as usize].slots[i].clone()))
             }
             Kind::Array(items) => {
@@ -367,8 +370,8 @@ impl Rt {
                 let (i, ty) = s
                     .iter()
                     .enumerate()
-                    .find(|(_, (n, _))| *n == name)
-                    .map(|(i, (_, t))| (i, *t))?;
+                    .find(|(_, (n, _, _))| *n == name)
+                    .map(|(i, (_, t, _))| (i, *t))?;
                 Some(
                     self.coerce(v, ty)
                         .map(|v| self.objs[o as usize].slots[i] = v),
@@ -689,10 +692,15 @@ impl Rt {
         let lb = self.local_bounds(o);
         let d = self.disp_mut(o)?;
         let m = &mut d.matrix;
-        let (ax, ay) = (
-            f64::from(m.b).atan2(f64::from(m.a)),
-            (-f64::from(m.c)).atan2(f64::from(m.d)),
-        );
+        // As Ruffle's `cache_scale_rotation` + `set_scale_y`: rotation and
+        // skew apart, then `cos/sin(rotation + skew)`. Bit for bit this is
+        // not `atan2(-c, d)`: an unrotated `c` of 0 gives skew -0.0, and
+        // `0 + -0.0` is +0.0, so the new `c` is `-0.0 * scale`, -0.0.
+        let ax = f64::from(m.b).atan2(f64::from(m.a));
+        let skew = (-f64::from(m.c)).atan2(f64::from(m.d)) - ax;
+        let ay = ax + skew;
+        // A NaN scale builds the matrix as 0 (Ruffle, after Flash).
+        let x = if x.is_nan() { 0.0 } else { x };
         let sy = if name == "height" {
             let h = f64::from(lb.height()) / 20.0;
             if h == 0.0 { 0.0 } else { x / h }
