@@ -3048,7 +3048,8 @@ impl Gfx {
                 // at sizes that the monitor doesn't advertise.
                 if a[3] != 0 {
                     let fixed = self.fixed_display_sizes();
-                    let sizes = fixed.as_deref().unwrap_or(&[(1920, 1080)]);
+                    // A real monitor lists every standard mode up to its size, so the Video page can show the 1280x720 the settings file asks for.
+                    let sizes = fixed.as_deref().unwrap_or(&[(1280, 720), (1920, 1080)]);
                     let count = u32::try_from(sizes.len()).unwrap_or(1);
                     if a[4] != 0 {
                         let capacity: u32 = mem.read(a[3]);
