@@ -12,6 +12,24 @@
 //! The dump needs an i686-pc-windows-msvc build (the DLL is 32-bit); the
 //! `shapes` listing (the SWF's own edges, via the `swf` crate) runs anywhere.
 
+// A diagnostic FFI tool: casts between guest-sized integers and function
+// addresses are its whole job.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_ptr_alignment,
+    clippy::fn_to_numeric_cast,
+    clippy::fn_to_numeric_cast_any,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::manual_midpoint,
+    clippy::missing_errors_doc,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::doc_markdown,
+    function_casts_as_integer
+)]
+
 mod shapes;
 
 #[cfg(all(windows, target_arch = "x86"))]
