@@ -47,6 +47,7 @@ mod m5_battle;
 mod m5_main;
 mod m5_main3;
 mod m5_main4;
+mod m5_getters;
 mod m5_map;
 mod m5_menu;
 mod m5_movie;
@@ -214,6 +215,7 @@ pub fn hooks() -> Vec<Hook> {
     all.extend(m5_main4::hooks());
     all.extend(m5_pc_ui::hooks());
     all.extend(m5_menu::hooks());
+    all.extend(m5_getters::hooks());
     all.extend(m5_render::hooks());
     all.extend(m5_script::hooks());
     all.extend(m5_static_init_a::hooks());

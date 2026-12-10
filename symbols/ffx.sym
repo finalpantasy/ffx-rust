@@ -10875,7 +10875,14 @@
 0x006b6270 function GraphicFinalize_freeSingleton_006b6270 # cdecl(): 0x00cccae4's object (member +0x14); name ours; ported M5 wp5f (ffx_prender::wp5f)
 0x006b62a0 function GraphicFinalize_freeSingleton_006b62a0 # cdecl(): 0x00cccac8's object (member +4); name ours; ported M5 wp5f (ffx_prender::wp5f)
 0x006b62d0 function GraphicFinalize_freeObject_006b62d0 # cdecl(): the object at 0x00cccac0 deleted through vtable slot 0 (1), cleared; name ours; ported M5 wp5f (ffx_prender::wp5f)
+0x006b62f0 function DebugTweakUtil_GetInstance # cdecl() -> 0x00cccad0; mov eax,[g]; ret (6 bytes); name ours; ported M5 getters (ffx_prender::m5g_getters)
+0x006b6300 function DebugTextPanel_GetInstance # cdecl() -> 0x00cccae0; mov eax,[g]; ret (6 bytes); name ours; ported M5 getters (ffx_prender::m5g_getters)
+0x006b6310 function DebugTextTweakUtil_GetInstance # cdecl() -> 0x00cccad8; mov eax,[g]; ret (6 bytes); name ours; ported M5 getters (ffx_prender::m5g_getters)
+0x006b6320 function TweakUtil_GetInstance_006b6320 # cdecl() -> 0x00cccadc; mov eax,[g]; ret (6 bytes); name ours; ported M5 getters (ffx_prender::m5g_getters)
+0x006b6330 function CharacterSwitchTweakUtil_GetInstance # cdecl() -> 0x00cccac4; mov eax,[g]; ret (6 bytes); name ours; ported M5 getters (ffx_prender::m5g_getters)
 0x006b6340 function CharacterTextureAnimationTweakUtil_GetInstance # fh v3:bsim1.00 0x006b6480 CharacterTextureAnimationTweakUtil::GetInstance
+0x006b6350 function TweakUtil_GetInstance_006b6350 # cdecl() -> 0x00cccae4; mov eax,[g]; ret (6 bytes); name ours; ported M5 getters (ffx_prender::m5g_getters)
+0x006b6360 function TweakUtil_GetInstance_006b6360 # cdecl() -> 0x00cccac8; mov eax,[g]; ret (6 bytes); name ours; ported M5 getters (ffx_prender::m5g_getters)
 0x006b6370 function ViewerManager_GetInstance # fh v3:bsim1.00 0x006b64b0 ViewerManager::GetInstance
 0x006b6410 function SectionVector_allocate_006b6410 # SEH thiscall(this, n): operator_new(n*12), bad_alloc via import 0x00b0c2a0 when it fails; next to SectionVector_grow_006b6500 in the debug tweak code; M5 lane 1 sweep; name ours
 0x006b6500 function SectionVector_grow_006b6500 # thiscall(v; n) ret 4: when n > (cap - end) / 12, "vector<T> too long" past 0x15555555, else the reallocation 0x006b6410; name ours; ported M5 wp5f (ffx_prender::wp5f)

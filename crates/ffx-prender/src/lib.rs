@@ -261,6 +261,7 @@ pub mod m5r_n;
 pub mod m5r_o;
 pub mod m5r_p;
 pub mod m5r_q;
+pub mod m5g_getters;
 pub mod m5r_r;
 pub mod mesh;
 pub mod misc;
