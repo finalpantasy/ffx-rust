@@ -1035,3 +1035,22 @@ upload function in the slice), the draw's primitive words (pointers). Not
 drawn yet (the slice errors out): masks, blends, filters, gradient and
 solid fills, text. For `box`: those four plus the 45 vertex buffers and
 glyph shapes.
+
+### Milestone 1b, the eight other icon movies (2026-12-09)
+
+```text
+compare speed_4: 60 frames, 545 calls, 0 differences
+compare invincible, enemy_0, enemy_1, autobattle, autobattle_disable,
+        freecamera, time_stop: 60 frames, 544 calls, 0 differences each
+```
+
+Three compare-side adjustments, none in the draw path: handles are rebased
+per movie (one `ffx-iggydump` run counts them across every movie), the
+original's `SetAntialiasTexture` is recorded once per run (the first movie),
+and the stale stack words at `+0x70..+0x7f` of the render state are read as
+0 when the draw has no focal vector. `ui-draw-compare ... -` skips the
+`OnEnable` call (the `Nothing` movies). Remaining: `chocobo` stops at
+"shape 2: 3 style tables" (multi-fill shapes, strokes, morphs, then
+`FilterQuad`/`TextureDrawBuffer` passes and `FreeTexture`, which neither
+the sink nor the jsonl reader know); `openingscreen` draws its first bitmap
+at tick 4 where the original does at frame 5 (tick offset, not yet traced).

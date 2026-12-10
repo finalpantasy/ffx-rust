@@ -109,6 +109,12 @@ pub fn line(dir: &Path, v: &Value) -> Result<Option<String>> {
             let b = l[a..].find(']').context("]")? + a;
             // pointer words (+0x18, +0x1c, +0x28, +0x2c) reduce to null / not null
             let mut raw = raw;
+            // +0x70..+0x7f is the focal vector: with no focal the original leaves stale stack words there
+            if st["focal"].is_null() {
+                for w in raw.iter_mut().skip(28) {
+                    *w = "0".into();
+                }
+            }
             for i in [6usize, 7, 10, 11] {
                 raw[i] = u32::from(raw[i] != "0").to_string();
             }
@@ -134,4 +140,75 @@ pub fn file(dir: &Path, name: &str) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+/// The original's handles count up across every movie one `ffx-iggydump`
+/// run plays; the native side numbers from 1 per movie. Subtracts the
+/// first handle's offset from every `vb=N`, `tex=N` and `=tN`/`tN` in the
+/// lines (`MakeVertexBufferEnd`, `MakeTextureEnd`, draws), so a movie
+/// compares the same wherever it ran in the dump.
+#[must_use]
+pub fn rebase_handles(lines: &mut [Vec<String>]) -> u32 {
+    let first = |l: &str| -> Option<u32> {
+        let k = if l.starts_with("MakeVertexBufferEnd vb=") {
+            "vb="
+        } else if l.starts_with("MakeTextureEnd tex=") {
+            "tex="
+        } else {
+            return None;
+        };
+        let a = l.find(k)? + k.len();
+        l[a..].split(' ').next()?.parse().ok()
+    };
+    let Some(base) = lines.iter().flatten().find_map(|l| first(l)).map(|h| h - 1) else {
+        return 0;
+    };
+    for l in lines.iter_mut().flatten() {
+        *l = shift(l, base);
+    }
+    base
+}
+
+fn shift(l: &str, base: u32) -> String {
+    let b = l.as_bytes();
+    let mut o = String::with_capacity(l.len());
+    let mut i = 0;
+    while i < b.len() {
+        let key = ["vb=", "tex=t", "tex=", "=t"].iter().find(|k| l[i..].starts_with(**k));
+        if let Some(k) = key {
+            o.push_str(k);
+            i += k.len();
+            let s = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            match l[s..i].parse::<u32>() {
+                Ok(n) if i > s => o.push_str(&n.saturating_sub(base).to_string()),
+                _ => o.push_str(&l[s..i]),
+            }
+        } else {
+            let c = l[i..].chars().next().unwrap_or(' ');
+            o.push(c);
+            i += c.len_utf8();
+        }
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebase_subtracts_the_first_handle() {
+        let mut l = vec![vec![
+            "MakeVertexBufferEnd vb=3 fmt=5 v=1/2 i=3/4".to_owned(),
+            "MakeTextureEnd tex=4 w=1 h=1 fmt=0 flags=0".to_owned(),
+            "DrawIndexedTriangles n=1 fmt=0 nv=4 ni=6 tex=t4 words=[1,3] c28=[0]".to_owned(),
+        ]];
+        assert_eq!(rebase_handles(&mut l), 2);
+        assert_eq!(l[0][0], "MakeVertexBufferEnd vb=1 fmt=5 v=1/2 i=3/4");
+        assert_eq!(l[0][1], "MakeTextureEnd tex=2 w=1 h=1 fmt=0 flags=0");
+        assert!(l[0][2].contains("tex=t2 words=[1,3]"));
+    }
 }

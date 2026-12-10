@@ -2,7 +2,7 @@
 //! call stream with `ffx-iggydump`'s jsonl of the original.
 //!
 //! ```text
-//! FFX_GAME_DIR=... ui-draw-compare <iggydump out dir> <movie, e.g. speed_2> [<frames, 60>] [<call, default OnEnable>]
+//! FFX_GAME_DIR=... ui-draw-compare <iggydump out dir> <movie, e.g. speed_2> [<frames, 60>] [<call, default OnEnable; - for none>]
 //! ```
 
 use anyhow::Result;
@@ -19,7 +19,9 @@ fn main() -> Result<()> {
 
     let mut sink = RecordSink::new();
     let mut n = Native::new(&format!("{movie}.swf"), (1280, 720), &mut sink)?;
-    n.rt.call(&call, &[]);
+    if call != "-" {
+        n.rt.call(&call, &[]);
+    }
     let mut got: Vec<Vec<String>> = vec![std::mem::take(&mut sink.lines)];
     for _ in 0..frames {
         n.rt.tick();
@@ -33,11 +35,16 @@ fn main() -> Result<()> {
         .filter(|l| l.contains("\"SetAntialiasTexture\""))
         .map(|l| orig::line(&dir, &serde_json::from_str(l)?).map(Option::unwrap_or_default))
         .collect::<Result<_>>()?;
+    // one ffx-iggydump run records SetAntialiasTexture once (the first movie's setup): later movies reuse it
+    if setup.is_empty() {
+        got[0].retain(|l| !l.starts_with("SetAntialiasTexture"));
+    }
     let mut want = vec![setup];
     for k in 0..frames {
         want.push(orig::file(&dir, &format!("frame{k:03}.jsonl"))?);
     }
 
+    orig::rebase_handles(&mut want);
     let (mut calls, mut diffs) = (0usize, 0usize);
     for (k, (g, w)) in got.iter().zip(&want).enumerate() {
         calls += w.len();

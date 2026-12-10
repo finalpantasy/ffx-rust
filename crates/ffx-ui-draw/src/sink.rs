@@ -172,3 +172,62 @@ impl GdrawSink for RecordSink {
         self.lines.push(draw_line(d));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> RenderState {
+        RenderState {
+            id: 7,
+            flags: 3,
+            texgen_on: 1,
+            kind: 1,
+            wrap: 0,
+            filter: 0,
+            blend: 1,
+            blend5_ps: 0,
+            stencil_test: 0,
+            stencil_write: 0,
+            cx_add: None,
+            tex: 5,
+            c28: [1.0, 0.0, 0.0, 1.0],
+            matrix: [1.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+            cx_mul: [1.0; 4],
+            scissor: None,
+            texgen: [0.5, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0],
+            focal: None,
+        }
+    }
+
+    #[test]
+    fn state_words_pack_fields_and_pointer_flags() {
+        let w = state().words();
+        assert_eq!(w[0], 7);
+        assert_eq!(w[2], 1 | 1 << 8);
+        assert_eq!(w[3], 1);
+        assert_eq!(w[6], 0, "no colour add is a null pointer");
+        assert_eq!(w[7], 1, "a texture handle is a non-null pointer");
+        assert_eq!(w[12], 1.0f32.to_bits());
+        assert_eq!(w[20], 0.5f32.to_bits());
+    }
+
+    #[test]
+    fn fnv_known_values() {
+        assert_eq!(fnv(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn record_sink_numbers_handles_and_a_one_field_change_shows() {
+        let mut s = RecordSink::new();
+        let vb = s.make_vertex_buffer(5, &[1, 2, 3], &[4, 5]);
+        let tex = s.make_texture(64, 64, 0, 0);
+        assert_eq!((vb, tex), (1, 2));
+        assert!(s.lines[1].starts_with("MakeVertexBufferEnd vb=1 fmt=5 v="));
+        let a = Draw { n: 1, fmt: 0, nv: 4, ni: 6, state: state() };
+        let mut b = a.clone();
+        b.state.matrix[4] = 2.5;
+        assert_ne!(draw_line(&a), draw_line(&b));
+    }
+}
