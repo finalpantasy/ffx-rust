@@ -68,6 +68,8 @@ pub struct Native {
     shapes: HashMap<u16, Vec<shape::Shape>>,
     /// Bitmap character id -> (width, height).
     bitmaps: HashMap<u16, (u32, u32)>,
+    /// Bitmap character id -> level-0 texels, RGBA bytes (premultiplied).
+    texels: HashMap<u16, Vec<u8>>,
     /// Shape id -> its first bitmap fill's character.
     fill_bitmap: HashMap<u16, u16>,
     movie: (f32, f32),
@@ -82,13 +84,21 @@ impl Native {
     /// # Errors
     /// No such translated movie, or an unreadable SWF.
     pub fn new(name: &str, display: (u32, u32), sink: &mut impl GdrawSink) -> Result<Self> {
+        Self::with_bytes(name, &movie_bytes(name)?, display, sink)
+    }
+
+    /// [`Native::new`] over the movie bytes (the game handed them over).
+    ///
+    /// # Errors
+    /// As [`Native::new`].
+    pub fn with_bytes(name: &str, data: &[u8], display: (u32, u32), sink: &mut impl GdrawSink) -> Result<Self> {
         let def = ffx_ui_native::movie(name).with_context(|| format!("{name} is not translated"))?;
-        let data = movie_bytes(name)?;
         let buf = swf::decompress_swf(&data[..])?;
         let m = swf::parse_swf(&buf)?;
         let chars = swfshape::bitmap_types(&m.tags);
         let mut shapes = HashMap::new();
         let mut bitmaps = HashMap::new();
+        let mut texels = HashMap::new();
         let mut fill_bitmap = HashMap::new();
         #[allow(clippy::cast_precision_loss)]
         for t in &m.tags {
@@ -103,6 +113,9 @@ impl Native {
                 }
                 Tag::DefineBitsLossless(b) => {
                     bitmaps.insert(b.id, (u32::from(b.width), u32::from(b.height)));
+                    if let Some(t) = lossless_rgba(b) {
+                        texels.insert(b.id, t);
+                    }
                 }
                 _ => {}
             }
@@ -116,7 +129,7 @@ impl Native {
         sink.set_antialias_texture(&[0, 0xffff_ffff]);
         let mut rt = Rt::new(def);
         rt.tick();
-        Ok(Self { rt, shapes, bitmaps, fill_bitmap, movie, display, cache: HashMap::new() })
+        Ok(Self { rt, shapes, bitmaps, texels, fill_bitmap, movie, display, cache: HashMap::new() })
     }
 
     /// One frame's GDraw calls (`IggyPlayerDraw`), for the nodes now.
@@ -179,12 +192,14 @@ impl Native {
             let bm = *self.fill_bitmap.get(&n.id).context("only bitmap fills so far")?;
             let (bw, bh) = *self.bitmaps.get(&bm).context("bitmap size")?;
             let vb = sink.make_vertex_buffer(5, &v, &i);
-            let tex = sink.make_texture(bw, bh, 0, 0);
+            let tex = match self.texels.get(&bm) {
+                Some(t) => sink.make_texture_data(bw, bh, 0, 0, t),
+                None => sink.make_texture(bw, bh, 0, 0),
+            };
             #[allow(clippy::cast_possible_truncation)]
             self.cache.insert(key, Uploaded { vb, tex, nv: mesh.interior.len() as u32, ni: mesh.indices.len() as u32 });
         }
         let up = &self.cache[&key];
-        let _ = up.vb;
         let det = m.a * m.d - m.b * m.c;
         let bm = self.fill_bitmap[&n.id];
         let (bw, bh) = self.bitmaps[&bm];
@@ -193,6 +208,7 @@ impl Native {
         let cx = |k: usize| f32::from(n.color.mult[k]) / 256.0;
         sink.draw_indexed_triangles(&Draw {
             n: 1,
+            vb: up.vb,
             fmt: 0,
             nv: up.nv,
             ni: up.ni,
@@ -219,4 +235,22 @@ impl Native {
         });
         Ok(())
     }
+}
+
+impl Native {
+    /// The display size `IggyPlayerSetDisplaySize` set.
+    pub fn set_display(&mut self, display: (u32, u32)) {
+        self.display = display;
+    }
+}
+
+/// A 32-bit `DefineBitsLossless2` (premultiplied ARGB, zlib) as RGBA bytes.
+fn lossless_rgba(b: &swf::DefineBitsLossless<'_>) -> Option<Vec<u8>> {
+    if !matches!(b.format, swf::BitmapFormat::Rgb32) {
+        return None;
+    }
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&b.data).ok()?;
+    let n = usize::from(b.width) * usize::from(b.height) * 4;
+    let argb = raw.get(..n)?;
+    Some(argb.chunks_exact(4).flat_map(|p| [p[1], p[2], p[3], p[0]]).collect())
 }

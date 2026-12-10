@@ -67,7 +67,9 @@ dev-unicorn = ["dep:unicorn-engine", "ffx-fpu/unicorn"]
 hardstop-test = []
 # Iggy's players on Ruffle (ffx-swf); without it the players are null.
 # Ruffle draws with wgpu already, so the wgpu back end comes with it.
-swf = ["dep:ffx-swf", "gfx-wgpu"]
+swf = ["dep:ffx-swf", "gfx-wgpu", "ui-native"]
+# The native UI path (FFX_UI_NATIVE): ffx-ui-rt runs the movies, ffx-ui-draw draws them through GDraw.
+ui-native = ["dep:ffx-ui-draw", "dep:ffx-ui-rt", "dep:ffx-ui-native"]
 # The portable graphics back end (src/gfx/wgpu.rs; docs/host.md, "The
 # wgpu back end"): FFX_HOST_GFX=wgpu, the native platforms' default.
 gfx-wgpu = ["dep:wgpu", "dep:pollster", "dep:ffx-dxbc"]
@@ -93,6 +95,9 @@ ffx-state.workspace = true
 ffx-system.workspace = true
 # The Flash screens on Ruffle (src/iggy/swf.rs): heavy (wgpu), so a feature.
 ffx-swf = { workspace = true, optional = true }
+ffx-ui-draw = { path = "../ffx-ui-draw", optional = true }
+ffx-ui-rt = { path = "../ffx-ui-rt", optional = true }
+ffx-ui-native = { path = "../ffx-ui-native", optional = true }
 goblin.workspace = true
 # Steam's library, loaded at run time (src/platform/steam_api.rs)
 libloading = "0.8"

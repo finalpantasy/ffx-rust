@@ -72,6 +72,8 @@ impl RenderState {
 #[derive(Clone, Debug)]
 pub struct Draw {
     pub n: u32,
+    /// The vertex buffer the draw reads (0: vertices inline); the handle `make_vertex_buffer` gave.
+    pub vb: u32,
     pub fmt: u32,
     pub nv: u32,
     pub ni: u32,
@@ -93,6 +95,11 @@ pub trait GdrawSink {
     fn make_vertex_buffer(&mut self, fmt: u32, vertices: &[u8], indices: &[u8]) -> u32;
     /// `MakeTextureBegin/End`: the handle.
     fn make_texture(&mut self, w: u32, h: u32, fmt: u32, flags: u32) -> u32;
+    /// [`GdrawSink::make_texture`] with its level-0 texels (RGBA bytes, `w * h * 4`);
+    /// a sink that does not draw ignores them.
+    fn make_texture_data(&mut self, w: u32, h: u32, fmt: u32, flags: u32, _texels: &[u8]) -> u32 {
+        self.make_texture(w, h, fmt, flags)
+    }
     fn draw_indexed_triangles(&mut self, draw: &Draw);
 }
 

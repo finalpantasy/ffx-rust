@@ -77,6 +77,7 @@ pub fn line(dir: &Path, v: &Value) -> Result<Option<String>> {
             let sc = hex(rs, 16);
             let d = Draw {
                 n: u32::try_from(u(v, "n")?)?,
+                vb: 0,
                 fmt: u32::try_from(u(v, "fmt")?)?,
                 nv: u32::try_from(u(v, "nv")?)?,
                 ni: u32::try_from(u(v, "ni")?)?,

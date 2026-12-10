@@ -196,6 +196,8 @@ pub struct Iggy {
     pub calls: Mutex<std::collections::BTreeMap<String, u64>>,
     #[cfg(feature = "swf")]
     swf: swf::Slot,
+    /// The players that are not Ruffle's ([`ui`]).
+    ui: ui::Registry,
 }
 
 impl Iggy {
@@ -289,8 +291,11 @@ fn create_from_memory(e: &mut Exec, args: &Args) -> Ret {
     mem.write(p + PROPS + 4, height);
     mem.write(p + PROPS + 8, fps);
     mem.write(p + PROPS + 12, fps);
+    ui::maybe_native(e, p, &swf, (width, height));
     #[cfg(feature = "swf")]
-    swf::create(e, p, &swf, (width, height));
+    if !ui::is_native(e, p) {
+        swf::create(e, p, &swf, (width, height));
+    }
     let player = Player {
         swf,
         width,
@@ -315,6 +320,7 @@ fn destroy(e: &mut Exec, args: &Args) -> Ret {
     if let Ok(mut ps) = iggy(e).players.lock() {
         ps.remove(&p);
     }
+    iggy(e).ui.remove(p);
     #[cfg(feature = "swf")]
     swf::destroy(e, p);
     Ret::VOID
@@ -384,10 +390,7 @@ fn call_function(e: &mut Exec, args: &Args) -> Ret {
     let name = iggy(e).name(id).unwrap_or_default();
     let values = read_values(e, at, count);
     crate::log::note(&format!("iggy: {p:#x} {name}{values:?}"));
-    #[cfg(feature = "swf")]
-    swf::call(e, p, &name, values);
-    #[cfg(not(feature = "swf"))]
-    let _ = (p, values);
+    ui::with(e, p, |u, e| u.call(e, p, &name, values));
     Ret::eax(0)
 }
 
@@ -420,10 +423,8 @@ fn ready_to_tick(e: &mut Exec, args: &Args) -> Ret {
 
 /// `IggyPlayerGotoFrameRS(player, frame, stop)`.
 fn goto_frame(e: &mut Exec, args: &Args) -> Ret {
-    #[cfg(feature = "swf")]
-    swf::goto_frame(e, a(args, 0), a(args, 1), a(args, 2) != 0);
-    #[cfg(not(feature = "swf"))]
-    let _ = (e, args);
+    let (p, frame, stop) = (a(args, 0), a(args, 1), a(args, 2) != 0);
+    ui::with(e, p, |u, e| u.goto_frame(e, p, frame, stop));
     Ret::eax(0)
 }
 
@@ -441,8 +442,7 @@ fn tick(e: &mut Exec, args: &Args) -> Ret {
         })
     });
     if ticked {
-        #[cfg(feature = "swf")]
-        swf::tick(e, p);
+        ui::with(e, p, |u, e| u.tick(e, p));
     }
     Ret::VOID
 }
@@ -454,16 +454,13 @@ fn initialize_and_tick(e: &mut Exec, args: &Args) -> Ret {
     {
         pl.ticks += 1;
     }
-    #[cfg(feature = "swf")]
-    swf::tick(e, p);
+    ui::with(e, p, |u, e| u.tick(e, p));
     Ret::VOID
 }
 
 fn set_display_size(e: &mut Exec, args: &Args) -> Ret {
-    #[cfg(feature = "swf")]
-    swf::set_size(e, a(args, 0), (a(args, 1), a(args, 2)));
-    #[cfg(not(feature = "swf"))]
-    let _ = (e, args);
+    let (p, size) = (a(args, 0), (a(args, 1), a(args, 2)));
+    ui::with(e, p, |u, e| u.set_display_size(e, p, size));
     Ret::VOID
 }
 
@@ -481,11 +478,7 @@ fn draw(e: &mut Exec, args: &Args) -> Ret {
             crate::log::note(&format!("iggy: {p:#x} draw {}", pl.draws));
         }
     }
-    #[cfg(feature = "swf")]
-    {
-        let image = swf::draw(e, p);
-        composite(e, image.as_ref());
-    }
+    ui::with(e, p, |u, e| u.draw(e, p));
     Ret::VOID
 }
 
@@ -1135,6 +1128,7 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
 
 #[cfg(feature = "swf")]
 mod swf;
+pub mod ui;
 
 #[cfg(test)]
 mod tests {

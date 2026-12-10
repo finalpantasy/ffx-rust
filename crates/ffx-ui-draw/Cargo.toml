@@ -13,6 +13,7 @@ ffx-iggy-draw = { path = "../ffx-iggy-draw" }
 ffx-ui-native = { path = "../ffx-ui-native" }
 ffx-ui-rt = { path = "../ffx-ui-rt" }
 ffx-vbf = { path = "../ffx-vbf" }
+miniz_oxide.workspace = true
 serde_json.workspace = true
 swf = { git = "https://github.com/yutamago/ruffle", rev = "88ad6cf47337648eaac744fb38d87b066c50b27c" }
 
