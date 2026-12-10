@@ -21,6 +21,7 @@ pub mod mask;
 pub mod gradient;
 pub mod screen;
 pub mod shape;
+pub mod state;
 pub mod stroke;
 pub mod text;
 pub mod triangulate;

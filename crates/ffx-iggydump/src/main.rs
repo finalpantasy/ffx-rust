@@ -41,6 +41,8 @@ mod hooks;
 #[cfg(all(windows, target_arch = "x86"))]
 mod fillstyle;
 mod screen;
+#[cfg(all(windows, target_arch = "x86"))]
+mod state;
 mod text;
 
 fn main() -> anyhow::Result<()> {

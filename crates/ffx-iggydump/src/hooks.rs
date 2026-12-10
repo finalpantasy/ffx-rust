@@ -82,6 +82,7 @@ pub unsafe fn install(module: *mut c_void) {
         ),
     ];
     unsafe { crate::text::install(delta) };
+    unsafe { crate::state::install(delta) };
     let mut orig = ORIG.lock().unwrap();
     for (k, &(lo, hi, target, hook)) in targets.iter().enumerate() {
         orig[k] = target;
