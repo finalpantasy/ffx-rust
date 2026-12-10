@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 mod events;
 mod flash_array;
+mod flash_misc;
 mod lang;
 
 /// A translated method: `this`, the arguments (missing ones read as
@@ -645,6 +646,8 @@ pub struct ClassDef {
     pub name: &'static str,
     pub local: &'static str,
     pub super_name: &'static str,
+    /// Implemented (for an interface: extended) interfaces, local names.
+    pub interfaces: &'static [&'static str],
     pub dynamic: bool,
     /// (name, type local name, default), trait order.
     pub slots: &'static [Slot],
@@ -849,6 +852,11 @@ const BUILTIN_CLASSES: &[&str] = &[
     "Timer",
     "Rectangle",
     "Point",
+    "Math",
+    "ColorMatrixFilter",
+    "DropShadowFilter",
+    "GlowFilter",
+    "BlurFilter",
 ];
 const CLIP_METHODS: &[&str] = &[
     "addFrameScript",
@@ -1756,6 +1764,9 @@ impl Rt {
 
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn native_get(&mut self, o: u32, name: &str) -> Option<Value> {
+        if let Some(v) = self.misc_get(o, name) {
+            return Some(v);
+        }
         let this = Value::Object(ObjRef(o));
         if let Some(v) = self.event_get(o, name) {
             return Some(v);
@@ -1880,6 +1891,9 @@ impl Rt {
             ));
         };
         let o = r.0;
+        if let Some(res) = self.misc_set(o, name, &val) {
+            return res;
+        }
         if let Some(res) = self.lang_set(o, name, val.clone()) {
             return res;
         }
@@ -1999,6 +2013,21 @@ impl Rt {
             return Err(type_error(1006, "value is not a function."));
         };
         match &self.objs[r.0 as usize].kind {
+            // `T(x)`: the conversion call of a class (a cast for a movie class)
+            Kind::MovieClass(_) => {
+                let x = arg(args, 0);
+                if matches!(x, Value::Null | Value::Undefined) {
+                    return Ok(Value::Null);
+                }
+                if self.is_type(&x, f)? {
+                    Ok(x)
+                } else {
+                    Err(type_error(
+                        1034,
+                        "Type Coercion failed: cannot convert the value to the class.",
+                    ))
+                }
+            }
             Kind::Method { f, this } => {
                 let (f, this) = (*f, this.clone());
                 f(self, this, args)
@@ -2024,6 +2053,9 @@ impl Rt {
         let Value::Object(ObjRef(o)) = *this else {
             return Ok(Value::Undefined);
         };
+        if let Some(r) = self.misc_builtin(name, args) {
+            return r;
+        }
         if let Some(r) = self.event_builtin(name, o, args) {
             return r;
         }
@@ -2492,6 +2524,7 @@ mod tests {
             name: "Main",
             local: "Main",
             super_name: "MovieClip",
+            interfaces: &[],
             dynamic: true,
             slots: &[("box", "Shape", Lit::Type)],
             methods: &[("hello", hello), ("register", register)],

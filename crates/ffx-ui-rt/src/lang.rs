@@ -129,9 +129,12 @@ impl Rt {
                 Ok(self.new_array(args.to_vec()))
             }
             Kind::BuiltinClass("MovieClip" | "Sprite") => Ok(self.new_empty_clip()),
-            Kind::BuiltinClass(n) => self
-                .event_construct(n, args)
-                .unwrap_or_else(|| Err(AsError(format!("unsupported: new {n}")))),
+            Kind::BuiltinClass(n) => match self.misc_construct(n, args) {
+                Some(r) => r,
+                None => self
+                    .event_construct(n, args)
+                    .unwrap_or_else(|| Err(AsError(format!("unsupported: new {n}")))),
+            },
             _ => Err(type_error(
                 1007,
                 "Instantiation attempted on a non-constructor.",
@@ -267,7 +270,7 @@ impl Rt {
         Ok(match (v, class) {
             (Value::Object(r), Ok(c)) => self.objs[r.0 as usize]
                 .class
-                .is_some_and(|k| self.chain(k).contains(&c)),
+                .is_some_and(|k| self.chain(k).contains(&c) || self.implements(k, c)),
             (Value::Object(_), Err("Object")) => true,
             (Value::Object(r), Err("Class")) => {
                 matches!(
@@ -646,6 +649,7 @@ const GLOBAL_FNS: &[&str] = &[
     "getDefinitionByName",
     "getTimer",
     "isNaN",
+    "trace",
     "parseInt",
     "int",
     "uint",
@@ -692,6 +696,7 @@ impl Rt {
                     }
                     "scaleX" => Some(Value::Number(f64::from(m.a).hypot(f64::from(m.b)))),
                     "scaleY" => Some(Value::Number(f64::from(m.c).hypot(f64::from(m.d)))),
+                    "mouseX" | "mouseY" => Some(self.mouse_local(o, name)),
                     "numChildren" if is_clip => Some(Value::Int(
                         i32::try_from(self.clip(o).map_or(0, |c| c.children.len())).unwrap_or(0),
                     )),
@@ -757,6 +762,7 @@ impl Rt {
         let a0 = super::arg(args, 0);
         Some(match name {
             "isNaN" | "parseInt" => return self.global_extra(name, args),
+            "trace" => Ok(Value::Undefined),
             "getTimer" => Ok(Value::Int(self.clock_ms as i32)),
             "int" => self.to_int32(&a0).map(Value::Int),
             "uint" => self.coerce(a0, "uint"),

@@ -194,9 +194,13 @@ pub fn generate(name: &str, data: &[u8]) -> Result<Generated> {
             )?;
             methods += 2;
             let local = qname.rsplit('.').next().unwrap_or(&qname).to_owned();
+            let ifaces: String = inst.interfaces.iter().fold(String::new(), |mut a, i| {
+                let _ = write!(a, "{:?}, ", t.bare(*i));
+                a
+            });
             let _ = writeln!(
                 classes,
-                "    ClassDef {{ name: {qname:?}, local: {local:?}, super_name: {:?}, dynamic: {}, \
+                "    ClassDef {{ name: {qname:?}, local: {local:?}, super_name: {:?}, interfaces: &[{ifaces}], dynamic: {}, \
                  slots: &[{slots}], methods: &[{meths}], getters: &[{getters}], setters: &[{setters}], statics: &[{statics}], static_slots: &[{static_slots}], init: m{}, cinit: m{} }},",
                 t.bare(inst.super_name),
                 !inst.is_sealed,
@@ -774,6 +778,27 @@ enum Flow {
 }
 
 impl Translator<'_> {
+    /// A parameter default as a runtime `Value` expression.
+    fn default_expr(&self, v: &DefaultValue) -> String {
+        match self.default_lit(Some(v)).as_str() {
+            "Lit::Null" => "Value::Null".into(),
+            "Lit::Undefined" => "Value::Undefined".into(),
+            "Lit::Bool(true)" => "Value::Bool(true)".into(),
+            "Lit::Bool(false)" => "Value::Bool(false)".into(),
+            s => {
+                if let Some(x) = s.strip_prefix("Lit::Int(") {
+                    format!("Value::Int({}", x)
+                } else if let Some(x) = s.strip_prefix("Lit::Num(") {
+                    format!("Value::Number({}", x)
+                } else if let Some(x) = s.strip_prefix("Lit::Str(") {
+                    format!("Value::str({}", x)
+                } else {
+                    "Value::Undefined".into()
+                }
+            }
+        }
+    }
+
     /// A slot trait's default value (`vindex`/`vkind`) as an `ffx_ui_rt::Lit`
     /// expression. AS3 compilers put a constant initializer
     /// (`var _scale:Number = 0.555;`) here, not in the constructor.
@@ -1082,9 +1107,17 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
         let _ = writeln!(out, "let mut l0 = this;");
         let nparams = m.params.len();
         for (k, p) in m.params.iter().enumerate() {
+            // a missing argument takes the parameter's declared default
+            let given = match &p.default_value {
+                Some(dv) => format!(
+                    "(if args.len() > {k} {{ args[{k}].clone() }} else {{ {} }})",
+                    self.default_expr(dv)
+                ),
+                None => format!("arg(args, {k})"),
+            };
             let _ = writeln!(
                 out,
-                "let mut l{} = rt.coerce(arg(args, {k}), {:?})?;",
+                "let mut l{} = rt.coerce({given}, {:?})?;",
                 k + 1,
                 self.bare(p.kind)
             );
