@@ -985,11 +985,25 @@ fn message_box(e: &mut Exec, args: &Args, wide: bool) -> Ret {
     let mem = e.mem();
     let text = read_str(&mem, a(args, 1), wide);
     let caption = read_str(&mem, a(args, 2), wide);
+    let kind = a(args, 3);
     // a note too: under the harness the run ends at `quit`, without the
     // report that lists the messages
-    crate::log::note(&format!("message box {caption:?}: {text:?}"));
+    crate::log::note(&format!("message box {caption:?}: {text:?} (type {kind:#x})"));
     e.stats.messages.push(format!("{caption}: {text}"));
-    Ret::eax(1)
+    // a player's run shows it (the Alt+F4 quit question); a run nobody
+    // watches answers (`FFX_HOST_MESSAGEBOX_ANSWER=cancel` for Cancel)
+    let answer = crate::platform::get()
+        .game_message_box(a(args, 0), &text, &caption, kind)
+        .unwrap_or_else(|| {
+            let v = std::env::var("FFX_HOST_MESSAGEBOX_ANSWER").ok();
+            crate::display::scripted_answer(v.as_deref())
+        });
+    crate::log::note(&format!("message box {caption:?}: answered {answer}"));
+    Ret::eax(answer as u32)
+}
+
+fn message_box_a(e: &mut Exec, args: &Args) -> Ret {
+    message_box(e, args, false)
 }
 
 /// `OutputDebugStringW(text)`: a note (MSVCR110's `_wassert` writes a
@@ -1422,6 +1436,7 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
         crate::library::free_library,
     ),
     ("USER32.dll", "MessageBoxW", Conv::Stdcall, 4, message_box_w),
+    ("USER32.dll", "MessageBoxA", Conv::Stdcall, 4, message_box_a),
     ("USER32.dll", "LoadIconA", Conv::Stdcall, 2, new_handle),
     ("USER32.dll", "LoadCursorA", Conv::Stdcall, 2, new_handle),
     ("ole32.dll", "CoInitialize", Conv::Stdcall, 1, zero),

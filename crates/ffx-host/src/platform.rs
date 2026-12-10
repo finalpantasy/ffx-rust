@@ -454,6 +454,19 @@ pub trait Platform: Send + Sync {
     /// own; the game's `MessageBoxW` stays a note, as it is in a run of
     /// `FFX.exe` nobody watches). Returns when the player closed it.
     fn message_box(&self, title: &str, text: &str, warning: bool);
+    /// The game's own `MessageBoxA/W(window, ...)` (the Alt+F4 quit
+    /// question, [`crate::display`]): the button the player pressed
+    /// (`IDOK` 1, `IDCANCEL` 2), or `None` when this platform shows
+    /// nothing (the host then notes it and answers).
+    fn game_message_box(&self, _window: u32, _text: &str, _caption: &str, _kind: u32) -> Option<i32> {
+        None
+    }
+    /// `ChangeDisplaySettingsA(mode, flags)` for real: `dm` is the game's
+    /// `DEVMODEA` (`None`: null). The call's result, or `None` when this
+    /// platform leaves the display alone.
+    fn change_display_mode(&self, _dm: Option<&[u8]>, _flags: u32) -> Option<i32> {
+        None
+    }
 
     // ---- the process (any thread) ----------------------------------------
 

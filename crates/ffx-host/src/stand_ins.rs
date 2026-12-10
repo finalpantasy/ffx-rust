@@ -521,19 +521,28 @@ fn shell_execute_w(e: &mut Exec, args: &Args) -> Ret {
 /// The display mode is not changed (the harness's games run beside the
 /// user's desktop); "Full Screen Mode" is then a window of that size.
 fn change_display_settings_a(e: &mut Exec, args: &Args) -> Ret {
-    let mode = a(args, 0);
-    let what = if mode == 0 {
-        "the registry's mode".to_string()
-    } else {
+    let ptr = a(args, 0);
+    let flags = a(args, 1);
+    let bytes: Option<Vec<u8>> = (ptr != 0).then(|| {
         let mem = e.mem();
-        let (w, h): (u32, u32) = (mem.read(mode + 0x6c), mem.read(mode + 0x70));
-        format!("{w}x{h}")
-    };
-    crate::log::note(&format!(
-        "ChangeDisplaySettingsA({what}, {:#x}): not applied",
-        a(args, 1)
-    ));
-    Ret::eax(0)
+        (0..crate::display::DEVMODE_SIZE as u32)
+            .step_by(4)
+            .flat_map(|i| mem.read::<u32>(ptr + i).to_le_bytes())
+            .collect()
+    });
+    let req = crate::display::parse_mode(bytes.as_deref(), flags);
+    let real = crate::platform::get().change_display_mode(bytes.as_deref(), flags);
+    match real {
+        Some(r) => {
+            crate::log::note(&format!("{}: applied, result {r}", req.describe()));
+            crate::display::record(&req, r == 0);
+            Ret::eax(r as u32)
+        }
+        None => {
+            crate::log::note(&format!("{}: not applied", req.describe()));
+            Ret::eax(0)
+        }
+    }
 }
 
 /// `IggyGDrawSendWarning(iggy, format, ...)` (cdecl): `GDraw`'s warning

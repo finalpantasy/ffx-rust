@@ -73,6 +73,7 @@ pub mod overlay;
 mod pacing;
 pub mod perf;
 pub mod platform;
+pub mod display;
 pub mod player;
 pub mod playlog;
 pub mod ports;

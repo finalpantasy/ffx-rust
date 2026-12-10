@@ -749,6 +749,37 @@ impl Platform for WindowsPlatform {
         shell::message_box(title, text, warning);
     }
 
+    fn game_message_box(&self, window: u32, text: &str, caption: &str, kind: u32) -> Option<i32> {
+        if !crate::display::really_change(crate::player::is_run(), crate::harness::background()) {
+            return None;
+        }
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (t, c) = (wide(text), wide(caption));
+        // SAFETY: NUL-terminated strings and the game's window (or none).
+        Some(unsafe { wm::MessageBoxW(hwnd(window), t.as_ptr(), c.as_ptr(), kind) })
+    }
+
+    fn change_display_mode(&self, dm: Option<&[u8]>, flags: u32) -> Option<i32> {
+        if !crate::display::really_change(crate::player::is_run(), crate::harness::background()) {
+            return None;
+        }
+        // SAFETY: a zeroed plain structure, filled from the game's bytes.
+        let mut mode: windows_sys::Win32::Graphics::Gdi::DEVMODEA = unsafe { std::mem::zeroed() };
+        let p = dm.map(|b| {
+            let n = b.len().min(size_of_val(&mode));
+            // SAFETY: n bytes inside both.
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (&raw mut mode).cast::<u8>(), n) };
+            &raw const mode
+        });
+        // SAFETY: the display call with a valid mode or none.
+        Some(unsafe {
+            windows_sys::Win32::Graphics::Gdi::ChangeDisplaySettingsA(
+                p.unwrap_or(std::ptr::null()),
+                flags,
+            )
+        })
+    }
+
     fn end_process(&self, code: u32) -> ! {
         crate::hook_hits::flush();
         terminate(code);

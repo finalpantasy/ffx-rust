@@ -282,6 +282,14 @@ fn deliver_sent(e: &mut Exec) {
     }
     while let Some(m) = platform::get().take_sent() {
         if m[1] == WM_CLOSE {
+            // `restoreDisplay` (0x006270a0): the desktop's mode back when the
+            // game changed it
+            if crate::display::changed() {
+                let r = platform::get().change_display_mode(None, 0);
+                crate::log::note(&format!("WM_CLOSE: restoreDisplay -> {r:?}"));
+                crate::display::record(&crate::display::parse_mode(None, 0), true);
+            }
+            crate::log::note("WM_CLOSE: the window was closed (no question: the title-bar close button asks none in FFX.exe)");
             e.end(Stop::Milestone("the window was closed (WM_CLOSE)".into()));
             return;
         }
