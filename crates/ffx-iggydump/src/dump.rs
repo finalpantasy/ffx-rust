@@ -1174,6 +1174,7 @@ pub fn main(args: &[String]) -> Result<()> {
         }
         if std::env::var_os("IGGYDUMP_NO_HOOKS").is_none() {
             crate::hooks::install(m);
+            crate::fillstyle::install(m);
             crate::screen::install(m);
         }
         Api::load(m)?

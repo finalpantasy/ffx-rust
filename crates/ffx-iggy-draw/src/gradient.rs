@@ -60,6 +60,11 @@ pub fn solid(rgba: [u8; 4], end: [u8; 4], ratio: f32) -> FillState {
     }
 }
 
+/// Sign flip by `xorps` (LLVM would fold `-(x * y)` into `x * -y`, which changes the NaN sign).
+fn neg(x: f32) -> f32 {
+    std::hint::black_box(f32::from_bits(std::hint::black_box(x).to_bits() ^ 0x8000_0000))
+}
+
 /// The inverse gradient matrix as `0x100926e0` forms it from the start
 /// matrix (and the morph end matrix blended by `ratio` in `f32`).
 fn inverse(start: &Matrix, end: &Matrix, ratio: f32) -> (f32, f32, f32, f32, f32, f32) {
@@ -79,11 +84,11 @@ fn inverse(start: &Matrix, end: &Matrix, ratio: f32) -> (f32, f32, f32, f32, f32
     // `a b c d` here are the record's floats 0..3 (decompile order: [0],[1],[2],[3]).
     let det = 1.0 / (d * a - c * b);
     let ia = det * d;
-    let ib = -(det * b);
-    let ic = -(det * c);
+    let ib = neg(det * b);
+    let ic = neg(det * c);
     let id = det * a;
-    let jx = -(ia * tx) - ib * ty;
-    let jy = -(ic * tx) - id * ty;
+    let jx = neg(ia * tx) - ib * ty;
+    let jy = neg(ic * tx) - id * ty;
     (ia, ib, ic, id, jx, jy)
 }
 

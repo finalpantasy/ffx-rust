@@ -38,6 +38,8 @@ mod swfshape;
 mod dump;
 #[cfg(all(windows, target_arch = "x86"))]
 mod hooks;
+#[cfg(all(windows, target_arch = "x86"))]
+mod fillstyle;
 mod screen;
 mod text;
 
