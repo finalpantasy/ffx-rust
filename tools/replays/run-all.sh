@@ -132,7 +132,7 @@ mkdir -p "$traces"
 done
 # keep the newest KEEP_RUNS run folders (each is ~30 MB of screenshots)
 [[ -z "$compare_only" ]] && ls -1dt "$lin"/runs/*/ 2>/dev/null | tail -n +"$((${KEEP_RUNS:-20} + 1))" | while read -r d; do rm -rf "$d"; done
-replays=(field-walk battle-attack menu-browse boot battle-magic battle-overdrive event-besaid event-cliff menu-shop menu-grid menu-save)
+replays=(field-walk battle-attack menu-browse boot battle-magic battle-overdrive event-besaid event-cliff menu-shop menu-grid menu-save pause-menu)
 eye=(battle-overdrive event-cliff)
 # rp-events2 (docs/harness.md): the Thunder Plains agency and the Besaid arrival
 replays+=(event-agency event-arrival)

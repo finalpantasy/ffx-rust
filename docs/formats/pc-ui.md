@@ -589,7 +589,7 @@ on these screens.
 | Movie | Opened by | Offers / calls | Replays |
 |---|---|---|---|
 | `escmenu.swf` | `PhyreScene_initScene` | 38 (pages, items, keys, pop-ups) / 10 `EscMenu*`, `playEscSound`, `ExitAudioMenu` | iggy-menus (all pages), iggy-lang-kr/ch |
-| `pausemenu.swf` | `PhyreScene_initScene`; shown by `Pause_Update` (`showPause("pause"/"pausa")`) | `SetLanguage`, `showPause/1`, `hidePause` / `playEscSound` | created in every replay, shown by none (the pause: `TkMenuStart` -> `Pause_Request`; a replay for it is left open) |
+| `pausemenu.swf` | `PhyreScene_initScene`; shown by `Pause_Update` (`showPause("pause"/"pausa")`) | `SetLanguage`, `showPause/1`, `hidePause` / `playEscSound` | created in every replay, shown by `tools/replays/pause-menu.txt` (Start on the field: `Atel_CheckPause` -> `Pause_Enter`; `TkMenuStart` -> `Pause_Request` is the other way in) |
 | `saveload_jp.swf` (every language but kr, ch) | `SaveLoadMenu_open_00702a80` | 12 / `playEscSound` | menu-save, iggy-menus 11-12 |
 | `saveload_kr.swf`, `saveload_ch.swf` | the same, languages 9, 10 | the same | iggy-lang-kr, iggy-lang-ch |
 | `box.swf` (`BOX%s.swf`; the font) | `0x006e85f0` (TipSystem) | `OnPlay/2` / `Hide` | created everywhere; a tip played by iggy-hud |

@@ -1255,6 +1255,25 @@ dates are the files' times.
   fell within one second. Since 2026-10-27 the sandbox keeps the source
   files' times (`docs/formats/save.md`); menu-save was recorded again.
 
+`tools/replays/pause-menu.txt` (2026-12-10, main list) opens and closes
+the in-game pause (`pausemenu.swf`, "PAUSE" over the frozen field) four
+times from save slot 1 (`ffx_001`, the deck, as menu-browse), in
+lockstep: Start (`press start 4 20`; `Atel_CheckPause` `0x00873620` sets
+the request when only Start is newly pressed and the field has been free
+for 12 frames, `Pause_Enter` shows the screen) opens it, Start again
+closes it once the fade has reached 0x40, 16 frames after `Pause_Enter`.
+Each step waits for `g_PauseOn` (`0x01340828`: `waitfor` 1, then 0) and a
+fixed number of frames. Shots 1-4 are taken 30, 10 (mid fade-in), 60 and
+30 frames after `g_PauseOn` turns 1, shot 5 60 frames after the last
+close (the field running again). Traced: the pad word and `g_PauseOn`.
+Two original runs, 2026-12-10: the waits give the same frame spacing
+(the load puts the start 29 updates apart, as in other replays), the shots
+differ by 0, 0, 1 (one channel step), 0 and 0 pixels. The Rust host (an
+older stage exe, 2026-12-08) matches shot 5 exactly and shots 1-4 in all
+but about 2,850 pixels each: the "PAUSE" text's pixels (x 560..720,
+y 320..400, up to 51 per channel, same position and shape) and one
+column at x 1279. Not traced yet; the other shots are exact.
+
 ### Coverage replays
 
 The extra list (2026-10-26, m4-coverage2; `tools/replays/run-all.sh

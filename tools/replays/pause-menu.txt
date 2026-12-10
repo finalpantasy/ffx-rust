@@ -1,0 +1,47 @@
+# Pause menu: load save slot 1 (ffx_001, salvage ship deck) without the title
+# menu, then open and close the in-game pause (pausemenu.swf, "PAUSE" over the
+# frozen field) four times with Start (Atel_CheckPause sets the request,
+# Pause_Enter shows the screen, Start at fade 0x40 ends it: docs/formats/pc-ui.md,
+# "pausemenu.swf"). Shots while it is shown, at different points of its fade
+# (10, 30, 60 and 30 frames after g_PauseOn turns 1), and one after the last
+# close with the field running again. Ranges: the pad word (0x00ccb170) and
+# g_PauseOn (0x01340828). Shots go to $OUT\pause-menu-<n>.bmp.
+load direct 1 cdsp0000 lockstep
+lockstep on
+pin
+wait 120
+trace 0x00ccb170:8 0x01340828:4
+# 1: open, shot 30 frames after the pause is on, close
+press start 4 20
+waitfor 0x01340828:4 01000000 ffffffff 300
+wait 30
+shot $OUT\pause-menu-1.bmp
+press start 4 20
+waitfor 0x01340828:4 00000000 ffffffff 300
+wait 40
+# 2: shot during the fade-in
+press start 4 20
+waitfor 0x01340828:4 01000000 ffffffff 300
+wait 10
+shot $OUT\pause-menu-2.bmp
+wait 30
+press start 4 20
+waitfor 0x01340828:4 00000000 ffffffff 300
+wait 40
+# 3: long pause
+press start 4 20
+waitfor 0x01340828:4 01000000 ffffffff 300
+wait 60
+shot $OUT\pause-menu-3.bmp
+press start 4 20
+waitfor 0x01340828:4 00000000 ffffffff 300
+wait 40
+# 4: fourth open, then close and shot the running field
+press start 4 20
+waitfor 0x01340828:4 01000000 ffffffff 300
+wait 30
+shot $OUT\pause-menu-4.bmp
+press start 4 20
+waitfor 0x01340828:4 00000000 ffffffff 300
+wait 60
+shot $OUT\pause-menu-5.bmp
