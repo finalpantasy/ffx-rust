@@ -1268,11 +1268,18 @@ fixed number of frames. Shots 1-4 are taken 30, 10 (mid fade-in), 60 and
 close (the field running again). Traced: the pad word and `g_PauseOn`.
 Two original runs, 2026-12-10: the waits give the same frame spacing
 (the load puts the start 29 updates apart, as in other replays), the shots
-differ by 0, 0, 1 (one channel step), 0 and 0 pixels. The Rust host (an
-older stage exe, 2026-12-08) matches shot 5 exactly and shots 1-4 in all
-but about 2,850 pixels each: the "PAUSE" text's pixels (x 560..720,
-y 320..400, up to 51 per channel, same position and shape) and one
-column at x 1279. Not traced yet; the other shots are exact.
+differ by 0, 0, 1 (one channel step), 0 and 0 pixels. The Rust host (main
+at c2927cdce, `--features swf`) matches shot 5 exactly and shots 1-4 in
+2,824, 2,868, 2,857 and 2,836 pixels (an older stage exe gave the same):
+the "PAUSE" text (x 579..720, y 320..400, up to 51 per channel, same
+position and shape) and the column x 1279 (309 rows, 1 to 3 levels).
+Cause, both: the pause movie's rasterizer, not the host's present path.
+The dim over the scene scales the green channel of the column sums by
+0.664 at x 1276..1278 in both runs, and by 0.670 at x 1279 in the original
+against 0.664 in Rust: the original covers the last column about 98%,
+Ruffle fully. The glyph edges differ the same way (coverage 42 against 28,
+179 against 200 on one row): Ruffle's anti-aliasing against Iggy's, which
+the native UI replaces. Nothing in `exec.rs` or the present path moves.
 
 ### Coverage replays
 
