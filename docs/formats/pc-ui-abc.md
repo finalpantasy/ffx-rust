@@ -1006,3 +1006,32 @@ needs glyph shapes (3), and the host does not depend on `ffx-ui-native` yet
 (5). The smallest worthwhile first slice is a `RecordSink` + compare of a
 code-less icon (`speed_2`: one bitmap draw), then `box`; the host hookup
 comes after the compare passes at 0 differences.
+
+### Milestone 1b, first slice: `speed_2` drawn natively into a recording sink (2026-12-09)
+
+`crates/ffx-ui-draw`: `Native` (Rt from `ffx-ui-native`, shapes and bitmap
+sizes read from the SWF at runtime with the `swf` crate, so no change to
+`ffx-ui-abc`'s tables), `GdrawSink` (the calls this slice makes; the other
+slots follow with the movies that need them), `RecordSink` (canonical text
+per call), `orig` (reads `ffx-iggydump`'s jsonl into the same text) and
+`ui-draw-compare`. `swfshape.rs` is a copy of `ffx-iggydump`'s (a binary
+crate: move it into a library when that agent is done).
+
+```text
+IGGYDUMP_MOVIES=speed_2 ffx-iggydump <dir> 60        # i686, the original's stream
+FFX_GAME_DIR=... ui-draw-compare <dir> speed_2 60
+compare speed_2: 60 frames, 545 calls, 0 differences
+```
+
+Compared per call, in order: `SetAntialiasTexture`, `GetInfo`,
+`SetViewSizeAndWorldScale`, `RenderingBegin/End`, `RenderTileBegin/End`,
+`MakeVertexBufferBegin/End` (format, sizes, FNV of the vertex and index
+bytes against `vbN.vtx/.idx`), `MakeTextureBegin/End` (size, format, flags),
+`DrawIndexedTriangles` (counts, the 32 render-state words with pointer words
+as null/not null, the inverse 2x2 and the matrix as `f32` bits, texture
+handle). A one-field change in a copy of one frame's record makes it report
+1 difference. Not compared yet: texture texels (the 64x64 RGBA upload, no
+upload function in the slice), the draw's primitive words (pointers). Not
+drawn yet (the slice errors out): masks, blends, filters, gradient and
+solid fills, text. For `box`: those four plus the 45 vertex buffers and
+glyph shapes.
