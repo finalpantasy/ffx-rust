@@ -16,6 +16,7 @@
 pub mod batch;
 pub mod fixes;
 pub mod frame;
+pub mod render_scale;
 pub mod route;
 pub mod snapshot;
 pub mod voice;

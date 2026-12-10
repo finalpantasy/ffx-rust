@@ -1,0 +1,14 @@
+# Improvements beyond the original game. Every setting is off by default:
+# with all of them off the picture is the original's. ffx-rust reads the
+# file at the start of a game (docs/graphics-options.md).
+
+# @label Graphics
+[improve]
+# Draws the game's scene at this percent of the window size in each
+# direction (200 = four times the pixels) and scales it to the window.
+# 100 is off, the original's size.
+# @label Render scale (percent)
+# @range 25 400
+# @step 25
+# @restart
+render_scale = 100

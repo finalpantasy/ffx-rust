@@ -1,0 +1,6 @@
+id = "ffx-rust.improvements"
+name = "Improvements"
+version = "1.0.0"
+description = "Options that go beyond the original game. Every one is off until you turn it on. Changes apply from your next game."
+api = 1
+enabled = true

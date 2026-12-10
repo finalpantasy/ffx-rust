@@ -709,6 +709,23 @@ pub mod bridge {
     /// `ftol(w * factor * divisor)`. `eax`: that `ftol`.
     #[allow(clippy::cast_precision_loss)] // fild then fstp m32: the same rounding
     pub fn scene_set_resolution_scale(h: &mut impl Host, this: u32) -> u32 {
+        let r = scene_set_resolution_scale_base(h, this);
+        let pct = ffx_bridge::render_scale::pct();
+        if pct == 100 {
+            return r;
+        }
+        // the internal resolution option (docs/graphics-options.md): both
+        // targets are `pct` percent of what the original sized
+        let w = ffx_bridge::render_scale::scaled(h.read(this + 0x1_0dd0), pct);
+        let ht = ffx_bridge::render_scale::scaled(h.read(this + 0x1_0dd4), pct);
+        h.write(this + 0x1_0dd0, w);
+        h.write(this + 0x1_0dd4, ht);
+        ht
+    }
+
+    /// The original's body (the option off).
+    #[allow(clippy::cast_precision_loss)]
+    fn scene_set_resolution_scale_base(h: &mut impl Host, this: u32) -> u32 {
         let app = h.call_sym(GET_APPLICATION, Conv::Cdecl, &[]);
         let width: u32 = h.read(app.wrapping_add(0x26c));
         h.write(this + 0x1_0dd0, width);

@@ -55,6 +55,7 @@ pub mod files;
 pub mod fixes;
 pub mod gfx;
 pub mod graphics_api;
+pub mod gfx_options;
 pub mod hardstop;
 pub mod harness;
 pub mod hitch;

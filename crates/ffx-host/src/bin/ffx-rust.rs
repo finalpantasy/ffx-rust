@@ -317,6 +317,9 @@ fn run() -> ExitCode {
     // the graphics API (docs/host.md): GameSetting.ini in a player's run,
     // FFX_HOST_GFX and FFX_HOST_WGPU_BACKEND in any
     ffx_host::graphics_api::load(settings.as_deref(), player_run, &mut opts.gfx.backend);
+    // the graphics options (docs/graphics-options.md): GameSetting.ini in a
+    // player's run, FFX_RENDER_SCALE in any; unset is the original
+    ffx_host::gfx_options::load(settings.as_deref(), player_run);
     // restored content (docs/restored-content.md): off unless the player
     // turned it on (or FFX_RESTORED names it)
     ffx_host::restored::load(&mod_roots, settings.as_deref(), player_run);
