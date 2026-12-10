@@ -922,6 +922,47 @@ captured as a call log (`frameNNN.jsonl`) but has no port to compare with:
 - `FilterQuad` (blur, glow, drop shadow, color matrix filters): 464 per
   box run, 559 chocobo, 1836 escmenu, 7440 saveload_jp. The quad rects and
   render state are logged; the filter pass geometry is not ported.
+  How Iggy drives it (from the disassembly; the port is not done):
+  - The display-list interpreter in the big draw function (`0x10019353`,
+    opcode byte at node `+0`, jump table `0x10019b40`, seven entries) turns
+    a node into one GDraw render-state struct (built on the stack by
+    `0x1007e100`, 0x80+ bytes) and calls `0x1003cd90`. Op 0 = bitmap quad
+    (`0x1007e9d0`), ops 1 and 3 = `0x1007eb20`, ops 2 and 6 = `0x1007ee30`,
+    op 4 = plain quad, op 5 = color matrix inline (`0x10019726`: state byte
+    `+0xc` = 4, `+0xe` = 1, 20 floats copied from the node's matrix).
+  - State bytes: `+0xc` = 4 marks a filter pass; `+0xe` is the filter kind:
+    1 color matrix, 2 two-color (`0x1007ee30`: two premultiplied RGBA
+    colors at `+0x88`/`+0xa8`... , strength `+0xa0`), 3 single-color shadow
+    or glow (`0x1007eb20`: color premultiplied by its alpha, alpha at
+    `+0x94`, offset `dx = dist * cos(angle) * player[0x19e4]` and
+    `dy = dist * sin(angle) * player[0x19e8]` at `+0x98`/`+0x9c`, strength
+    `+0xa0`). `+0xf` packs the flags (inner, knockout, hide-object, ...) with
+    `add al, al` shifts. `+0x1c`, `+0x20` hold the source render targets.
+  - `0x1003cd90(player, state, float rect[4])` floors and ceils the rect
+    and calls slot 7. `0x1007e9d0` first runs the blur passes
+    (`0x1007e8c0`, scaled by `player[0x19e4]`, `player[0x19e8]`) and returns
+    the blurred target; the shadow function offsets the output rect by
+    (dx, dy) in all four floats, then frees the intermediate targets
+    (`0x1003cfa0`). The rect growth rule is therefore blur size (from
+    `0x1007e9d0`) plus the offset; the exact growth and the pad
+    (`0x100735e0`, `0x10073710`) are not read yet.
+  - Per filtered object (box, 4 quads a frame, each state 290 times in 300
+    frames): `TextureDrawBufferBegin`, draws, `TextureDrawBufferEnd`,
+    FilterQuad(s), `FreeTexture`.
+  Filter stage (`filter_stage` in `ffx-iggydump`, port `ffx_iggy_draw::filter`),
+  300 frames, tally per state class (mode `+0xc`, kind `+0xe`) and `filter-color`
+  (kind 2/3 passes: both premultiplied colors recovered from the logged floats
+  and rebuilt by `premultiply` bit for bit, flags byte under 16):
+  box 290 each of mode5/kind0, mode4/kind0, mode4/kind3 (color 290/290), mode1/kind0;
+  escmenu 1900 mode5, 514 each mode4/kind0, mode4/kind3 (color 514/514), mode1;
+  saveload_jp 4800 mode5, 4800 mode1, 4200 mode4/kind0, 4200 mode4/kind3
+  (color 4200/4200), 600 mode4/kind1 (color matrix, matrix floats not yet compared).
+  PlaceObject3 filter lists (`ffx-iggydump filters <movie>`): box Glow 1; escmenu
+  DropShadow 12, Glow 29; saveload_jp DropShadow 10, Glow 7; pausemenu none;
+  chocobo Blur 5 (no state seen at 300 frames of its idle script). Not ported: the
+  rect growth and the blur-size/pass inputs (only the colors, offset formula and
+  flag packing are), and the 7440 in the line above counts a different run (this
+  run sees 4200 + 4800 + 4800 + 600 + 4200 calls over the classes).
 - Draw arguments of buffered draws (`DrawIndexedTriangles` with a vertex
   buffer: `prim`, voff/ioff, state words): the buffer contents are compared
   (`buffer`), the per-draw selection of ranges and render state is not.

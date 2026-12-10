@@ -30,6 +30,7 @@
     function_casts_as_integer
 )]
 
+mod filters;
 mod shapes;
 #[cfg(all(windows, target_arch = "x86"))]
 mod swfshape;
@@ -47,6 +48,9 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("shapes") {
         return shapes::main(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("filters") {
+        return filters::main(&args[1..]);
     }
     #[cfg(all(windows, target_arch = "x86"))]
     {

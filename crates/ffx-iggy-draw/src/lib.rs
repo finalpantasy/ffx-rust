@@ -15,6 +15,7 @@
 // `(a + b) * 0.5` is the original's f32 order; `midpoint` may round differently.
 #![allow(clippy::manual_midpoint)]
 
+pub mod filter;
 pub mod flatten;
 pub mod mask;
 

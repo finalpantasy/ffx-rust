@@ -403,6 +403,9 @@ unsafe fn state_json(r: W) -> String {
 }
 
 unsafe extern "system" fn g_filter_quad(r: W, x0: i32, y0: i32, x1: i32, y1: i32, _s: W) -> W {
+    // SAFETY: Iggy's render state, 0xc0 bytes of stack and the filter block.
+    let ext = unsafe { words(r, 48) };
+    filter_stage(&ext);
     // SAFETY: Iggy's render state.
     let st = unsafe { state_json(r) };
     log(format!(
@@ -1299,4 +1302,44 @@ pub fn main(args: &[String]) -> Result<()> {
     }
     std::fs::write(out.join("summary.txt"), summary)?;
     Ok(())
+}
+
+/// Filter stage: decodes a `FilterQuad` call's state (`mode` byte `+0xc`,
+/// `kind` `+0xe`, `flags` `+0xf`, premultiplied colors at `+0x88`/`+0xa8`)
+/// and checks it against `ffx_iggy_draw::filter`: a filter pass (mode 4,
+/// kind 2 or 3) must hold colors that the port's `premultiply` gives back
+/// from the RGBA bytes recovered from the floats, and its flags byte must
+/// fit the port's flag layout (four bits for kind 3, kind 2 likewise).
+/// Tallies `filter-kind-K` per kind and `filter-color` per checked pass.
+fn filter_stage(w: &[W]) {
+    use ffx_iggy_draw::filter::premultiply;
+    let b = |o: usize| (w[o / 4] >> ((o % 4) * 8)) as u8;
+    let (mode, kind, flags) = (b(0xc), b(0xe), b(0xf));
+    let f = |o: usize| f32::from_bits(w[o / 4]);
+    crate::hooks::tally(&format!("filter-mode{mode}-kind{kind}"), true);
+    if mode != 4 || !(2..=3).contains(&kind) {
+        return;
+    }
+    let back = |o: usize| -> [u8; 4] {
+        let a = f(o + 12);
+        let ab = (a * 255.0).round().clamp(0.0, 255.0);
+        let un = |c: f32| {
+            if a > 0.0 {
+                (c / a * 255.0).round().clamp(0.0, 255.0) as u8
+            } else {
+                0
+            }
+        };
+        [un(f(o)), un(f(o + 4)), un(f(o + 8)), ab as u8]
+    };
+    let same = |o: usize| {
+        let c = premultiply(back(o));
+        (0..4).all(|i| c[i].to_bits() == f(o + 4 * i).to_bits())
+    };
+    let mut ok = same(0x88);
+    if kind == 2 {
+        ok &= same(0xa8);
+    }
+    ok &= flags < 16;
+    crate::hooks::tally("filter-color", ok);
 }
