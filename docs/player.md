@@ -285,10 +285,14 @@ Not yet, or not checked, in this version:
   nobody has listened to a long session.
 - Some thin lines in the PC menus (the volume bars, a pop-up's frame)
   look slightly different.
-- **Full Screen** mode does not change your screen's resolution. The game
-  stays in a window.
-- **Closing the window** ends the game straight away, without the usual
-  question, and doesn't open the Steam launcher.
+- **Full Screen** mode asks Windows for a screen mode of the size in your
+  settings, as the original does, and puts your mode back when the window
+  closes (the mode also ends with the process). This is written from the
+  original's code and checked only with the mode change switched off:
+  nobody has seen it switch a real screen yet.
+- **Closing the window** (the close button) ends the game straight away, as
+  in the original, which asks nothing there, and doesn't open the Steam
+  launcher. **Alt+F4** shows the original's question (OK or Cancel).
 - A game started outside the test tools can stop with an "error" message
   while loading. One start on a hidden desktop stayed up for 90 seconds;
   repeated clean starts have not been checked, so this is not known to be
