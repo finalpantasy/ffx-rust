@@ -583,7 +583,43 @@ source, destination; D3D11 blend ids; made by `0x00a35670` with write mask
 | 3 | 1, ONE, ONE | add (chocobo's glow, openingscreen) |
 | 4, 5 | 0, ONE, ZERO | filter and the special mode (blend 5 handled apart) |
 
-MASKS_PLACEHOLDER
+**Masks (`ffx_iggy_draw::mask`).** FFX.exe leaves GDraw slots 28 and 29
+(`DrawMaskBegin`, `DrawMaskEnd`; Iggy's `iggy_start_masking` `0x1003d390` and
+`iggy_end_masking` `0x1003d490`) null, and Iggy tests the slot before calling,
+so a mask sends no GDraw call of its own. It is stencil state in ordinary
+draws plus `ClearStencilBits` (slot 5). Iggy keeps 8 slots (player `+0x1cf4`,
+one `i16` each: >= 0 in use, -1 free, -2 freed but its stencil bit not yet
+cleared) and a byte block per clip level (player `+0x1a14 + level * 0x1c`):
+`+4` slots in use, `+5` test mask, `+6` write mask, `+7` bits freed since the
+last clear. `0x1007e100` copies `+5` and `+6` into render state `+0x10` and
+`+0x11`.
+
+| Step | Function | Effect |
+|---|---|---|
+| alloc | `0x10016690` | first -1 slot, else the last -2 slot after a clear; `+6` and `+4` get the bit; none left: error 0x6a, "Too many masks are nested" |
+| draw the mask | traversal `0x10017570` | draws with test `+5` (the parent masks), write `+6`, flags 0 (no depth, no pixel shader) |
+| finish | `0x100167a0` | `+6` loses the bit, `+5` gains it: later content draws with test = the finished masks, flags 3 |
+| free | `0x10016750` | slot = -2, `+7` gains the bit, `+5` and `+4` lose it |
+| clear | `0x1007e300` | `ClearStencilBits(+7)`, every -2 slot becomes -1; only `0x10016690` calls it, when no -1 slot is left |
+| new level | `0x1007e370` | copies `+0`, `+4`, `+7` from the level below; `+5` and `+6` start 0 |
+
+A freed slot is not reused until a clear, so bits climb 1, 2, 4, ... 0x80 in
+a frame and the ninth mask clears the freed bits (saveload: a freed-and-
+reallocated slot shows as a write draw, `ClearStencilBits(0xfe)`, the same
+write draw again). Slots reset to -1 each frame. Frees are not visible to
+GDraw; the port places them after the last draw that tests the bit.
+
+**Mask stage** (`ffx-iggydump`, `mask-alloc`, `mask-clear`, `mask-test`
+per frame, `ffx_iggy_draw::mask::replay`): the captured stream of draw
+`(test, write)` bytes and `ClearStencilBits` is replayed through the model.
+`mask-alloc`: the write bit of each new mask is the slot the model picks;
+`mask-clear`: a clear is sent exactly where the model sends it, with its
+bits; `mask-test`: a draw's test mask holds only finished, live masks.
+Movies with masks (120 frames): box, box_kr, box_ch (116 write draws each),
+pausemenu (140), escmenu (see the tally below), saveload_jp, _kr, _ch
+(`ClearStencilBits` 60 each); the icon, speed, enemy, chocobo and opening
+movies have none.
+Tallies (120 frames, `mask-alloc`, `mask-test`): box, box_kr, box_ch 116/116 and 2774/2774; escmenu 140/140 and 2280/2280. Saveload (`ClearStencilBits` 60 per run): the model now frees the cleared bits at the clear (unit test `ninth_mask_clears_the_freed_bits` passes); the live capture with that change has not run yet (before it: alloc 720/780, clear 0/120).
 
 **Draw kinds by movie** (`st` tuples, counts over the run): box has solid
 fills (blend 1, some scissored, some stencilled), one linear-gradient fill
