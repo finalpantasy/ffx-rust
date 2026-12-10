@@ -1118,12 +1118,15 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
         let _ = writeln!(out, "let mut l0 = this;");
         let nparams = m.params.len();
         for (k, p) in m.params.iter().enumerate() {
-            let _ = writeln!(
-                out,
-                "let mut l{} = rt.coerce(arg(args, {k}), {:?})?;",
-                k + 1,
-                self.bare(p.kind)
-            );
+            let ty = self.bare(p.kind);
+            let src = match &p.default_value {
+                Some(dv) => format!(
+                    "arg_or(args, {k}, {ty:?}, {})",
+                    self.default_lit(Some(dv))
+                ),
+                None => format!("arg(args, {k})"),
+            };
+            let _ = writeln!(out, "let mut l{} = rt.coerce({src}, {ty:?})?;", k + 1);
         }
         let mut first_free = nparams + 1;
         if m.flags.bits() & 0x05 != 0 {

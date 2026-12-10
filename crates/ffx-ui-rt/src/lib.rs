@@ -2580,3 +2580,10 @@ mod tests {
         assert!(rt.call("Nope", &[]).is_none());
     }
 }
+
+/// An optional parameter: the argument, or the declared default when the
+/// caller passed fewer arguments (generated code).
+#[must_use]
+pub fn arg_or(args: &[Value], i: usize, ty: &str, lit: Lit) -> Value {
+    args.get(i).cloned().unwrap_or_else(|| slot_init(ty, lit))
+}

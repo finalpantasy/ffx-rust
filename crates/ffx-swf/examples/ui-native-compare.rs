@@ -513,6 +513,9 @@ fn run(gpu: &Gpu, font: Option<&GameFont>, swf: &[u8], name: &str, steps: &[Step
         p.step(*s)?;
     }
     p.out.errors = std::mem::take(&mut p.rt.errors);
+    for s in p.rt.err_stacks.iter().rev().take(6) {
+        eprintln!("stack: {s}");
+    }
     for s in std::mem::take(&mut p.rt.err_stacks) {
         p.out.errors.push(format!("stack: {s}"));
     }
