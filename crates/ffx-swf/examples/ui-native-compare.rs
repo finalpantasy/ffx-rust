@@ -407,7 +407,8 @@ impl Pair<'_> {
             self.out.diffs.push(format!("{f}: native {r:?}"));
         }
         if self.st.call_values(f, rargs) == RValue::Null {
-            bail!("{}: Ruffle has no {f}", self.name);
+            // Ruffle's call failed (not registered, or it threw): recorded, the run goes on
+            self.out.diffs.push(format!("{f}: Ruffle returned null (not registered or threw)"));
         }
         self.check(f);
         Ok(())

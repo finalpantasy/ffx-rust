@@ -467,6 +467,10 @@ impl Rt {
                     .map(|()| Value::Object(ObjRef(o))),
             );
         }
+        if class == "ColorMatrixFilter" {
+            let m = super::arg(args, 0);
+            return Some(Ok(self.new_color_matrix(&m)));
+        }
         if matches!(class, "Rectangle" | "Point") {
             // flash.geom value objects: their fields as dynamic properties
             let names: &[&str] = if class == "Point" {

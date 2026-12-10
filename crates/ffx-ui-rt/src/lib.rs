@@ -848,6 +848,7 @@ const BUILTIN_CLASSES: &[&str] = &[
     "Timer",
     "Rectangle",
     "Point",
+    "ColorMatrixFilter",
 ];
 const CLIP_METHODS: &[&str] = &[
     "addFrameScript",
@@ -887,6 +888,7 @@ pub struct Rt {
     pub err_stacks: Vec<String>,
     trace: Vec<&'static str>,
     trace_failing: bool,
+    trace_last: usize,
     /// `getTimer`: the sum of the tick times (the Ruffle fork's deterministic clock).
     clock_ms: f64,
     /// Scripts whose initializer has started.
@@ -916,6 +918,7 @@ impl Rt {
             err_stacks: Vec::new(),
             trace: Vec::new(),
             trace_failing: false,
+            trace_last: 0,
             clock_ms: 0.0,
             scripts_run: vec![false; movie.scripts.len()],
             closure_scope: Vec::new(),

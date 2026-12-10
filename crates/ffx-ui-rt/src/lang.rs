@@ -6,7 +6,7 @@
 #![allow(clippy::match_same_arms, clippy::unnecessary_wraps)]
 
 use super::{
-    AsError, AsResult, BUILTIN_CLASSES, Kind, MethodFn, ObjRef, Rt, Slot, Value, number_to_string,
+    AsError, AsResult, BUILTIN_CLASSES, Filter, Kind, MethodFn, ObjRef, Rt, Slot, Value, number_to_string,
     reference_error, set_dynamic, type_error,
 };
 
@@ -355,7 +355,10 @@ impl Rt {
                 if let Ok(i) = name.parse::<usize>() {
                     return Some(Ok(items.get(i).cloned().unwrap_or_default()));
                 }
-                let n = *["push", "pop", "join", "indexOf"]
+                let n = *[
+                    "push", "pop", "join", "indexOf", "concat", "slice", "splice", "shift", "unshift",
+                    "reverse",
+                ]
                     .iter()
                     .find(|k| **k == name)?;
                 Some(Ok(self.obj(None, Kind::Builtin { name: n, this })))
@@ -431,6 +434,12 @@ impl Rt {
 
     /// The `Array` builtins (`push`, `pop`, `join`, `indexOf`).
     pub(super) fn array_builtin(&mut self, name: &str, o: u32, args: &[Value]) -> AsResult<Value> {
+        if matches!(
+            name,
+            "concat" | "slice" | "splice" | "shift" | "unshift" | "reverse"
+        ) {
+            return self.array_more(name, o, args);
+        }
         let Kind::Array(items) = &mut self.objs[o as usize].kind else {
             return Ok(Value::Undefined);
         };
@@ -708,6 +717,9 @@ impl Rt {
     /// the mirror of `set_width`, through scaleY only when unrotated).
     #[allow(clippy::cast_possible_truncation)]
     fn display_set(&mut self, o: u32, name: &str, v: &Value) -> Option<AsResult<()>> {
+        if name == "filters" && self.disp(o).is_some() {
+            return Some(self.set_filters(o, v));
+        }
         if !matches!(name, "scaleX" | "scaleY" | "height") || self.disp(o).is_none() {
             return None;
         }
@@ -1067,11 +1079,157 @@ impl Rt {
 
     /// Method exit; the stack of the innermost failing method is kept.
     pub fn trace_out(&mut self, failed: bool) {
-        if failed && !self.trace_failing {
+        if failed && (!self.trace_failing || self.trace.len() >= self.trace_last) {
             let s: Vec<&str> = self.trace.iter().rev().take(8).copied().collect();
             self.err_stacks.push(s.join(" < "));
         }
         self.trace_failing = failed;
+        if failed {
+            self.trace_last = self.trace.len();
+        }
         self.trace.pop();
+    }
+}
+
+impl Rt {
+    fn array_items(&self, v: &Value) -> Option<Vec<Value>> {
+        if let Value::Object(r) = v
+            && let Kind::Array(items) = &self.objs[r.0 as usize].kind
+        {
+            return Some(items.clone());
+        }
+        None
+    }
+
+    /// An index argument as `Array` methods read it: `undefined` is
+    /// `default`, a negative one counts from the end, clamped to `0..=len`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn array_pos(&mut self, v: &Value, len: usize, default: usize) -> AsResult<usize> {
+        if matches!(v, Value::Undefined) {
+            return Ok(default);
+        }
+        let n = self.to_number(v)?;
+        let n = if n.is_nan() { 0.0 } else { n.trunc() };
+        let len_f = len as f64;
+        let p = if n < 0.0 { (len_f + n).max(0.0) } else { n.min(len_f) };
+        Ok(p as usize)
+    }
+
+    /// `Array.concat`, `slice`, `splice`, `shift`, `unshift`, `reverse`.
+    pub(super) fn array_more(&mut self, name: &str, o: u32, args: &[Value]) -> AsResult<Value> {
+        let Kind::Array(items) = &self.objs[o as usize].kind else {
+            return Ok(Value::Undefined);
+        };
+        let items = items.clone();
+        let len = items.len();
+        let set = |rt: &mut Rt, v: Vec<Value>| rt.objs[o as usize].kind = Kind::Array(v);
+        match name {
+            "concat" => {
+                let mut out = items;
+                for a in args {
+                    match self.array_items(a) {
+                        Some(v) => out.extend(v),
+                        None => out.push(a.clone()),
+                    }
+                }
+                Ok(self.new_array(out))
+            }
+            "slice" => {
+                let a = self.array_pos(&super::arg(args, 0), len, 0)?;
+                let b = self.array_pos(&super::arg(args, 1), len, len)?;
+                Ok(self.new_array(items[a..b.max(a)].to_vec()))
+            }
+            "splice" => {
+                if args.is_empty() {
+                    return Ok(self.new_array(Vec::new()));
+                }
+                let a = self.array_pos(&args[0], len, 0)?;
+                let n = match args.get(1) {
+                    None => len - a,
+                    Some(v) => {
+                        let d = self.to_number(v)?;
+                        let d = if d.is_nan() { 0.0 } else { d.trunc().max(0.0) };
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let d = d.min((len - a) as f64) as usize;
+                        d
+                    }
+                };
+                let mut v = items;
+                let removed: Vec<Value> = v
+                    .splice(a..a + n, args.iter().skip(2).cloned())
+                    .collect();
+                set(self, v);
+                Ok(self.new_array(removed))
+            }
+            "shift" => {
+                let mut v = items;
+                let first = if v.is_empty() { Value::Undefined } else { v.remove(0) };
+                set(self, v);
+                Ok(first)
+            }
+            "unshift" => {
+                let mut v: Vec<Value> = args.to_vec();
+                v.extend(items);
+                let n = v.len();
+                set(self, v);
+                Ok(Value::Int(i32::try_from(n).unwrap_or(i32::MAX)))
+            }
+            _ => {
+                let mut v = items;
+                v.reverse();
+                set(self, v);
+                Ok(Value::Object(ObjRef(o)))
+            }
+        }
+    }
+}
+
+impl Rt {
+    /// `ColorMatrixFilter(matrix)`: a plain object holding its 20 numbers.
+    pub(super) fn new_color_matrix(&mut self, matrix: &Value) -> Value {
+        let o = self.alloc(None, Kind::Plain);
+        set_dynamic(
+            &mut self.objs[o as usize].dynamic,
+            "__filter",
+            Value::str("ColorMatrix"),
+        );
+        set_dynamic(&mut self.objs[o as usize].dynamic, "matrix", matrix.clone());
+        Value::Object(ObjRef(o))
+    }
+
+    /// `displayObject.filters = [..]`: the `ColorMatrixFilter`s of the array
+    /// become the node's filter list (the only filter the movies build in code).
+    fn set_filters(&mut self, o: u32, v: &Value) -> AsResult<()> {
+        let items = self.array_items(v).unwrap_or_default();
+        let mut list = Vec::new();
+        for f in items {
+            let Value::Object(r) = f else { continue };
+            let get = |rt: &Rt, n: &str| {
+                rt.objs[r.0 as usize]
+                    .dynamic
+                    .iter()
+                    .find(|(k, _)| k == n)
+                    .map(|(_, v)| v.clone())
+            };
+            if get(self, "__filter").and_then(|v| v.as_string()).as_deref() != Some("ColorMatrix") {
+                continue;
+            }
+            let nums = get(self, "matrix")
+                .and_then(|m| self.array_items(&m))
+                .unwrap_or_default();
+            let mut m = [0f32; 20];
+            for (i, x) in nums.iter().take(20).enumerate() {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    m[i] = self.to_number(x)? as f32;
+                }
+            }
+            list.push(Filter::ColorMatrix(m));
+        }
+        let leaked: &'static [Filter] = Box::leak(list.into_boxed_slice());
+        if let Some(d) = self.disp_mut(o) {
+            d.filters = leaked;
+        }
+        Ok(())
     }
 }
