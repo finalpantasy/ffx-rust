@@ -652,6 +652,9 @@ impl Rt {
 }
 
 const GLOBAL_FNS: &[&str] = &[
+    "parseInt",
+    "parseFloat",
+    "isNaN",
     "getDefinitionByName",
     "getTimer",
     "int",
@@ -767,6 +770,42 @@ impl Rt {
         let a0 = super::arg(args, 0);
         Some(match name {
             "getTimer" => Ok(Value::Int(self.clock_ms as i32)),
+            "isNaN" => self.to_number(&a0).map(|n| Value::Bool(n.is_nan())),
+            "parseFloat" => {
+                let s = String::from_utf16_lossy(&self.to_string(&a0));
+                let t = s.trim_start();
+                let end = (1..=t.len())
+                    .rev()
+                    .find(|&i| t.is_char_boundary(i) && t[..i].parse::<f64>().is_ok() && !t[..i].ends_with(['e', 'E']))
+                    .unwrap_or(0);
+                Ok(Value::Number(t[..end].parse().unwrap_or(f64::NAN)))
+            }
+            "parseInt" => {
+                let s = String::from_utf16_lossy(&self.to_string(&a0));
+                let mut t = s.trim();
+                let neg = t.starts_with('-');
+                t = t.trim_start_matches(['-', '+']);
+                let mut radix = match self.to_int32(&super::arg(args, 1)) {
+                    Ok(r) => r,
+                    Err(e) => return Some(Err(e)),
+                };
+                if (radix == 0 || radix == 16) && (t.starts_with("0x") || t.starts_with("0X")) {
+                    t = &t[2..];
+                    radix = 16;
+                }
+                let radix = if radix == 0 { 10 } else { radix };
+                if !(2..=36).contains(&radix) {
+                    return Some(Ok(Value::Number(f64::NAN)));
+                }
+                let mut v = 0f64;
+                let mut any = false;
+                for c in t.chars() {
+                    let Some(d) = c.to_digit(36).filter(|d| i32::try_from(*d).is_ok_and(|d| d < radix)) else { break };
+                    v = v * f64::from(radix) + f64::from(d);
+                    any = true;
+                }
+                Ok(Value::Number(if !any { f64::NAN } else if neg { -v } else { v }))
+            }
             "int" => self.to_int32(&a0).map(Value::Int),
             "uint" => self.coerce(a0, "uint"),
             "Number" => self.to_number(&a0).map(Value::Number),
