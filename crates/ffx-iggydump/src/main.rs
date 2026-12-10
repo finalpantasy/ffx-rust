@@ -39,6 +39,7 @@ mod dump;
 #[cfg(all(windows, target_arch = "x86"))]
 mod hooks;
 mod screen;
+mod text;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
