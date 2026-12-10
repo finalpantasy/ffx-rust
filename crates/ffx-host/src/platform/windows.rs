@@ -173,6 +173,33 @@ fn game_icon(size: i32) -> wm::HICON {
 /// The real window procedure of every game window: queues what the game
 /// must see, answers the rest as Windows does.
 #[allow(clippy::cast_possible_truncation)] // the game's 32-bit words
+/// What the game's window procedure does with a system key message.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SysKey {
+    /// Alt+F4 (`wParam` 0x73, `lParam` bit 29): the game's quit box.
+    Game,
+    /// F10 (0x79) and Alt (0x12): the procedure returns 1 without the
+    /// system, so no menu loop starts.
+    Swallow,
+    /// Everything else: `DefWindowProcA`.
+    System,
+}
+
+/// The branch of `0x00625130` for messages 0x104 and 0x105 (the compare
+/// `wParam == 0x73` and `lParam & 0x20000000`, then `0x79` or `0x12`).
+#[must_use]
+pub fn syskey(w: u32, l: u32) -> SysKey {
+    if w == 0x73 && l & 0x2000_0000 != 0 {
+        SysKey::Game
+    } else if w == 0x73 {
+        SysKey::System
+    } else if w == 0x79 || w == 0x12 {
+        SysKey::Swallow
+    } else {
+        SysKey::System
+    }
+}
+
 unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     // the graphics back end's work for this thread (registered messages
     // start at 0xC000)
@@ -195,6 +222,18 @@ unsafe extern "system" fn host_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return 0;
             }
         }
+        // the system keys (`PWindowWin32Base_WndProc`, `0x00625130`, messages
+        // 0x104 and 0x105): Alt+F4 is the game's own quit box, F10 and Alt
+        // are swallowed (no system menu loop), the rest is the system's
+        wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP => match syskey(w as u32, l as u32) {
+            SysKey::Game => {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 32-bit words
+                SENT.with(|q| q.borrow_mut().push_back([hwnd_u32(h), msg, w as u32, l as u32]));
+                return 0;
+            }
+            SysKey::Swallow => return 1,
+            SysKey::System => {}
+        },
         // a device arrived: the game's rescan (`g_InputRescan`) reads only the
         // event, so the pointer in lParam stays here
         wm::WM_DEVICECHANGE if w == wm::DBT_DEVICEARRIVAL as WPARAM => {
@@ -961,5 +1000,22 @@ mod tests {
             "run 1"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod syskey_tests {
+    use super::{SysKey, syskey};
+
+    /// `0x00625130`'s branch: F4 with Alt (lParam bit 29) goes to the
+    /// game's box, F10 and Alt are swallowed, F4 without Alt and every
+    /// other key are the system's.
+    #[test]
+    fn system_keys_follow_the_games_procedure() {
+        assert_eq!(syskey(0x73, 0x2000_0001), SysKey::Game);
+        assert_eq!(syskey(0x73, 1), SysKey::System);
+        assert_eq!(syskey(0x79, 0), SysKey::Swallow);
+        assert_eq!(syskey(0x12, 0x2000_0000), SysKey::Swallow);
+        assert_eq!(syskey(0x0d, 0x2000_0000), SysKey::System);
     }
 }

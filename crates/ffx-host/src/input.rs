@@ -1449,3 +1449,108 @@ mod tests {
         assert_eq!(xinput_name_ids(r"\\?\HID#IG_00#x"), None);
     }
 }
+
+/// Values read from `FFX.exe`'s own input code, the oracle for what the
+/// game does with the host's `XInput` and `DirectInput` answers (the game
+/// code runs as ported; these pin the numbers the host's side must match).
+#[cfg(test)]
+mod parity {
+    /// `PadXInput_Update` (`0x0062dba0`): the axes `(v + ((v >> 31) & 127))
+    /// >> 7` at `0x0062dc0d..0x0062dc58` (/128 toward zero), no deadzone.
+    fn original_axis(v: i16) -> i32 {
+        let v = i32::from(v);
+        (v + ((v >> 31) & 127)) >> 7
+    }
+
+    #[test]
+    fn axis_is_a_truncating_divide_by_128_with_no_deadzone() {
+        for v in i16::MIN..=i16::MAX {
+            assert_eq!(original_axis(v), i32::from(v) / 128, "{v}");
+        }
+        // the stick's full range is -256..=255, and a drift under 128 is 0
+        assert_eq!(original_axis(i16::MIN), -256);
+        assert_eq!(original_axis(i16::MAX), 255);
+        assert_eq!(original_axis(127), 0);
+        assert_eq!(original_axis(-127), 0);
+        assert_eq!(original_axis(128), 1);
+        assert_eq!(original_axis(-128), -1);
+    }
+
+    /// The pad's 16 button bytes `+0x398..+0x3a7` and what each reads
+    /// (`0x0062dc60..0x0062dd25`): a `wButtons` bit, or 100/101 for the
+    /// triggers (`bTrigger > 0`, `seta`: no threshold).
+    const BUTTON_BYTES: [u32; 16] = [14, 12, 13, 15, 8, 9, 100, 101, 5, 4, 6, 7, 0, 3, 1, 2];
+
+    #[test]
+    fn the_host_pad_bits_are_the_xinput_ones_the_game_reads() {
+        use crate::platform::native::pads::button as b;
+        // the game's byte 0 is X, 1 A, 2 B, 3 Y, 4 and 5 the shoulders,
+        // 8 Back, 9 Start, 10 and 11 the stick clicks, 12..15 the D-pad
+        // up, right, down, left
+        let want = [
+            b::X,
+            b::A,
+            b::B,
+            b::Y,
+            b::LEFT_SHOULDER,
+            b::RIGHT_SHOULDER,
+            0,
+            0,
+            b::BACK,
+            b::START,
+            b::LEFT_THUMB,
+            b::RIGHT_THUMB,
+            b::DPAD_UP,
+            b::DPAD_RIGHT,
+            b::DPAD_DOWN,
+            b::DPAD_LEFT,
+        ];
+        for (i, bit) in BUTTON_BYTES.into_iter().enumerate() {
+            if bit < 16 {
+                assert_eq!(want[i], 1 << bit, "button byte {i}");
+            }
+        }
+        assert_eq!(BUTTON_BYTES.iter().filter(|&&b| b >= 100).count(), 2);
+    }
+
+    #[test]
+    fn the_hosts_pad_state_reaches_the_axes_unclipped() {
+        use crate::platform::native::pads::{Pad, xinput_state};
+        let s = xinput_state(&Pad {
+            sticks: [1.0, -1.0, 0.0, 0.5],
+            triggers: [0.0, 1.0],
+            ..Pad::default()
+        });
+        assert_eq!(i16::from_le_bytes([s[8], s[9]]), 32767);
+        assert_eq!(i16::from_le_bytes([s[10], s[11]]), -32768);
+        assert_eq!(original_axis(i16::from_le_bytes([s[8], s[9]])), 255);
+        assert_eq!((s[6], s[7]), (0, 255));
+    }
+
+    /// `PInputDeviceKeyboard`'s table `g_PhyreKeyToDik` (`0x00c30e90`,
+    /// .data, 96 bytes in the file): the DIK of each Phyre key.
+    pub const KEY_TO_DIK: [u8; 96] = [
+        0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
+        0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c, 0x02, 0x03, 0x04, 0x05,
+        0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x01, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42,
+        0x43, 0x44, 0x57, 0x58, 0x1c, 0x0e, 0x0f, 0x39, 0x0c, 0x0d, 0x1a, 0x1b, 0x2b, 0x27, 0x28,
+        0x33, 0x34, 0x35, 0xcb, 0xcd, 0xc8, 0xd0, 0xc7, 0xcf, 0xc9, 0xd1, 0xd2, 0xd3, 0x4f, 0x50,
+        0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49, 0x52, 0xb5, 0x37, 0x4a, 0x4e, 0x9c, 0x53, 0x1d,
+        0x2a, 0x38, 0x9d, 0x36, 0xb8, 0x29,
+    ];
+
+    #[test]
+    fn the_games_key_table_has_no_repeated_scan_code() {
+        let mut seen = [false; 256];
+        for d in KEY_TO_DIK {
+            assert!(!seen[usize::from(d)], "DIK {d:#x} twice");
+            seen[usize::from(d)] = true;
+        }
+        // A, Esc (DIK 1), Enter (0x1c), Space (0x39), the arrows
+        assert_eq!(KEY_TO_DIK[0], 0x1e);
+        assert_eq!(KEY_TO_DIK[36], 0x01);
+        assert_eq!(KEY_TO_DIK[49], 0x1c);
+        assert_eq!(KEY_TO_DIK[52], 0x39);
+        assert_eq!(&KEY_TO_DIK[63..67], &[0xcb, 0xcd, 0xc8, 0xd0]);
+    }
+}
