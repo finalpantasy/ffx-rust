@@ -19,7 +19,20 @@ fn main() -> Result<()> {
 
     let mut sink = RecordSink::new();
     let mut n = Native::new(&format!("{movie}.swf"), (1280, 720), &mut sink)?;
-    n.rt.call(&call, &[]);
+    // a box movie's setup carries `OnPlay(0, text)` then `GotoFrameRS(0, 0)`
+    let setup_text = std::fs::read_to_string(dir.join("setup.jsonl"))?;
+    let tip = setup_text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["f"] == "CallFunctionRS")
+        .and_then(|v| v["text"].as_str().map(str::to_owned));
+    if let Some(t) = tip {
+        let s: std::rc::Rc<[u16]> = t.encode_utf16().collect::<Vec<_>>().into();
+        n.rt.call("OnPlay", &[ffx_ui_rt::Value::Int(0), ffx_ui_rt::Value::Str(s)]);
+        n.rt.goto_frame(0, false);
+    } else {
+        n.rt.call(&call, &[]);
+    }
     let mut got: Vec<Vec<String>> = vec![std::mem::take(&mut sink.lines)];
     for _ in 0..frames {
         n.rt.tick();
