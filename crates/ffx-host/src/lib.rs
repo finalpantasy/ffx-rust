@@ -63,6 +63,7 @@ pub mod iggy;
 pub mod image;
 pub mod import_prof;
 pub mod imports;
+pub mod imports_tail;
 pub mod input;
 pub mod leaf;
 pub mod library;

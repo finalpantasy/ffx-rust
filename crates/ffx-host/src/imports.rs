@@ -84,6 +84,7 @@ impl Imports {
             .chain(crate::crt_stdio::MORE)
             .chain(crate::crt_format::CONSOLE_TABLE)
             .chain(crate::steam::TABLE)
+            .chain(crate::imports_tail::TABLE)
             .find(|(d, n, ..)| d.eq_ignore_ascii_case(dll) && *n == name);
         let b = match found {
             Some(&(_, _, conv, words, run)) => Bound {

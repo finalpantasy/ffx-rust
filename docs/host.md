@@ -1091,8 +1091,8 @@ read goes through MSVCR110's `_fseeki64` + `fread` on the slot's `FILE`
 time outside the harness's lockstep.
 
 Every import without a Rust side, 116 on Windows before this round
-(`ffx-rust --routes FILE`), and what became of it. Now 96: 15 of
-`FFX.exe`, 81 of the DLLs (74 names), all unreachable:
+(`ffx-rust --routes FILE`), and what became of it. Re-counted 2026-12-10 on the 64-bit host (no DLL is loaded: the C runtime is ported, so
+the DLLs' own imports below exist only under `dev-unicorn`): 12, all of `FFX.exe`, all unreachable and all given a failing stand-in (`src/imports_tail.rs`, below the table); `--routes` reports none `missing`. The 81 of the DLLs (74 names) are not imports of `FFX.exe` (none of their names is in its import table), so the host has no slot for them:
 
 | Imports | Now | Who calls them |
 |---|---|---|
@@ -1107,10 +1107,10 @@ Every import without a Rust side, 116 on Windows before this round
 | `CoCreateInstance` (`REGDB_E_CLASSNOTREG`), `CoSetProxyBlanket`, `CoUninitialize` | no WMI | `Input_IsXInputDevice`, only for game controllers (types 0x14/0x15/0x18); the host's `EnumDevices` offers the mouse and keyboard only |
 | `IggyGDrawSendWarning` | a note | `GDraw`'s warnings on a failed `D3D11` call or a full pool |
 | MSVCR110's `LoadLibraryExW` (0), `OutputDebugStringW` (a note) | stand-ins | `__crtMessageBoxW` under `_wassert`: a failed assert ends as `abort` with its text in the notes, not on a missing import |
-| `MiniDumpWriteDump`, `GetProcessId`, `ReadProcessMemory`, `GetThreadContext`, VERSION's three | unreachable | `CrashDump_UnhandledExceptionFilter` and its `StackWalker`: the host's `SetUnhandledExceptionFilter` keeps no filter (an unhandled exception ends the run through `UnhandledExceptionFilter`) |
+| `MiniDumpWriteDump`, `GetProcessId`, `ReadProcessMemory`, `GetThreadContext`, VERSION's three | unreachable; stand-ins in `imports_tail.rs` (failure, with a note) | `CrashDump_UnhandledExceptionFilter` (`0x006268e0`; its only reference is the `push` in `Game_Main`, handed to `SetUnhandledExceptionFilter`, which keeps none): `MiniDumpWriteDump` (thunk `0x00948d3c`) and `GetProcessId` (`0x00626937`); `StackWalker_LoadModule` (VERSION's three, thunks `0x009da266/6c/72`) is called by `FUN_006874b0`/`FUN_00687690`, which `FUN_00687e90` and `FUN_00688220` call, and `FUN_00687e90`'s callers `FUN_006886d0`/`FUN_00688ed0` (`GetThreadContext` `0x006887db`/`0x00688fdb`, and `CrashDump_readMemory_00689370`'s `ReadProcessMemory` `0x0068938d`) have no caller or address reference (`callers32`, `xref32`, a byte search of the image) |
 | `SteamUserStats`, `SteamUtils`, `SteamUser` | bound since WP10 (2026-11-12, `src/steam.rs`, below "Steam"); 0 while Steam is absent | `Steam_Init` after `SteamAPI_Init` succeeds, and `StatsAndAchievements_ctor` under `g_SteamReady` |
-| `AllocConsole`, `GetConsoleScreenBufferInfo`, `SetConsoleScreenBufferSize` | unreachable | `FUN_0042f340`, 0 refs |
-| `CreateThreadpoolWait`, `SetThreadpoolWait` | unreachable | `FileSys_SubmitRead`, 0 refs |
+| `AllocConsole`, `GetConsoleScreenBufferInfo`, `SetConsoleScreenBufferSize` | unreachable; stand-ins in `imports_tail.rs` | `FUN_0042f340`, 0 callers and no address reference in the image (`0x0042f353`, `0x0042f368`, `0x0042f37f`) |
+| `CreateThreadpoolWait`, `SetThreadpoolWait` | unreachable; stand-ins in `imports_tail.rs` | `FileSys_SubmitRead`, 0 callers and no address reference in the image (`0x0061c240`, `0x0061c24c`); the host replaces it anyway (`clock.rs`, `submit_read`) |
 | the DLLs' console calls (`ReadConsoleW`, `WriteConsoleW`, `ReadConsoleInputA/W`, `PeekConsoleInputA`, `GetNumberOfConsoleInputEvents`, `SetConsoleMode`, `SetConsoleCtrlHandler`, `Beep`) | unreachable | MSVCR110's `_write`/`_read` take the console path only when `GetConsoleMode` succeeds, and its stand-in answers 0; `signal` and `_beep` are no import of `FFX.exe` |
 | `SetStdHandle` | unreachable | MSVCR110 sets the standard handles only for a console application (`_set_osfhnd`, `_free_osfhnd`); `FFX.exe` is a GUI one (`__set_app_type(2)`) |
 | processes, pipes, temporary files, the environment (`CreateProcessA/W`, `GetExitCodeProcess`, `CreatePipe`, `PeekNamedPipe`, `SetEnvironmentVariableA/W`, `GetTempPathA/W`) | unreachable | `FFX.exe`'s calls of `system`, `_popen`, `_pclose`, `tmpfile`, `tmpnam` and some of `getenv`'s are Lua's `os`/`io` libraries (registration tables in `.rdata`, `0x0095xxxx`), and the game never creates a Lua state (`docs/formats/lua.md`); `getenv` itself sets nothing (`SetEnvironmentVariableA/W` are `_putenv`'s; the path `crt-reach.py` finds from `getenv` is its over-approximation) |
