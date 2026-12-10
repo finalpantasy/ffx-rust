@@ -1009,3 +1009,69 @@ impl Rt {
             .find_map(|s| s.iter().find(|(n, _, _)| *n == name).map(|(_, t, _)| *t))
     }
 }
+
+/// The `Error` classes of the AVM2 core: all extend `Error`.
+const ERROR_CLASSES: &[&str] = &[
+    "Error",
+    "ArgumentError",
+    "EvalError",
+    "RangeError",
+    "ReferenceError",
+    "SecurityError",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "VerifyError",
+];
+
+impl Rt {
+    /// The value a `catch` sees for a runtime error: a plain object with
+    /// `name`, `message` and `errorID` read from the error's text
+    /// (`TypeError: Error #1009: message`).
+    pub fn error_value(&mut self, e: &AsError) -> Value {
+        let (name, rest) = e.0.split_once(": ").unwrap_or(("Error", &e.0));
+        let (id, message) = rest
+            .strip_prefix("Error #")
+            .and_then(|r| r.split_once(": "))
+            .map_or((0, rest), |(n, m)| (n.parse().unwrap_or(0), m));
+        let o = self.alloc(None, Kind::Plain);
+        let d = &mut self.objs[o as usize].dynamic;
+        set_dynamic(d, "name", Value::str(name));
+        set_dynamic(d, "message", Value::str(message));
+        set_dynamic(d, "errorID", Value::Int(id));
+        Value::Object(ObjRef(o))
+    }
+
+    /// Whether a handler for `ty` takes the caught value: `*`, `Error` or
+    /// the error's own class.
+    pub fn catch_matches(&mut self, v: &Value, ty: &str) -> bool {
+        if matches!(ty, "*" | "") {
+            return true;
+        }
+        let Value::Object(r) = v else {
+            return false;
+        };
+        let name = match self.objs[r.0 as usize].dynamic.iter().find(|(k, _)| k == "name") {
+            Some((_, n)) => n.as_string().unwrap_or_default(),
+            None => return false,
+        };
+        ty == name || (ty == "Error" && ERROR_CLASSES.contains(&name.as_str()))
+    }
+}
+
+impl Rt {
+    /// Method entry (`FFX_UI_TRACE` builds only).
+    pub fn trace_in(&mut self, label: &'static str) {
+        self.trace.push(label);
+    }
+
+    /// Method exit; the stack of the innermost failing method is kept.
+    pub fn trace_out(&mut self, failed: bool) {
+        if failed && !self.trace_failing {
+            let s: Vec<&str> = self.trace.iter().rev().take(8).copied().collect();
+            self.err_stacks.push(s.join(" < "));
+        }
+        self.trace_failing = failed;
+        self.trace.pop();
+    }
+}

@@ -23,12 +23,16 @@ const NATIVE: &[&str] = &[
     "chocobo.swf",
     "openingscreen.swf",
     "pausemenu.swf",
+    "saveload_jp.swf",
+    "saveload_kr.swf",
+    "saveload_ch.swf",
 ];
 
 #[allow(clippy::cast_precision_loss)]
 fn main() {
     println!("cargo:rerun-if-env-changed=FFX_GAME_DIR");
     println!("cargo:rerun-if-env-changed=FFX_UI_DUMP");
+    println!("cargo:rerun-if-env-changed=FFX_UI_TRACE");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let mut src = String::new();
     let mut registry = String::new();

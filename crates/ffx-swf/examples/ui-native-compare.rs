@@ -100,6 +100,39 @@ const PAUSE: &[Step] = &[
     Step::Call("hidePause", &[]),
     Step::Tick(30),
 ];
+/// `saveload_*`: the save/load list as `SaveLoadMenu_open` drives it
+/// (pc-ui.md): language, list, focus, the pop-ups, closed. A plausible
+/// session, not a recorded one.
+const SAVELOAD: &[Step] = &[
+    Step::Call("setMouseVisible", &["false"]),
+    Step::Call("SetLanguage", &["JPN"]),
+    Step::Tick(2),
+    Step::Call("clearSaveLoad", &[]),
+    Step::Call(
+        "addSaveLoadItem",
+        &["0", "01", "Besaid", "2001/01/01 12:00", "Tidus", "01:23:45", "", "", "_1", "m1", "", ""],
+    ),
+    Step::Call(
+        "addSaveLoadItem",
+        &["1", "02", "Luca", "2001/01/02 13:00", "Tidus", "05:23:45", "", "", "_2", "m2", "", ""],
+    ),
+    Step::Call("setSaveLoadHelpText", &["Select a slot", "2"]),
+    Step::Call("setSaveLoadFocus", &["0"]),
+    Step::Call("showSaveLoad", &[]),
+    Step::Tick(30),
+    Step::Call("setSaveLoadFocus", &["1"]),
+    Step::Tick(10),
+    Step::Call("showPopUpStd", &["Saving"]),
+    Step::Tick(20),
+    Step::Call("hidePopUpStd", &[]),
+    Step::Tick(10),
+    Step::Call("showPopUpWithBtn", &["Overwrite?", "Yes", "No", "true"]),
+    Step::Tick(10),
+    Step::Call("changeSelectedBtn", &[]),
+    Step::Tick(10),
+    Step::Call("hidePopUpWithBtn", &[]),
+    Step::Tick(20),
+];
 const MAX_TICKS: usize = 400;
 
 fn native_value(v: &Value) -> String {
@@ -480,6 +513,9 @@ fn run(gpu: &Gpu, font: Option<&GameFont>, swf: &[u8], name: &str, steps: &[Step
         p.step(*s)?;
     }
     p.out.errors = std::mem::take(&mut p.rt.errors);
+    for s in std::mem::take(&mut p.rt.err_stacks) {
+        p.out.errors.push(format!("stack: {s}"));
+    }
     Ok(p.out)
 }
 
@@ -508,6 +544,9 @@ fn main() -> Result<()> {
     plays.push(("chocobo.swf", "autosave".into(), CHOCOBO.to_vec()));
     plays.push(("openingscreen.swf", "until Finish".into(), OPENING.to_vec()));
     plays.push(("pausemenu.swf", "show/hide".into(), PAUSE.to_vec()));
+    for name in ["saveload_jp.swf", "saveload_kr.swf", "saveload_ch.swf"] {
+        plays.push((name, "list and pop-ups".into(), SAVELOAD.to_vec()));
+    }
     let mut total = 0;
     for (name, what, steps) in &plays {
         let (_, swf) = movies.iter().find(|(n, _)| n == name).context("movie")?;

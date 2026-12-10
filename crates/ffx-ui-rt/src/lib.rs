@@ -883,6 +883,10 @@ pub struct Rt {
     /// Errors that ended a frame script or callback (logged, play goes on:
     /// the first guess at Iggy's behaviour, docs "Methods").
     pub errors: Vec<String>,
+    /// `FFX_UI_TRACE` builds: the method stack at each error (first frame innermost).
+    pub err_stacks: Vec<String>,
+    trace: Vec<&'static str>,
+    trace_failing: bool,
     /// `getTimer`: the sum of the tick times (the Ruffle fork's deterministic clock).
     clock_ms: f64,
     /// Scripts whose initializer has started.
@@ -909,6 +913,9 @@ impl Rt {
             pending: Vec::new(),
             instances: 0,
             errors: Vec::new(),
+            err_stacks: Vec::new(),
+            trace: Vec::new(),
+            trace_failing: false,
             clock_ms: 0.0,
             scripts_run: vec![false; movie.scripts.len()],
             closure_scope: Vec::new(),

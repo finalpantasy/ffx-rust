@@ -730,6 +730,10 @@ struct Translator<'a> {
     closures: std::cell::RefCell<Vec<u32>>,
     /// The current method's activation slots, `("name", "type"), ` each.
     activation: std::cell::RefCell<String>,
+    /// The current method has handlers: its blocks run inside a closure.
+    in_try: std::cell::Cell<bool>,
+    /// Per exception table entry, the slot list `newcatch` makes.
+    catch_slots: std::cell::RefCell<Vec<String>>,
 }
 
 impl<'a> Translator<'a> {
@@ -738,6 +742,8 @@ impl<'a> Translator<'a> {
             abc,
             closures: std::cell::RefCell::default(),
             activation: std::cell::RefCell::default(),
+            in_try: std::cell::Cell::default(),
+            catch_slots: std::cell::RefCell::default(),
         }
     }
 
@@ -928,12 +934,25 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
             );
             return Ok(());
         };
-        if !body.exceptions.is_empty() {
-            bail!(Unsupported {
-                method: label,
-                what: "exception handlers".into()
-            });
-        }
+        let trace = std::env::var_os("FFX_UI_TRACE").is_some();
+        let has_try = !body.exceptions.is_empty();
+        self.in_try.set(has_try);
+        *self.catch_slots.borrow_mut() = body
+            .exceptions
+            .iter()
+            .map(|e| {
+                format!(
+                    "({:?}, {:?}, Lit::Type), ",
+                    self.bare(e.variable_name),
+                    self.bare(e.type_name)
+                )
+            })
+            .collect();
+        let cont = if has_try {
+            "return Ok(None);"
+        } else {
+            "continue;"
+        };
         // decode with byte positions
         let code = &body.code[..];
         let mut r = Reader::new(code);
@@ -1006,6 +1025,18 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
                 Flow::Next => {}
             }
         }
+        // handlers: (first op, past-the-last op, target op, catch type)
+        let mut handlers: Vec<(usize, usize, usize, String)> = Vec::new();
+        for e in &body.exceptions {
+            let from = target(0, i32::try_from(e.from_offset)?)?;
+            let to = at_pos
+                .range(e.to_offset as usize..)
+                .next()
+                .map_or(ops.len(), |(_, i)| *i);
+            let tg = target(0, i32::try_from(e.target_offset)?)?;
+            leaders.insert(tg);
+            handlers.push((from, to, tg, self.bare(e.type_name)));
+        }
         leaders.retain(|&l| l < ops.len());
         let starts: Vec<usize> = leaders.iter().copied().collect();
         let block_of: BTreeMap<usize, usize> =
@@ -1014,6 +1045,12 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
         let mut depth_in: Vec<Option<usize>> = vec![None; starts.len()];
         depth_in[0] = Some(0);
         let mut work = vec![0usize];
+        for h in &handlers {
+            if let Some(&b) = block_of.get(&h.2) {
+                depth_in[b] = Some(1);
+                work.push(b);
+            }
+        }
         let mut depth_at = vec![0usize; ops.len()];
         let mut max_depth = 0;
         while let Some(b) = work.pop() {
@@ -1064,8 +1101,9 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
         );
         let _ = writeln!(
             out,
-            "fn m{}(rt: &mut Rt, this: Value, args: &[Value]) -> AsResult<Value> {{",
-            index.0
+            "fn m{}{}(rt: &mut Rt, this: Value, args: &[Value]) -> AsResult<Value> {{",
+            index.0,
+            if trace { "_body" } else { "" }
         );
         if class == usize::MAX {
             let _ = writeln!(out, "let mut scope: Vec<Value> = rt.take_closure_scope();");
@@ -1136,8 +1174,13 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
         for k in 0..max_depth {
             let _ = writeln!(out, "let mut s{k} = Value::Undefined;");
         }
-        let multi = starts.len() > 1;
-        if multi {
+        let multi = starts.len() > 1 || has_try;
+        if has_try {
+            let _ = writeln!(
+                out,
+                "let scope_base = scope.len(); let mut pc: usize = 0; let mut bb: u32 = 0;\nloop {{ let r: AsResult<Option<Value>> = (|| {{ match bb {{"
+            );
+        } else if multi {
             let _ = writeln!(out, "let mut bb: u32 = 0;\nloop {{ match bb {{");
         }
         for (b, &s) in starts.iter().enumerate() {
@@ -1151,13 +1194,16 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
             let mut closed = false;
             for i in s..end {
                 let d = depth_at[i];
+                if has_try {
+                    let _ = writeln!(out, "pc = {i};");
+                }
                 let stmt = match &flows[i] {
                     Flow::Switch(v) => {
                         let mut m = format!("match rt.to_int32(&s{})? {{ ", d - 1);
                         for (k, tg) in v.iter().enumerate().skip(1) {
                             let _ = write!(m, "{} => bb = {}, ", k - 1, block_of[tg]);
                         }
-                        let _ = write!(m, "_ => bb = {} }} continue;", block_of[&v[0]]);
+                        let _ = write!(m, "_ => bb = {} }} {cont}", block_of[&v[0]]);
                         m
                     }
                     Flow::Branch(tg) => {
@@ -1181,9 +1227,9 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
                             Op::IfTrue { .. } => format!("s{}.to_bool()", d - 1),
                             _ => format!("!s{}.to_bool()", d - 1),
                         };
-                        format!("if {cond} {{ bb = {}; continue; }}", block_of[tg])
+                        format!("if {cond} {{ bb = {}; {cont} }}", block_of[tg])
                     }
-                    Flow::Jump(tg) => format!("bb = {}; continue;", block_of[tg]),
+                    Flow::Jump(tg) => format!("bb = {}; {cont}", block_of[tg]),
                     _ => self.op(&ops[i].1, d, &label, class)?,
                 };
                 out.push_str(&stmt);
@@ -1192,17 +1238,37 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
             }
             if multi {
                 if !closed {
-                    let _ = writeln!(out, "bb = {}; continue;", b + 1);
+                    let _ = writeln!(out, "bb = {}; {cont}", b + 1);
                 }
                 out.push_str("}\n");
             }
         }
-        if multi {
+        if has_try {
+            out.push_str("_ => unreachable!(),\n} Ok(None) })();\n");
+            out.push_str(
+                "match r { Ok(Some(v)) => return Ok(v), Ok(None) => {}, Err(e) => {\nlet ev = rt.error_value(&e);\n",
+            );
+            for (from, to, tg, ty) in &handlers {
+                let _ = writeln!(
+                    out,
+                    "if ({from}..{to}).contains(&pc) && rt.catch_matches(&ev, {ty:?}) {{ scope.truncate(scope_base); s0 = ev; bb = {}; continue; }}",
+                    block_of[tg]
+                );
+            }
+            out.push_str("return Err(e);\n} } }\n");
+        } else if multi {
             out.push_str("_ => unreachable!(),\n} }\n");
         } else {
             out.push_str("Ok(Value::Undefined)\n");
         }
         out.push_str("}\n");
+        if trace {
+            let _ = writeln!(
+                out,
+                "fn m{0}(rt: &mut Rt, this: Value, args: &[Value]) -> AsResult<Value> {{ rt.trace_in({label:?}); let r = m{0}_body(rt, this, args); rt.trace_out(r.is_err()); r }}",
+                index.0
+            );
+        }
         Ok(())
     }
 
@@ -1458,6 +1524,57 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
                     d - 1
                 )
             }
+            Op::ReturnVoid if self.in_try.get() => {
+                "return Ok(Some(Value::Undefined));".to_owned()
+            }
+            Op::ReturnValue if self.in_try.get() => {
+                format!("return Ok(Some({}));", t(d - 1))
+            }
+            Op::NewCatch { index } => format!(
+                "s{d} = rt.new_activation(&[{}]);",
+                self.catch_slots
+                    .borrow()
+                    .get(index.0 as usize)
+                    .cloned()
+                    .unwrap_or_default()
+            ),
+            Op::PushInt { value } => {
+                let v = self
+                    .abc
+                    .constant_pool
+                    .ints
+                    .get((value.0 as usize).wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(0);
+                format!("s{d} = Value::Int({v});")
+            }
+            Op::PushUint { value } => {
+                let v = self
+                    .abc
+                    .constant_pool
+                    .uints
+                    .get((value.0 as usize).wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(0);
+                format!("s{d} = Value::Number({v}_f64);")
+            }
+            Op::BitNot => format!("s{0} = Value::Int(!rt.to_int32(&s{0})?);", d - 1),
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift | Op::URShift => {
+                let (a, b) = (d - 2, d - 1);
+                let l = format!("rt.to_int32(&s{a})?");
+                let r = format!("rt.to_int32(&s{b})?");
+                let e = match op {
+                    Op::BitAnd => format!("Value::Int({l} & {r})"),
+                    Op::BitOr => format!("Value::Int({l} | {r})"),
+                    Op::BitXor => format!("Value::Int({l} ^ {r})"),
+                    Op::LShift => format!("Value::Int({l}.wrapping_shl({r}.cast_unsigned() & 31))"),
+                    Op::RShift => format!("Value::Int({l} >> ({r}.cast_unsigned() & 31))"),
+                    _ => format!(
+                        "Value::Number(f64::from({l}.cast_unsigned() >> ({r}.cast_unsigned() & 31)))"
+                    ),
+                };
+                format!("s{a} = {e}; s{b} = Value::Undefined;")
+            }
             Op::ReturnVoid => "return Ok(Value::Undefined);".to_owned(),
             Op::ReturnValue => format!("return Ok({});", t(d - 1)),
             other => {
@@ -1521,6 +1638,9 @@ impl Translator<'_> {
             | Op::IfStrictNe { .. }
             | Op::SetSlot { .. } => (2, 0),
             Op::Add | Op::Subtract | Op::Multiply | Op::Divide => (2, 1),
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift | Op::URShift => (2, 1),
+            Op::BitNot => (1, 1),
+            Op::PushInt { .. } | Op::PushUint { .. } | Op::NewCatch { .. } => (0, 1),
             Op::Swap => (2, 2),
             Op::CallPropVoid { num_args, index } => {
                 (*num_args as usize + 1 + self.rt_name(*index), 0)
@@ -1651,9 +1771,6 @@ pub fn survey(name: &str, data: &[u8]) -> Result<Vec<(String, usize, String)>> {
         for (mi, m) in file.methods.iter().enumerate() {
             let Some(body) = t.body(m) else { continue };
             let label = format!("m{mi}");
-            if !body.exceptions.is_empty() {
-                note("exception handlers".into(), &label);
-            }
             let code = &body.code[..];
             let mut r = Reader::new(code);
             while !r.as_slice().is_empty() {
@@ -1663,7 +1780,8 @@ pub fn survey(name: &str, data: &[u8]) -> Result<Vec<(String, usize, String)>> {
                 };
                 if matches!(
                     op,
-                    Op::Jump { .. }
+                    Op::LookupSwitch(_)
+                        | Op::Jump { .. }
                         | Op::IfTrue { .. }
                         | Op::IfFalse { .. }
                         | Op::IfEq { .. }
