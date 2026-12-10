@@ -1,7 +1,7 @@
-//! Reads `ffx-iggydump`'s jsonl (the original's GDraw call stream) into the
+//! Reads `ffx-iggydump`'s `.jsonl` (the original's `GDraw` call stream) into the
 //! canonical lines [`crate::sink::RecordSink`] writes.
 
-use crate::sink::{Draw, RenderState, draw_line, fnv};
+use crate::sink::{Draw, RenderState, draw_line, filter_line, fnv, tdb_begin_line};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::path::Path;
@@ -17,7 +17,8 @@ fn hex(v: &Value, i: usize) -> u32 {
         .unwrap_or(0)
 }
 fn f32s<const N: usize>(v: &Value) -> Result<[f32; N]> {
-    let a = v.as_array().context("array")?;
+    // a draw with no such state field (null) reads as zeros
+    let Some(a) = v.as_array() else { return Ok([0f32; N]) };
     let mut o = [0f32; N];
     for (i, x) in a.iter().take(N).enumerate() {
         #[allow(clippy::cast_possible_truncation)]
@@ -28,10 +29,11 @@ fn f32s<const N: usize>(v: &Value) -> Result<[f32; N]> {
     Ok(o)
 }
 
-/// The canonical line of one jsonl record (`None`: not a GDraw call).
+/// The canonical line of one jsonl record (`None`: not a `GDraw` call).
 ///
 /// # Errors
 /// A record missing its fields.
+#[allow(clippy::too_many_lines)]
 pub fn line(dir: &Path, v: &Value) -> Result<Option<String>> {
     let f = v.get("f").and_then(Value::as_str).context("f")?;
     let sizes = |k: &str| -> Result<String> { Ok(u(v, k)?.to_string()) };
@@ -121,6 +123,39 @@ pub fn line(dir: &Path, v: &Value) -> Result<Option<String>> {
             l.replace_range(a..b, &raw.join(","));
             l
         }
+        "FilterQuad" => {
+            let st = &v["st"];
+            let r = v["rect"].as_array().context("rect")?;
+            let g = |i: usize| i32::try_from(r[i].as_i64().unwrap_or(0)).unwrap_or(0);
+            let s = RenderState {
+                id: 0,
+                flags: 0,
+                texgen_on: 0,
+                kind: u8::try_from(u(st, "kind")?)?,
+                wrap: 0,
+                filter: 0,
+                blend: u8::try_from(u(st, "blend")?)?,
+                blend5_ps: 0,
+                stencil_test: 0,
+                stencil_write: 0,
+                cx_add: None,
+                tex: st["tex"].as_str().and_then(|t| t.trim_start_matches('t').parse().ok()).unwrap_or(0),
+                c28: [0.0; 4],
+                matrix: f32s(&st["matrix"])?,
+                cx_mul: f32s(&st["cx_mul"])?,
+                scissor: None,
+                texgen: [0.0; 8],
+                focal: None,
+            };
+            filter_line([g(0), g(1), g(2), g(3)], &s)
+        }
+        "TextureDrawBufferBegin" => {
+            let r: Vec<u32> = v["rect"].as_array().context("rect")?.iter().map(|x| x.as_str().and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0)).collect();
+            let fl = v["flags"].as_str().and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(0);
+            tdb_begin_line([r[0], r[1], r[2], r[3]], u32::try_from(u(v, "fmt")?)?, fl)
+        }
+        "TextureDrawBufferEnd" => format!("TextureDrawBufferEnd tex={}", u(v, "tex")?),
+        "FreeTexture" => format!("FreeTexture tex={}", u(v, "tex")?),
         "TickRS" => return Ok(None),
         other => bail!("unknown record {other}"),
     }))
@@ -134,7 +169,7 @@ pub fn file(dir: &Path, name: &str) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(dir.join(name))?;
     let mut out = Vec::new();
     for l in text.lines().filter(|l| !l.trim().is_empty()) {
-        let v: Value = serde_json::from_str(l).with_context(|| format!("{name}: {l:.80}"))?;
+        let v: Value = serde_json::from_str(&clean(l)).with_context(|| format!("{name}: {l:.80}"))?;
         if let Some(c) = line(dir, &v)? {
             out.push(c);
         }
@@ -211,4 +246,18 @@ mod tests {
         assert_eq!(l[0][1], "MakeTextureEnd tex=2 w=1 h=1 fmt=0 flags=0");
         assert!(l[0][2].contains("tex=t2 words=[1,3]"));
     }
+}
+
+/// Makes one of `ffx-iggydump`'s lines parseable: drops the decoded
+/// `*_f` float arrays (they print `NaN` and `inf`), a doubled comma and
+/// Rust's `Some(..)` around a handle.
+fn clean(l: &str) -> String {
+    let mut s = l.to_owned();
+    for key in ["\"rs_f\":[", "\"prim_f\":[", "\"st_f\":["] {
+        while let Some(a) = s.find(key) {
+            let end = s[a..].find(']').map_or(s.len(), |e| a + e + 1);
+            s.replace_range(a..end, "");
+        }
+    }
+    s.replace(",,", ",").replace("Some(", "").replace(')', "").replace(",}", "}")
 }

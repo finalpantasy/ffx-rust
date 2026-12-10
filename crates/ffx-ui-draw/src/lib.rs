@@ -1,4 +1,5 @@
 //! The native UI draw path (docs/formats/pc-ui-abc.md, "Milestone 1b").
+#![allow(clippy::many_single_char_names)]
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 pub mod swfshape;
 
@@ -9,7 +10,7 @@ pub mod swfshape;
 pub fn movie_bytes(name: &str) -> anyhow::Result<Vec<u8>> {
     use anyhow::Context;
     let game = std::env::var_os("FFX_GAME_DIR").context("set FFX_GAME_DIR")?;
-    let archive = ffx_vbf::Archive::open(&std::path::PathBuf::from(game).join("data/FFX_Data.vbf"))?;
+    let archive = ffx_vbf::Archive::open(std::path::PathBuf::from(game).join("data/FFX_Data.vbf"))?;
     let want = format!("ffx_data/gamedata/ps3data/flash/{}", name.to_ascii_lowercase());
     let e = archive
         .entries()
@@ -119,7 +120,7 @@ impl Native {
         Ok(Self { rt, shapes, bitmaps, fill_bitmap, movie, display, cache: HashMap::new() })
     }
 
-    /// One frame's GDraw calls (`IggyPlayerDraw`), for the nodes now.
+    /// One frame's `GDraw` calls (`IggyPlayerDraw`), for the nodes now.
     ///
     /// # Errors
     /// A node the slice cannot draw yet (non-bitmap fills, text, masks).
@@ -137,7 +138,7 @@ impl Native {
         let mut worlds: HashMap<&str, (World, bool)> = HashMap::new();
         let mut id = 1;
         for n in &nodes {
-            let (w, vis) = self.world(&worlds, n);
+            let (w, vis) = Self::world(&worlds, n);
             worlds.insert(&n.path, (w, vis));
             if !vis || !self.shapes.contains_key(&n.id) {
                 continue;
@@ -154,7 +155,7 @@ impl Native {
         Ok(())
     }
 
-    fn world(&self, worlds: &HashMap<&str, (World, bool)>, n: &Node) -> (World, bool) {
+    fn world(worlds: &HashMap<&str, (World, bool)>, n: &Node) -> (World, bool) {
         #[allow(clippy::cast_precision_loss)]
         let local = World { a: n.matrix.a, b: n.matrix.b, c: n.matrix.c, d: n.matrix.d, tx: n.matrix.tx as f32, ty: n.matrix.ty as f32 };
         let parent = n.path.rsplit_once('/').and_then(|(p, _)| worlds.get(p));

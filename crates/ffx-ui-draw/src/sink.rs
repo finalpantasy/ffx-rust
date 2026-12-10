@@ -1,4 +1,4 @@
-//! The GDraw function table as the native path drives it (`ffx-iggydump`'s
+//! The `GDraw` function table as the native path drives it (`ffx-iggydump`'s
 //! 35 slots; this first slice needs the ones a bitmap or solid-fill movie
 //! calls) and the recording sink.
 
@@ -94,6 +94,13 @@ pub trait GdrawSink {
     /// `MakeTextureBegin/End`: the handle.
     fn make_texture(&mut self, w: u32, h: u32, fmt: u32, flags: u32) -> u32;
     fn draw_indexed_triangles(&mut self, draw: &Draw);
+    /// `FilterQuad`: a filter pass over `rect` with the render state it is given.
+    fn filter_quad(&mut self, rect: [i32; 4], state: &RenderState);
+    /// `TextureDrawBufferBegin`: draws now go to an offscreen texture.
+    fn texture_draw_buffer_begin(&mut self, rect: [u32; 4], fmt: u32, flags: u32);
+    /// `TextureDrawBufferEnd`: the offscreen texture's handle.
+    fn texture_draw_buffer_end(&mut self, tex: u32);
+    fn free_texture(&mut self, tex: u32);
 }
 
 /// FNV-1a 64 over bytes (the compare's buffer fingerprint).
@@ -115,6 +122,23 @@ pub fn draw_line(d: &Draw) -> String {
     let bits = |v: &[f32]| v.iter().map(|f| format!("{:x}", f.to_bits())).collect::<Vec<_>>().join(",");
     let _ = write!(o, "] c28=[{}] matrix=[{}]", bits(&s.c28), bits(&s.matrix));
     o
+}
+
+/// The canonical text of a `FilterQuad` (rect, and the state fields the
+/// original's record decodes: texture, matrix, colour multiply, kind, blend).
+#[must_use]
+pub fn filter_line(r: [i32; 4], s: &RenderState) -> String {
+    let bits = |v: &[f32]| v.iter().map(|f| format!("{:x}", f.to_bits())).collect::<Vec<_>>().join(",");
+    format!(
+        "FilterQuad rect=[{},{},{},{}] tex=t{} kind={} blend={} matrix=[{}] cx_mul=[{}]",
+        r[0], r[1], r[2], r[3], s.tex, s.kind, s.blend, bits(&s.matrix), bits(&s.cx_mul)
+    )
+}
+
+/// The canonical text of a `TextureDrawBufferBegin`.
+#[must_use]
+pub fn tdb_begin_line(r: [u32; 4], fmt: u32, flags: u32) -> String {
+    format!("TextureDrawBufferBegin rect=[{:x},{:x},{:x},{:x}] fmt={fmt} flags={flags:x}", r[0], r[1], r[2], r[3])
 }
 
 /// Records every call as a canonical line.
@@ -170,6 +194,18 @@ impl GdrawSink for RecordSink {
     }
     fn draw_indexed_triangles(&mut self, d: &Draw) {
         self.lines.push(draw_line(d));
+    }
+    fn filter_quad(&mut self, r: [i32; 4], s: &RenderState) {
+        self.lines.push(filter_line(r, s));
+    }
+    fn texture_draw_buffer_begin(&mut self, r: [u32; 4], fmt: u32, flags: u32) {
+        self.lines.push(tdb_begin_line(r, fmt, flags));
+    }
+    fn texture_draw_buffer_end(&mut self, tex: u32) {
+        self.lines.push(format!("TextureDrawBufferEnd tex={tex}"));
+    }
+    fn free_texture(&mut self, tex: u32) {
+        self.lines.push(format!("FreeTexture tex={tex}"));
     }
 }
 

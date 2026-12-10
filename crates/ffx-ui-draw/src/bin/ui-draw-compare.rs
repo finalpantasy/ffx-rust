@@ -1,3 +1,4 @@
+#![allow(clippy::many_single_char_names)]
 //! Plays a translated movie natively into a `RecordSink` and compares the
 //! call stream with `ffx-iggydump`'s jsonl of the original.
 //!
@@ -25,7 +26,10 @@ fn main() -> Result<()> {
     let mut got: Vec<Vec<String>> = vec![std::mem::take(&mut sink.lines)];
     for _ in 0..frames {
         n.rt.tick();
-        n.draw(&mut sink)?;
+        if let Err(e) = n.draw(&mut sink) {
+            // keep comparing: the first difference then names what is not drawn yet
+            sink.lines.push(format!("NOT DRAWN: {e}"));
+        }
         got.push(std::mem::take(&mut sink.lines));
     }
 
@@ -44,7 +48,7 @@ fn main() -> Result<()> {
         want.push(orig::file(&dir, &format!("frame{k:03}.jsonl"))?);
     }
 
-    orig::rebase_handles(&mut want);
+    let _ = orig::rebase_handles(&mut want);
     let (mut calls, mut diffs) = (0usize, 0usize);
     for (k, (g, w)) in got.iter().zip(&want).enumerate() {
         calls += w.len();
