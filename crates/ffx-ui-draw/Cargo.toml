@@ -1,0 +1,20 @@
+[package]
+name = "ffx-ui-draw"
+description = "The native UI draw path: display list to GDraw calls (GdrawSink), a recording sink and the call-stream compare against ffx-iggydump"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+ffx-iggy-draw = { path = "../ffx-iggy-draw" }
+ffx-ui-native = { path = "../ffx-ui-native" }
+ffx-ui-rt = { path = "../ffx-ui-rt" }
+ffx-vbf = { path = "../ffx-vbf" }
+serde_json.workspace = true
+swf = { git = "https://github.com/yutamago/ruffle", rev = "88ad6cf47337648eaac744fb38d87b066c50b27c" }
+
+[lints]
+workspace = true
