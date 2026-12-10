@@ -396,4 +396,112 @@ mod tests {
         );
         assert_eq!(v.gain, [0.0; 2]);
     }
+
+    /// A mono ramp wave (frame `i` holds `i`), mixed at a steady unit gain
+    /// on the left (the raw mode's mono side), so an output frame is its
+    /// source position's sample.
+    fn ramp_voice(frames: usize, rate: u32, looped: Option<(u32, u32)>) -> Voice {
+        let pcm = (0..frames).map(|i| i16::try_from(i).unwrap()).collect();
+        let wave = Arc::new(Wave {
+            pcm,
+            channels: 1,
+            rate,
+            frames: u32::try_from(frames).unwrap(),
+            looped,
+        });
+        let mut v = Voice::new(wave, looped.is_some());
+        v.gain = [1.0, 0.0];
+        v
+    }
+
+    /// The loop rule of audio-platform.md ("Loops", measured on `50027_0`
+    /// and `35110_1`): the first pass ends at the end point rounded up to a
+    /// block, every later pass starts at the start point rounded up and
+    /// lasts the loop's length rounded up. Here 70..=200 (131 frames):
+    /// the first pass plays 0..256, the next ones 128..320. No replay
+    /// reaches a loop inside its window; this is the rule's arithmetic.
+    #[test]
+    fn a_loop_runs_on_whole_blocks() {
+        let mut v = ramp_voice(512, RATE, Some((70, 200)));
+        let mut out = vec![0.0f32; 2 * (256 + 2 * 192)];
+        v.mix(&mut out);
+        let got: Vec<u32> = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|f| (f[0] * 32768.0).round() as u32)
+            .collect();
+        let want: Vec<u32> = (0..256).chain(128..320).chain(128..320).collect();
+        assert_eq!(got, want);
+        assert!(!v.ended);
+    }
+
+    /// Points already on a block boundary play as they are (`35110_1`,
+    /// 90176..=110143 in the data): 128..=255 loops 0..256, then 128..256.
+    #[test]
+    fn a_loop_on_block_boundaries_is_not_stretched() {
+        let mut v = ramp_voice(512, RATE, Some((128, 255)));
+        let mut out = vec![0.0f32; 2 * (256 + 128)];
+        v.mix(&mut out);
+        let got: Vec<u32> = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|f| (f[0] * 32768.0).round() as u32)
+            .collect();
+        let want: Vec<u32> = (0..256).chain(128..256).collect();
+        assert_eq!(got, want);
+    }
+
+    /// A loop-less looping wave (a `loop` event whose sample has no loop
+    /// chunk) wraps over the whole wave: 0..frames again and again.
+    #[test]
+    fn a_looping_wave_without_loop_points_wraps_whole() {
+        let mut v = ramp_voice(128, RATE, None);
+        v.looping = true;
+        let mut out = vec![0.0f32; 2 * 300];
+        v.mix(&mut out);
+        let got: Vec<u32> = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|f| (f[0] * 32768.0).round() as u32)
+            .collect();
+        let want: Vec<u32> = (0..300).map(|i| i % 128).collect();
+        assert_eq!(got, want);
+    }
+
+    /// Rates other than 48 kHz (the 44.1 kHz music, the 32 kHz shout
+    /// bank): output frame `k` reads source position `k x rate / 48000`,
+    /// linearly interpolated, so a ramp wave comes out as the position
+    /// itself.
+    #[test]
+    fn other_rates_interpolate_linearly() {
+        for rate in [32_000_u32, 44_100, 24_000] {
+            let mut v = ramp_voice(2000, rate, None);
+            let mut out = vec![0.0f32; 2 * 600];
+            v.mix(&mut out);
+            for (k, f) in out.as_chunks::<2>().0.iter().enumerate() {
+                let want = k as f64 * f64::from(rate) / 48_000.0;
+                let got = f64::from(f[0]) * 32768.0;
+                assert!((got - want).abs() < 1e-3, "{rate} Hz frame {k}: {got} vs {want}");
+                assert_eq!(f[1], 0.0, "mono waves play on the left only (raw mode)");
+            }
+        }
+    }
+
+    /// Many voices at once add (no limiter in the mixer): 40 voices of the
+    /// same quarter-scale sample at a steady unit gain make 40 x the
+    /// sample, past full scale (the output stage clamps).
+    #[test]
+    fn concurrent_voices_add_without_a_limiter() {
+        let mut out = vec![0.0f32; 2 * 8];
+        for _ in 0..40 {
+            let mut v = Voice::new(wave(2), false);
+            v.gain = [1.0, 1.0];
+            v.mix(&mut out);
+        }
+        assert_eq!(out[0], 40.0 * 0.5);
+        assert_eq!(out[1], 40.0 * 0.5);
+    }
 }

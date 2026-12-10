@@ -662,3 +662,45 @@ mismatched): FEV events and banks the six replays never start, 3D/reverb
 sends beyond the footstep events, and mixes with more than a handful of
 concurrent voices. Extending the gate needs new replays and FMOD
 references.
+
+### Audio coverage map (2026-12-09, audio-cover)
+
+`cargo run --release -p ffx-sound --example audio-coverage -- [--banks]
+[--unreached <file>] [host log...]` (`FFX_GAME_DIR` set) reads every `.fev`
+of `FFX_Data.vbf` at run time (US voice and SFX; JP holds the same events)
+and subtracts the events the host logs started (`FFX_HOST_EVENT_TRACE=1`,
+lines `start project/group/name`; `ffx_sound::coverage`). Names stay on the
+player's disk: `--unreached` writes a local file that is never committed.
+
+Events in the game (US): 16,548 in 630 projects: music 89, voice 8,839,
+SFX loop group 984, SFX one-shot group 6,636. Events the six audio replays
+start: not measured yet. The 12-09 run of the six replays (host exe of
+`m5-audio`, 11 of 12 comparisons identical; `battle-ifrit` differed in
+length, to be rechecked on fork main) logged no `fmod:` lines even with
+`FFX_HOST_EVENT_TRACE=1` exported: the notes probably need `FFX_HOST_NOTES`
+as well. Rerun with both set and pass the six `ffx-rust.log` files to the
+tool to fill in the reached column.
+
+Plan per group (replays that exist; "new" needs a new replay and FMOD
+references):
+
+| Group | Reached by | Plan |
+|---|---|---|
+| music | event-besaid, battle-attack, menu-browse | other tracks: devsave replays (`devsave-12-liki`, `-22-luca`, `-51-thunder`, `-73-bevelle`, `-92-gagazet`, `-109-sin`) each start their area's track; new FMOD references needed |
+| voice | event-besaid (field), battle-shout (shout bank) | the other voice banks: new event replays; `jpvoice-gen.sh` scenes check lengths only |
+| SFX one-shot | menu-browse (menu), battle-attack, battle-ifrit | field SFX: devsaves; battle SFX: `battle-magic`, `battle-overdrive`; new references |
+| SFX loop (ambience) | none known | devsaves in outdoor areas; new replay |
+
+Event features the data and the game leave out, so nothing is unproven there:
+no event has 3D, parameters, fades, pitch, randomisation or reverb (every
+event is simple, one layer, one wave; the game imports no `EventParameter`,
+`EventReverb` or 3D call), and the game's 3D (`foot3d`) is volume and pan
+by `Channel::setPan`. What remains: pan in the stereo speaker mode (tested
+against probe values), loops (`a_loop_runs_on_whole_blocks`,
+`a_loop_on_block_boundaries_is_not_stretched`,
+`a_looping_wave_without_loop_points_wraps_whole`: the block rounding rule),
+other source rates (`other_rates_interpolate_linearly`: 32, 44.1 and
+24 kHz), and many voices at once (`concurrent_voices_add_without_a_limiter`).
+Not implemented: the per-event `max_playbacks` limit (the engine ignores
+it; the game limits 5 instances per sequence itself, the loop group's 1 is
+FMOD's steal rule), which no replay checks.

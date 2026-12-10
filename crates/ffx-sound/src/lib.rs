@@ -10,6 +10,7 @@
 //! output ([`mixer`]) and the offline replay of an FMOD call log through
 //! it ([`replay`]).
 
+pub mod coverage;
 pub mod fev;
 pub mod ffxfmod;
 pub mod fmod;
