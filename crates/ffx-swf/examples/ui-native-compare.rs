@@ -28,12 +28,22 @@ enum Step {
     Tick(usize),
     /// `IggyPlayerCallFunctionRS(name, ..)` with string arguments.
     Call(&'static str, &'static [&'static str]),
+    /// A call with typed arguments (the Esc menu's numbers and flags).
+    CallA(&'static str, &'static [A]),
     /// `OnPlay(0, tip)`, `IggyPlayerGotoFrameRS(0, 0)`, ticks until 2
     /// after `Hide` (`TipSystem::PlayTip`).
     Tip(&'static str),
     /// Ticks until both players have called this external function (at
     /// most the count given).
     UntilCall(&'static str, usize),
+}
+
+/// A typed external-call argument.
+#[derive(Clone, Copy)]
+enum A {
+    N(f64),
+    S(&'static str),
+    B(bool),
 }
 
 const TIP_MOVIES: &[&str] = &["box.swf", "box_kr.swf", "box_ch.swf"];
@@ -99,6 +109,33 @@ const PAUSE: &[Step] = &[
     Step::Tick(20),
     Step::Call("hidePause", &[]),
     Step::Tick(30),
+];
+/// `escmenu`: the start-up calls, then `showEscMenu` and the keys
+/// (`FFEscMenu_update`), as `iggydump`'s `ESC` script.
+const ESC: &[Step] = &[
+    Step::CallA("SetLanguage", &[A::S("INT")]),
+    Step::CallA(
+        "setHomePage",
+        &[A::S("Resume"), A::S("Settings"), A::S("Quit"), A::S("Keys"), A::S("Pad")],
+    ),
+    Step::CallA("setSysSettingPage", &[A::S("System"), A::S("Audio"), A::S("Video")]),
+    Step::CallA("setAudioPage", &[A::S("Audio")]),
+    Step::CallA("setVideoPage", &[A::S("Video")]),
+    Step::CallA("setMouseVisible", &[A::B(true)]),
+    Step::CallA(
+        "addAudioPageItem",
+        &[A::N(0.0), A::S("Music"), A::S("50"), A::S("100"), A::N(100.0), A::S("cb")],
+    ),
+    Step::Tick(2),
+    Step::CallA("showEscMenu", &[]),
+    Step::Tick(30),
+    Step::CallA("setHelpText", &[A::S("Help text")]),
+    Step::CallA("nextItem", &[]),
+    Step::Tick(10),
+    Step::CallA("confirmSelect", &[]),
+    Step::Tick(30),
+    Step::CallA("showPopUpStd", &[A::S("Popup")]),
+    Step::Tick(20),
 ];
 const MAX_TICKS: usize = 400;
 
@@ -369,12 +406,18 @@ impl Pair<'_> {
 
     fn call(&mut self, f: &str, args: &[Value], rargs: Vec<RValue>) -> Result<()> {
         let r = self.rt.call(f, args);
+        let missing = self.st.call_values(f, rargs) == RValue::Null;
+        if missing {
+            // not offered by the movie (the game's own calls to such
+            // functions do nothing in Ruffle): native must agree
+            if r.is_some() {
+                self.out.diffs.push(format!("{f}: native has it, Ruffle not"));
+            }
+            return Ok(());
+        }
         if !matches!(r, Some(Ok(_))) {
             // recorded, not fatal: the other runs still report
             self.out.diffs.push(format!("{f}: native {r:?}"));
-        }
-        if self.st.call_values(f, rargs) == RValue::Null {
-            bail!("{}: Ruffle has no {f}", self.name);
         }
         self.check(f);
         Ok(())
@@ -388,6 +431,25 @@ impl Pair<'_> {
                 let r = args
                     .iter()
                     .map(|a| RValue::String((*a).to_owned()))
+                    .collect();
+                self.call(f, &n, r)?;
+            }
+            Step::CallA(f, args) => {
+                let n: Vec<Value> = args
+                    .iter()
+                    .map(|a| match a {
+                        A::N(x) => Value::Number(*x),
+                        A::S(s) => Value::str(s),
+                        A::B(b) => Value::Bool(*b),
+                    })
+                    .collect();
+                let r = args
+                    .iter()
+                    .map(|a| match a {
+                        A::N(x) => RValue::Number(*x),
+                        A::S(s) => RValue::String((*s).to_owned()),
+                        A::B(b) => RValue::Bool(*b),
+                    })
                     .collect();
                 self.call(f, &n, r)?;
             }
@@ -507,6 +569,7 @@ fn main() -> Result<()> {
     }
     plays.push(("chocobo.swf", "autosave".into(), CHOCOBO.to_vec()));
     plays.push(("openingscreen.swf", "until Finish".into(), OPENING.to_vec()));
+    plays.push(("escmenu.swf", "pages".into(), ESC.to_vec()));
     plays.push(("pausemenu.swf", "show/hide".into(), PAUSE.to_vec()));
     let mut total = 0;
     for (name, what, steps) in &plays {

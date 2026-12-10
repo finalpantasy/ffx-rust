@@ -1035,3 +1035,35 @@ upload function in the slice), the draw's primitive words (pointers). Not
 drawn yet (the slice errors out): masks, blends, filters, gradient and
 solid fills, text. For `box`: those four plus the 45 vertex buffers and
 glyph shapes.
+## Milestone 6: `escmenu` (in progress, 2026-12-09)
+
+`abc-survey` (before): `escmenu.swf` 5 kinds (LookupSwitch 49, BitOr 2,
+LShift 4, PushInt 2, RShift 2). `LookupSwitch` is a stale survey entry: the
+translator has handled it since milestone 4 (`pausemenu` still lists 5).
+
+Added: `PushInt`/`PushUint`, `BitAnd`/`BitOr`/`BitXor`/`BitNot`,
+`LShift`/`RShift`/`URShift`; a branch to the end of the code (dead code after
+a return, `Main/m4588`) lands on a synthetic `returnvoid`; `Array.concat`,
+`slice`, `splice`, `lastIndexOf`, `shift`, `unshift`, `reverse` and the global
+`isNaN`/`parseInt` (`ffx-ui-rt/src/flash_array.rs`). `escmenu.swf` is
+translated (4,671 methods, 71,443 ops, 143,894 lines of method code, 2.01
+lines/op, 5.5 MB of source; translating all 15 movies 2.5 s) and in `NATIVE`.
+`ui-native-compare` plays it with the calls `iggydump`'s `ESC` script makes
+(`Step::CallA`, typed arguments); a function the movie does not offer
+(`addAudioPageItem`: Ruffle answers null) is not a difference when native
+also has none.
+
+Result: the 18 earlier runs stay at 0; `escmenu.swf pages: 103 steps
+compared, 116 differences, 1 native error` (TOTAL 117). The root fails to
+build (`root: ReferenceError #1065: Variable ColorMatrixFilter is not
+defined`; before the Array additions `concat is not a function`), so native
+shows 30 nodes where Ruffle has the whole menu.
+
+Next causes, in order (names `escmenu` calls that the runtime lacks):
+`flash.filters` (`ColorMatrixFilter`, `filters` property), `Math`
+(`abs`/`max`), `TextFormat`/`TextField` (`htmlText`, `setTextFormat`,
+`getNewTextFormat`, `textWidth`, `getTextExtent`), `getChildByName`,
+`contains`, `addChildAt`, `nextFrame`, `gotoAndStop`, `hitTestPoint`,
+`getBounds`, `stage.focus`, `Sound`, `trace`, `addCallback` on the root's
+`ExternalInterface`. New runtime classes go in new files
+(`flash_text.rs`, `flash_display_extra.rs`).

@@ -946,6 +946,8 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
             ops.push((at, op, r.pos(code)));
         }
         *ops_total += ops.len();
+        // a branch to the end of the code (dead code after a return) lands here
+        ops.push((code.len(), Op::ReturnVoid, code.len()));
         let at_pos: BTreeMap<usize, usize> = ops
             .iter()
             .enumerate()
@@ -956,7 +958,7 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
             usize::try_from(p)
                 .ok()
                 .and_then(|p| at_pos.get(&p).copied())
-                .with_context(|| format!("{label}: branch into an instruction"))
+                .with_context(|| format!("{label}: branch into an instruction (end {end} off {off} -> {p}, code len {}, nearest {:?})", code.len(), at_pos.range(..=(p as usize)).next_back()))
         };
         let mut flows = Vec::with_capacity(ops.len());
         for (start, op, end) in &ops {
@@ -1312,6 +1314,54 @@ fn m{}(_: &mut Rt, _: Value, _: &[Value]) -> AsResult<Value> {{ Err(AsError(\"Ty
                     .unwrap_or(f64::NAN);
                 format!("s{d} = Value::Number(f64::from_bits({:#x}));", v.to_bits())
             }
+            Op::PushInt { value } => {
+                let v = self
+                    .abc
+                    .constant_pool
+                    .ints
+                    .get((value.0 as usize).wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(0);
+                format!("s{d} = Value::Int({v});")
+            }
+            Op::PushUint { value } => {
+                let v = self
+                    .abc
+                    .constant_pool
+                    .uints
+                    .get((value.0 as usize).wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(0);
+                format!("s{d} = Value::Number({v}_f64);")
+            }
+            Op::BitAnd | Op::BitOr | Op::BitXor => {
+                let sym = match op {
+                    Op::BitAnd => "&",
+                    Op::BitOr => "|",
+                    _ => "^",
+                };
+                format!(
+                    "s{0} = Value::Int(rt.to_int32(&s{0})? {sym} rt.to_int32(&s{1})?);",
+                    d - 2,
+                    d - 1
+                )
+            }
+            Op::LShift => format!(
+                "s{0} = Value::Int(rt.to_int32(&s{0})?.wrapping_shl(rt.to_int32(&s{1})?.cast_unsigned() & 31));",
+                d - 2,
+                d - 1
+            ),
+            Op::RShift => format!(
+                "s{0} = Value::Int(rt.to_int32(&s{0})?.wrapping_shr(rt.to_int32(&s{1})?.cast_unsigned() & 31));",
+                d - 2,
+                d - 1
+            ),
+            Op::URShift => format!(
+                "s{0} = Value::Number(f64::from(rt.to_int32(&s{0})?.cast_unsigned().wrapping_shr(rt.to_int32(&s{1})?.cast_unsigned() & 31)));",
+                d - 2,
+                d - 1
+            ),
+            Op::BitNot => format!("s{0} = Value::Int(!rt.to_int32(&s{0})?);", d - 1),
             Op::PushNaN => format!("s{d} = Value::Number(f64::NAN);"),
             Op::IncLocalI { index } => {
                 format!("l{index} = Value::Int(rt.to_int32(&l{index})?.wrapping_add(1));")
@@ -1484,6 +1534,8 @@ impl Translator<'_> {
             | Op::FindProperty { .. }
             | Op::PushByte { .. }
             | Op::PushShort { .. }
+            | Op::PushInt { .. }
+            | Op::PushUint { .. }
             | Op::PushString { .. }
             | Op::PushNull
             | Op::PushUndefined
@@ -1565,6 +1617,8 @@ impl Translator<'_> {
             Op::GetGlobalScope | Op::HasNext2 { .. } => (0, 1),
             Op::NextName | Op::NextValue => (2, 1),
             Op::LookupSwitch(_) => (1, 0),
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::LShift | Op::RShift | Op::URShift => (2, 1),
+            Op::BitNot => (1, 1),
             Op::ConstructProp { index, num_args } => {
                 (*num_args as usize + 1 + self.rt_name(*index), 1)
             }

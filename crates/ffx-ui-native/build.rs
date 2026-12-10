@@ -23,6 +23,7 @@ const NATIVE: &[&str] = &[
     "chocobo.swf",
     "openingscreen.swf",
     "pausemenu.swf",
+    "escmenu.swf",
 ];
 
 #[allow(clippy::cast_precision_loss)]

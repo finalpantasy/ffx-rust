@@ -16,6 +16,7 @@ use std::fmt;
 use std::rc::Rc;
 
 mod events;
+mod flash_array;
 mod lang;
 
 /// A translated method: `this`, the arguments (missing ones read as
@@ -2030,6 +2031,9 @@ impl Rt {
             return r;
         }
         if matches!(self.objs[o as usize].kind, Kind::Array(_)) {
+            if let Some(r) = self.array_extra(name, o, args) {
+                return r;
+            }
             return self.array_builtin(name, o, args);
         }
         match name {

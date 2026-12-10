@@ -355,7 +355,7 @@ impl Rt {
                 if let Ok(i) = name.parse::<usize>() {
                     return Some(Ok(items.get(i).cloned().unwrap_or_default()));
                 }
-                let n = *["push", "pop", "join", "indexOf"]
+                let n = *["push", "pop", "join", "indexOf", "concat", "slice", "splice", "lastIndexOf", "shift", "unshift", "reverse"]
                     .iter()
                     .find(|k| **k == name)?;
                 Some(Ok(self.obj(None, Kind::Builtin { name: n, this })))
@@ -645,6 +645,8 @@ impl Rt {
 const GLOBAL_FNS: &[&str] = &[
     "getDefinitionByName",
     "getTimer",
+    "isNaN",
+    "parseInt",
     "int",
     "uint",
     "String",
@@ -754,6 +756,7 @@ impl Rt {
     ) -> Option<AsResult<Value>> {
         let a0 = super::arg(args, 0);
         Some(match name {
+            "isNaN" | "parseInt" => return self.global_extra(name, args),
             "getTimer" => Ok(Value::Int(self.clock_ms as i32)),
             "int" => self.to_int32(&a0).map(Value::Int),
             "uint" => self.coerce(a0, "uint"),
