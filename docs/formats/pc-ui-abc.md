@@ -1035,3 +1035,92 @@ upload function in the slice), the draw's primitive words (pointers). Not
 drawn yet (the slice errors out): masks, blends, filters, gradient and
 solid fills, text. For `box`: those four plus the 45 vertex buffers and
 glyph shapes.
+
+## Iggy as the parity reference (iggyref, 2026-12-09)
+
+Ruffle stood in for Iggy until now. The real player (`iggy_w32.dll`, the
+game's own copy) is now the reference.
+
+**Observation method.** The DLL exports no display-list call
+(`IggyPlayerGetDisplayList` and the like do not exist among its 200-odd
+exports). The draw stream carries matrices but no instance identity, and the
+player's internal list would need its layout read first. The cheapest
+reliable read is Iggy's public value API, which exposes the AS3 properties of
+a named display object: `IggyPlayerRootPath` (`@4`),
+`IggyValuePathMakeNameRef` (`@12`: result, parent, UTF-8 name),
+`IggyValueGetF64RS` / `GetBooleanRS` (`@16`: path, 0, name, out; 0 means
+success). Per instance it returns `x`, `y`, `scaleX`, `scaleY`, `rotation`,
+`alpha`, `visible`, `currentFrame`, `numChildren`, `width`, `textWidth`, and
+`root/stage` gives `stageWidth` / `stageHeight`. Limit: only instances with
+instance names (a path of names); depth-numbered children (`@n` in the
+native snapshot) cannot be addressed this way. Reaching them needs
+`IggyPlayerCallMethodRS` (`getChildAt`) with a temporary ref turned into a
+path (`IggyValueRefFromTempRef` / `IggyValuePathFromRef`, as the game's
+wrappers do): not built.
+
+**Tools.**
+
+- `ffx-iggydump iggyref <movie.swf> <dir>` (`crates/ffx-iggydump/src/iggyref.rs`,
+  i686 build): reads `<dir>/script.txt` (`tick`, `goto n`,
+  `call <name> n:/s:/b:<arg>..`) and `<dir>/paths.txt`; plays the movie as the
+  game does (create, `InitializeAndTickRS`, `Play`, display size, then each
+  line; a tick is `ReadyToTick`, `TickRS`, `Draw`) and writes `iggy.jsonl`,
+  one line after creation and after every script line.
+- `cargo run --release -p ffx-ui-native --example ui-iggy-compare -- record <out>`
+  plays the 15 compared runs natively (the sequences of `ui-native-compare`),
+  writing the expanded script, the named paths and `native.jsonl`; then
+  `... -- diff <out> [movie..]` compares native and Iggy step by step
+  (tolerance 1e-3, 0.06 px on widths, 0.01 degrees on rotation).
+
+**Result (15 runs, `box`, `box_kr`, `box_ch`, 7 icons, `speed_2`, `speed_4`,
+`chocobo`, `openingscreen`, `pausemenu`; named instances only).**
+
+| run | steps | differences vs Iggy |
+|---|---|---|
+| 7 icons, `speed_2`, `speed_4` | 31 to 65 each | 0 each |
+| `pausemenu` | 147 | 0 (only `root` is named: weak) |
+| `chocobo` | 161 | 80 (`width` of `root`/`_bird` only) |
+| `box` / `box_kr` / `box_ch` | 42 / 44 / 38 | 471 / 489 / 435 |
+| `openingscreen` | 265 | 0 up to step 154, 1,322 from step 155 |
+
+**Answers to the open questions.**
+
+1. Hold after a goto from a callback (and the tip's `GotoFrameRS`): not as
+   native and Ruffle. In `box` the root clip sits on frame 1 after `OnPlay`
+   and `IggyPlayerGotoFrameRS(0, 0)` in both; on the first tick native goes to
+   frame 2, Iggy stays on frame 1, and Iggy trails by exactly one frame to
+   the end of the run (steps 3 to 41: frame, `y` and `alpha` of `bg` and
+   `textboxmc` all one step behind). So Iggy holds the playhead for one more
+   tick after that sequence; `Hide` therefore comes one tick later than the
+   native run's. `ready` from `IggyPlayerReadyToTick` was 0 on 263 of 264
+   ticks and ticks advanced anyway: it does not gate. Not separated yet: the
+   hold from `OnPlay`'s own `gotoAndPlay` and from the host's goto (a script
+   with one and not the other settles it). `pausemenu`'s `showPause` goto
+   cannot be seen (`root` has one frame; the clip it moves is unnamed).
+2. Frame-script order for a child placed on its parent's new frame, twip
+   rounding of `x`/`y`, `visible` before SWF 11, replace on an empty depth,
+   for-in order, `getDefinitionByName` on a missing class, `enterFrame` order:
+   no run exercises them through a named instance, so no answer. The 7 icons,
+   2 speed movies and `chocobo` (timeline, `visible`, matrices, frames) agree
+   with the native runtime at 1e-3, so the plain timeline model is right.
+   Iggy returns `x`/`y` as `f32` of twips / 20 (`-0.05000000074505806`).
+3. Morph width: `chocobo`'s `root` and `_bird` `width` differ from step 4 on
+   (native 56.5, 58.15; Iggy 66.36, 65.77), everything else in the movie
+   matches. Candidate cause: bounds of morph shapes or strokes in Iggy's
+   `width`; not isolated.
+
+**New differences found (not in the list, not fixed here).**
+
+- Text metrics: `textWidth` of the tip differs (box 270.1 native / 268.34
+  Iggy; kr 208.0 / 208.81; ch 208.0 / 207.5), so the background's `scaleX`
+  differs (1.3695 / 1.3743; ch 1.1227 / 1.4372) and the text width the movie
+  scales to is not Iggy's. The runtime's font metrics are Ruffle-like.
+- Text field `y`: Iggy reports 2.0 px less than the placement matrix for
+  `box`'s `textbox` (`-10.9` / `-8.9`; kr, ch `-1.9` / `0.1`).
+- `openingscreen` from step 155 (when `autosave` is placed): Iggy has
+  `autosave` at y 0 and `cho` at (241.7, 72.75); native has y 440.3 and
+  (932.85, 122.2); `text1/textField` x is -280.0 in Iggy, -960 native. The
+  stage is 1920 x 1080 in Iggy as in native, so the cause is elsewhere
+  (a frame script or `Environment` value that Iggy runs differently); not
+  traced.
+- `numChildren` of a text field: Iggy has none (null), native 0.

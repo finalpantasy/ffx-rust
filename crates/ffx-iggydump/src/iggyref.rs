@@ -108,10 +108,14 @@ impl Reader {
     unsafe fn observe(&mut self, paths: &[String]) -> String {
         let mut s = String::from("{");
         let mut first = true;
-        if let (Some(w), Some(h)) = (
-            self.num("root/stage", "stageWidth"),
-            self.num("root/stage", "stageHeight"),
-        ) {
+        // SAFETY: as below.
+        let (sw, sh) = unsafe {
+            (
+                self.num("root/stage", "stageWidth"),
+                self.num("root/stage", "stageHeight"),
+            )
+        };
+        if let (Some(w), Some(h)) = (sw, sh) {
             let _ = write!(s, "\"@stage\":[{w:?},{h:?}]");
             first = false;
         }

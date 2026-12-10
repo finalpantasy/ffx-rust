@@ -1988,8 +1988,11 @@ dependencies = [
 name = "ffx-ui-native"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "ffx-ui-abc",
  "ffx-ui-rt",
+ "ffx-vbf",
+ "serde_json",
 ]
 
 [[package]]

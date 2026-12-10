@@ -342,7 +342,7 @@ fn diff(out: &Path, name: &str, show: usize) -> Result<usize> {
                 continue;
             };
             for k in 0..11 {
-                let (x, y) = (nv[k], gv[k]);
+                let (x, y) = (nv.get(k).copied().flatten(), gv.get(k).copied().flatten());
                 let bad = match (x, y) {
                     (Some(x), Some(y)) => {
                         let tol = if k == 4 { 0.01 } else if k >= 9 { 0.06 } else { 1e-3 };
