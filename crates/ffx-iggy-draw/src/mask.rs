@@ -1,11 +1,11 @@
 //! Iggy's mask slots and stencil bits (`iggy_w32.dll` 1.2.37).
 //!
-//! FFX.exe leaves GDraw slots 28 and 29 (`DrawMaskBegin`, `DrawMaskEnd`,
+//! FFX.exe leaves `GDraw` slots 28 and 29 (`DrawMaskBegin`, `DrawMaskEnd`,
 //! the `iggy_start_masking` / `iggy_end_masking` callbacks at `0x1003d390`
 //! and `0x1003d490`) null, so Iggy sends no mask calls at all. A mask is
 //! only stencil bits in the render state of the ordinary draws
 //! (`+0x10` test mask, `+0x11` write mask) plus `ClearStencilBits`
-//! (GDraw slot 5). This module is the bookkeeping behind those bytes: the
+//! (`GDraw` slot 5). This module is the bookkeeping behind those bytes: the
 //! 8 slots (player `+0x1cf4`, one `i16` each) and the per-level byte block
 //! (player `+0x1a14 + level * 0x1c`).
 //!
@@ -20,12 +20,12 @@
 //! | `+7` | bits freed since the last clear | free sets, clear resets |
 //!
 //! Functions: alloc `0x10016690`, finish `0x100167a0`, free `0x10016750`,
-//! clear `0x1007e300` (calls GDraw `ClearStencilBits(+7)`, then every slot
+//! clear `0x1007e300` (calls `GDraw` `ClearStencilBits(+7)`, then every slot
 //! below -1 becomes -1), render state from the block `0x1007e100`, level
 //! push `0x1007e370` (copies `+0`, `+4`, `+7` from the level below, `+5`
 //! and `+6` start at 0).
 
-/// Stencil bits (slots) the game's GDraw reports.
+/// Stencil bits (slots) the game's `GDraw` reports.
 pub const SLOTS: usize = 8;
 
 /// Slot value: freed, bit still set in the stencil buffer.
@@ -121,10 +121,10 @@ impl Masks {
     pub fn alloc(&mut self, id: i16) -> Option<(u8, Option<u8>)> {
         let mut dirty: Option<usize> = None;
         let mut pick: Option<usize> = None;
-        for i in 0..SLOTS {
-            if self.slot[i] < 0 {
+        for (i, &s) in self.slot.iter().enumerate() {
+            if s < 0 {
                 dirty = Some(i);
-                if self.slot[i] == FREE {
+                if s == FREE {
                     pick = Some(i);
                     break;
                 }
@@ -163,7 +163,7 @@ impl Masks {
     }
 }
 
-/// What the GDraw stub sees, in order.
+/// What the `GDraw` stub sees, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A draw's render state `+0x10` (test) and `+0x11` (write).
@@ -190,7 +190,7 @@ fn add(t: &mut (u32, u32), ok: bool) {
 
 /// Replays one frame's captured stream through [`Masks`]. Allocation is
 /// read from a write mask appearing, finish from it ending, and free after
-/// the last draw that tests the bit (Iggy's frees are not visible to GDraw).
+/// the last draw that tests the bit (Iggy's frees are not visible to `GDraw`).
 #[must_use]
 pub fn replay(events: &[Event]) -> Tally {
     let mut t = Tally::default();

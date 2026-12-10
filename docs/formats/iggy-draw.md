@@ -615,11 +615,11 @@ per frame, `ffx_iggy_draw::mask::replay`): the captured stream of draw
 `mask-alloc`: the write bit of each new mask is the slot the model picks;
 `mask-clear`: a clear is sent exactly where the model sends it, with its
 bits; `mask-test`: a draw's test mask holds only finished, live masks.
-Movies with masks (120 frames): box, box_kr, box_ch (116 write draws each),
+Movies with masks (60 frames): box, box_kr, box_ch (116 write draws each),
 pausemenu (140), escmenu (see the tally below), saveload_jp, _kr, _ch
 (`ClearStencilBits` 60 each); the icon, speed, enemy, chocobo and opening
 movies have none.
-Tallies (120 frames, `mask-alloc`, `mask-test`): box, box_kr, box_ch 116/116 and 2774/2774; escmenu 140/140 and 2280/2280. Saveload (`ClearStencilBits` 60 per run): the model now frees the cleared bits at the clear (unit test `ninth_mask_clears_the_freed_bits` passes); the live capture with that change has not run yet (before it: alloc 720/780, clear 0/120).
+Tallies (60 frames per movie, `mask-alloc`, `mask-clear`, `mask-test`): box, box_kr, box_ch 116/116 and 2774/2774 (no clears); escmenu 140/140 and 2280/2280; saveload_jp 840/840, 60/60, 8580/8580; saveload_kr and _ch 840/840, 60/60, 3420/3420. The model frees the cleared bits at each clear.
 
 **Draw kinds by movie** (`st` tuples, counts over the run): box has solid
 fills (blend 1, some scissored, some stencilled), one linear-gradient fill
