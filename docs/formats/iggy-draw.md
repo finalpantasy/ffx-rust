@@ -980,7 +980,41 @@ matrix (start, or end blended `(end - start) * ratio + start`), then writes
 `+0x50..+0x6c` scaled by 2^-14 (radial, focal) or, for linear, only the first
 row by 2^-15 with `+0.5` on `+0x5c`. A colour transform (argument 5, `+2`
 set) multiplies `+0x30..` and clamps (alpha to `[0, 1]`).
-`crates/ffx-iggy-draw/src/gradient.rs` holds this as pure Rust. Status: ported
-from the decompile only; the compare stage (hook `0x10093070`, run the port on
-the record bytes, compare `+0x08..+0x7c`) and the ramp texture are not done.
-The runtime-rectangle derivation and buffered-draw arguments are not started.
+`crates/ffx-iggy-draw/src/gradient.rs` holds the solid and gradient part as
+pure Rust; the dump stage `fillstyle` (`crates/ffx-iggydump/src/fillstyle.rs`)
+wraps the three call sites of `0x10093070` with a naked trampoline (the
+function reads the caller's ESI/EDI, so a plain Rust forwarder crashes it on
+bitmap fills), runs the port on the 0x40-byte record, the ratio and the
+colour transform, and compares texgen on, kind, wrap, blend, the add pointer
+(`+0x18`), the colour (`+0x30..`), the texgen planes (`+0x50..+0x6c`) and,
+for focal, `+0x70..`. Solid fills leave `+0x50..` untouched garbage, so only
+the first nine words are compared there. Two details found by the compare:
+the matrix terms use `xorps` negation and the NaN sign of a singular
+gradient matrix (`0xffc00000` versus `0x7fc00000`) shows in the words, so the
+port flips the sign bit by hand and keeps LLVM from folding `-(x*y) - z`.
+Result (this run, 60 frames, openingscreen 10), `fillstyle-solid` /
+`fillstyle-gradient`: box, box_kr, box_ch 2368/2368 and 116/116; chocobo
+845/845 and 1701/1701; escmenu 244/244 and 3/3; pausemenu 59/59 and none;
+saveload_jp, _kr, _ch 1740/1740 and 300/300. The nine HUD movies and
+openingscreen reach no fill-style call in the frames run. Not covered: bitmap
+fills (`0x40..0x43`, texture lookup `0x10045c20`), the ramp texture bytes
+(`0x10045ad0`), and the culling branch (`+0x1d0c`, unset everywhere).
+
+Blend byte: the buffered draw loop in `0x1007c650` sets `+0x0c` to
+`(local_110 != 0) * 2 + 1` after the fill setup, where `local_110` is 1 when
+the AA-by-rendertarget path runs (`iggy_AA_using_rendertarget`: AA level
+above 9, `+0x19cc` set, `+0x1d09` clear, more than one fill with an AA band);
+that is the blend 3 (additive) seen on chocobo and openingscreen. Draw id
+(`+0x00`) is the player stack entry's counter (`+0x1a14 + 0x1c * +0x1d04`),
+incremented per fill record and reset to 1 after `GDraw` slot `0x18`
+(`ClearID`) when it reaches `+0x19b4`; flags become `3` (depth test and write)
+when the record is neither a mask (`record+6`) nor argument 13, else `4`
+is the loop's mask selector and the id stays 0; bit 4 is OR-ed after each
+draw. Read from the decompile only, no compare stage yet.
+
+Runtime rectangle: not derived. Lead only: `iggy_draw_char` (`0x1007d640`)
+builds the shape descriptor for a font glyph (`FUN_1003e060` fills a local
+descriptor, then `0x10028c20` is called with it); the 156/200/10 rectangles
+are probably glyph or bitmap-cache extents from there, not placed-object
+scale. Next step: hook `0x10028c20`'s second argument and dump the descriptor
+next to the captured records.
