@@ -2,12 +2,12 @@
 //! at `0x10079c3a`): per glyph `(font, size, glyph, x, y)`. Verified against
 //! the original by `ffx-iggydump` (`text-x`, `text-y` stages).
 //!
-//! DefineFont3 metrics are in a 20480-unit em. A run's glyph `k + 1` starts
+//! `DefineFont3` metrics are in a 20480-unit em. A run's glyph `k + 1` starts
 //! where glyph `k` ends: `x[k+1] = x[k] + advance[k] * size / 20480`, and
 //! every glyph of the run sits at `y = ascent * size / 20480` (the baseline
 //! of a line whose top is the field's top).
 
-/// Units per em of a DefineFont3 metric.
+/// Units per em of a `DefineFont3` metric.
 pub const EM_UNITS: f32 = 20480.0;
 
 /// Pen advance in pixels of a glyph with SWF advance `advance` at `size`.

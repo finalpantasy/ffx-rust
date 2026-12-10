@@ -58,6 +58,7 @@ pub unsafe fn install(delta: usize) {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::float_cmp)]
 unsafe fn hook_glyph(
     site: usize,
     player: W,
