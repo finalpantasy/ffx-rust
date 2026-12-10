@@ -19,6 +19,8 @@
 0x100282b0 function swf_triangulate_helper_100282b0 # swf_draw_triangulate.c (0x100b05d4); role not read; name ours
 0x100289d0 function swf_triangulate_helper_100289d0 # swf_draw_triangulate.c (0x100b05d4); role not read; name ours
 0x10028c20 function swf_drawable_makeVertexBuffer_10028c20 # swf_draw_triangulate.c lines 0x359/0x35d around gdraw->MakeVertexBuffer_Begin (GDraw table [0x100d3bc4]+0x30); calls swf_drawable_buildFills_10027aa0; on Begin failure marks records 9 and frees; callers 0x1007d410, 0x1007d640; name ours
+0x1003c7a0 function swf_gdraw_drawIndexed_1003c7a0 # register-arg wrapper (esi player, edi state, ebx, [ebp+8]) around GDraw slot 8 ([table]+0x20) DrawIndexedTriangles; name ours
+0x1003cd90 function swf_gdraw_filterQuad_1003cd90 # stdcall-like (player, state*, float rect[4]): zeroes a 0x2e-byte GDrawStats, x0/y0 = floor, x1/y1 = ceil of the four floats (0x10096ff0, 0x10096ed0; ftol 0x10095ec0), state+0x2c = player+0x19f4, calls GDraw slot 7 ([0x100d3bc4]+0x1c) FilterQuad(state, x0, y0, x1, y1, stats), then 0x1003c340 adds the stats to the player; callers 0x1001976e, 0x1003d689.. (debug rect), 0x1007eab9, 0x1007ed7f, 0x1007f050; name ours
 0x1003d390 function iggy_start_masking_1003d390 # GDraw slot 28 (+0x70) DrawMaskBegin, called only when non-null (null in FFX.exe); string "(iggy/gdraw)iggy_start_masking"
 0x1003d490 function iggy_end_masking_1003d490 # GDraw slot 29 (+0x74) DrawMaskEnd, same guard; string "(iggy/gdraw)iggy_end_masking"
 0x10040610 function IggyPlayerSetAntialiasing # export ordinal 113 (_IggyPlayerSetAntialiasing@8): player+0x193c = level, re-tessellates via 0x10028900 when it changes
@@ -59,3 +61,4 @@
 0x1007e100 function swf_stateFromLevel_1007e100 # render state +0x10 = level byte +5 (test), +0x11 = byte +6 (write), scissor from +8..+0x18 (player+0x1a14+level*0x1c); name ours
 0x1007e300 function swf_maskClear_1007e300 # GDraw ClearStencilBits(level byte +7), then slots < -1 become -1; only caller is swf_maskAlloc; name ours
 0x1007e370 function swf_pushClipLevel_1007e370 # new level: copies +0, +4, +7 from the level below, +5 and +6 start at 0; name ours
+0x1007e9d0 function swf_draw_bitmapQuad_1007e9d0 # builds a GDrawRenderState on the stack (blend byte +0xc = 4, filter byte +0xe = 0), scales rect by player+0x19e4/0x19e8, 0x1007e8c0 fills the texture, then 0x1003cd90; name ours
