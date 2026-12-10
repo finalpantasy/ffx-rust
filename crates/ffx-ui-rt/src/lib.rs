@@ -16,7 +16,9 @@ use std::fmt;
 use std::rc::Rc;
 
 mod events;
+mod input;
 mod lang;
+pub use input::Key;
 
 /// A translated method: `this`, the arguments (missing ones read as
 /// `undefined`, as Iggy pads them).

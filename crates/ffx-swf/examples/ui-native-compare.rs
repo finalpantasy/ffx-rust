@@ -34,6 +34,14 @@ enum Step {
     /// Ticks until both players have called this external function (at
     /// most the count given).
     UntilCall(&'static str, usize),
+    /// A key (`Stage::key` names) pressed (`true`) or let go.
+    Key(&'static str, bool),
+    /// The pointer moved (movie pixels; the game parks it at -32108, -32131).
+    Move(i32, i32),
+    /// A left button press or release where the pointer is.
+    Button(bool),
+    /// The wheel (the game sends 120 a notch).
+    Wheel(i32),
 }
 
 const TIP_MOVIES: &[&str] = &["box.swf", "box_kr.swf", "box_ch.swf"];
@@ -94,6 +102,75 @@ const PAUSE: &[Step] = &[
     Step::Call("showPause", &["pause"]),
     Step::Tick(60),
     Step::Call("hidePause", &[]),
+    Step::Tick(30),
+    Step::Call("showPause", &["pause"]),
+    Step::Tick(20),
+    Step::Call("hidePause", &[]),
+    Step::Tick(30),
+];
+/// Input on the title screen: the game parks the pointer off screen, then a
+/// player moves it over the screen, clicks, scrolls and presses the keys the
+/// game sends (the movie has no input code; both players must agree anyway).
+const OPENING_INPUT: &[Step] = &[
+    Step::Move(-32108, -32131),
+    Step::Tick(40),
+    Step::Key("down", true),
+    Step::Key("down", false),
+    Step::Move(640, 360),
+    Step::Tick(30),
+    Step::Button(true),
+    Step::Button(false),
+    Step::Wheel(120),
+    Step::Key("enter", true),
+    Step::Key("enter", false),
+    Step::Tick(30),
+    Step::Key("escape", true),
+    Step::Key("escape", false),
+    Step::Move(-32108, -32131),
+    Step::UntilCall("Finish", 3000),
+    Step::Tick(2),
+];
+/// Input on `pausemenu`: the per-frame off-screen move the game sends, keys
+/// for navigation, confirm and cancel before, during and after a pause, and
+/// the mouse over the menu.
+const PAUSE_INPUT: &[Step] = &[
+    Step::Tick(2),
+    Step::Move(-32108, -32131),
+    Step::Key("up", true),
+    Step::Key("up", false),
+    Step::Call("showPause", &["pause"]),
+    Step::Tick(10),
+    Step::Key("down", true),
+    Step::Tick(1),
+    Step::Key("down", false),
+    Step::Key("up", true),
+    Step::Key("up", false),
+    Step::Key("left", true),
+    Step::Key("left", false),
+    Step::Key("right", true),
+    Step::Key("right", false),
+    Step::Tick(5),
+    Step::Move(640, 360),
+    Step::Tick(3),
+    Step::Button(true),
+    Step::Tick(2),
+    Step::Button(false),
+    Step::Wheel(120),
+    Step::Wheel(-120),
+    Step::Key("enter", true),
+    Step::Key("enter", false),
+    Step::Tick(10),
+    Step::Key("escape", true),
+    Step::Key("escape", false),
+    Step::Key("space", true),
+    Step::Key("space", false),
+    Step::Key("x", true),
+    Step::Key("x", false),
+    Step::Move(-32108, -32131),
+    Step::Tick(20),
+    Step::Call("hidePause", &[]),
+    Step::Key("enter", true),
+    Step::Key("enter", false),
     Step::Tick(30),
     Step::Call("showPause", &["pause"]),
     Step::Tick(20),
@@ -311,6 +388,8 @@ struct Pair<'a> {
     /// Every call either side made, `n:` or `r:` and the name.
     seen: Vec<String>,
     out: Run,
+    /// The pointer, for button and wheel steps.
+    pos: (i32, i32),
     name: &'a str,
 }
 
@@ -391,6 +470,43 @@ impl Pair<'_> {
                     .collect();
                 self.call(f, &n, r)?;
             }
+            Step::Key(k, down) => {
+                let (code, ch) = match k {
+                    "up" => (38, 0),
+                    "down" => (40, 0),
+                    "left" => (37, 0),
+                    "right" => (39, 0),
+                    "enter" => (13, 13),
+                    "escape" => (27, 27),
+                    "space" => (32, 32),
+                    "x" => (88, 120),
+                    _ => bail!("no key {k}"),
+                };
+                self.rt
+                    .key_event(down, ffx_ui_rt::Key { code, ch }, false, false, false);
+                if !self.st.key(k, down) {
+                    bail!("Ruffle has no key {k}");
+                }
+                self.check(&format!("key {k} {}", if down { "down" } else { "up" }));
+            }
+            Step::Move(x, y) => {
+                self.pos = (x, y);
+                self.rt.mouse_move(f64::from(x), f64::from(y));
+                self.st.mouse_move(x, y);
+                self.check("mouse move");
+            }
+            Step::Button(down) => {
+                let (x, y) = self.pos;
+                self.rt.mouse_button(down, f64::from(x), f64::from(y));
+                self.st.mouse_button(ruffle_core::events::MouseButton::Left, down);
+                self.check("mouse button");
+            }
+            Step::Wheel(d) => {
+                let (x, y) = self.pos;
+                self.rt.mouse_wheel(f64::from(x), f64::from(y), d);
+                self.st.mouse_wheel(d);
+                self.check("mouse wheel");
+            }
             Step::UntilCall(f, max) => {
                 let done = |s: &Vec<String>| {
                     ['n', 'r']
@@ -464,6 +580,7 @@ fn run(gpu: &Gpu, font: Option<&GameFont>, swf: &[u8], name: &str, steps: &[Step
         st,
         live,
         seen: Vec::new(),
+        pos: (-32108, -32131),
         out: Run::default(),
         name,
     };
@@ -508,6 +625,12 @@ fn main() -> Result<()> {
     plays.push(("chocobo.swf", "autosave".into(), CHOCOBO.to_vec()));
     plays.push(("openingscreen.swf", "until Finish".into(), OPENING.to_vec()));
     plays.push(("pausemenu.swf", "show/hide".into(), PAUSE.to_vec()));
+    plays.push((
+        "openingscreen.swf",
+        "input".into(),
+        OPENING_INPUT.to_vec(),
+    ));
+    plays.push(("pausemenu.swf", "input".into(), PAUSE_INPUT.to_vec()));
     let mut total = 0;
     for (name, what, steps) in &plays {
         let (_, swf) = movies.iter().find(|(n, _)| n == name).context("movie")?;

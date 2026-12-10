@@ -1035,3 +1035,20 @@ upload function in the slice), the draw's primitive words (pointers). Not
 drawn yet (the slice errors out): masks, blends, filters, gradient and
 solid fills, text. For `box`: those four plus the 45 vertex buffers and
 glyph shapes.
+
+### Input paths (2026-12-09)
+
+`ffx-ui-rt/src/input.rs`: `Rt::key_event`, `mouse_move`, `mouse_button`,
+`mouse_wheel` deliver `KeyboardEvent`/`MouseEvent` to the stage, as Ruffle
+does with no focus and nothing under the pointer (there is no hit testing
+yet, so a pointer over a movie's own clips would differ). `Stage::key`
+(ffx-swf) feeds Ruffle the same keys. `ui-native-compare` plays
+`openingscreen input` (move off screen, keys, move over the screen, click,
+wheel, Finish) and `pausemenu input` (the game's off-screen move, navigation
+keys, confirm/cancel, click, wheel, around `showPause`/`hidePause`):
+`277` and `165` steps compared, 0 differences. Neither movie is known to
+react to these inputs (`openingscreen` has no input code; `pausemenu`'s
+`commen_script.Input` listens on the stage once `addListener` is called),
+so the zero shows the paths agree, not that a menu reacts: `saveload_*` and
+`escmenu` will exercise them. Unit test `input::tests` checks the stage
+listeners receive `keyCode`/`shiftKey`.

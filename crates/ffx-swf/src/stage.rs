@@ -597,6 +597,35 @@ impl Stage {
         self.lock().handle_event(event);
     }
 
+    /// A key pressed or let go, by name (`up`, `down`, `left`, `right`,
+    /// `enter`, `escape`, `space`, or one letter), delivered to the stage
+    /// (no focus): Ruffle's `KeyboardEvent`. Returns false for an unknown name.
+    pub fn key(&mut self, name: &str, down: bool) -> bool {
+        use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
+        let (physical, logical) = match name {
+            "up" => (PhysicalKey::ArrowUp, LogicalKey::Named(NamedKey::ArrowUp)),
+            "down" => (PhysicalKey::ArrowDown, LogicalKey::Named(NamedKey::ArrowDown)),
+            "left" => (PhysicalKey::ArrowLeft, LogicalKey::Named(NamedKey::ArrowLeft)),
+            "right" => (PhysicalKey::ArrowRight, LogicalKey::Named(NamedKey::ArrowRight)),
+            "enter" => (PhysicalKey::Enter, LogicalKey::Named(NamedKey::Enter)),
+            "escape" => (PhysicalKey::Escape, LogicalKey::Named(NamedKey::Escape)),
+            "space" => (PhysicalKey::Space, LogicalKey::Character(' ')),
+            "x" => (PhysicalKey::KeyX, LogicalKey::Character('x')),
+            _ => return false,
+        };
+        let key = KeyDescriptor {
+            physical_key: physical,
+            logical_key: logical,
+            key_location: KeyLocation::Standard,
+        };
+        self.lock().handle_event(if down {
+            ruffle_core::PlayerEvent::KeyDown { key }
+        } else {
+            ruffle_core::PlayerEvent::KeyUp { key }
+        });
+        true
+    }
+
     /// The mouse wheel (`IggyMakeEventMouseWheel`): Iggy hands the game's
     /// value to AS3 as `MouseEvent.delta` unchanged (`0x10011eb0`; the
     /// game passes 120 a notch), which Ruffle's delta in lines is.

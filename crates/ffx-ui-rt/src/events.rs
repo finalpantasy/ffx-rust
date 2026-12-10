@@ -309,6 +309,22 @@ impl Rt {
         }
     }
 
+    /// Builds an event of a builtin class from the host (input.rs): `args` are
+    /// the constructor's after `type`, `bubbles` and `cancelable`.
+    pub(super) fn host_event(&mut self, class: &'static str, ty: &str, extra: &[Value]) -> u32 {
+        let o = self.alloc(None, Kind::Instance(class));
+        let mut args = vec![Value::str(ty), Value::Bool(true), Value::Bool(false)];
+        args.extend_from_slice(extra);
+        let _ = self.init_event(o, class, &args);
+        o
+    }
+
+    /// Dispatches a host event at the stage (no focus, no hit target).
+    pub(super) fn dispatch_at_stage(&mut self, e: u32) {
+        let s = self.stage();
+        self.dispatch(s, e);
+    }
+
     fn new_event(&mut self, class: &'static str, ty: &str, bubbles: bool) -> u32 {
         let o = self.alloc(None, Kind::Instance(class));
         self.ev.evs.insert(o, Ev::new(class, ty, bubbles, false));
