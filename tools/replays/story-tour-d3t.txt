@@ -1,0 +1,23 @@
+# Story tour, part d3: developer saves 84 to 86, one after another in one run,
+# each from the field (`devsave N lockstep` mid-replay) with a screenshot once its map is
+# ready (the field-ready flag, 0x01325d94). Shows that every developer save loads and
+# draws in ffx-rust as in the original. 
+# Lockstep from the first load, pinned. Traced: the map words, ctrl work 0's first word.
+# Shots: one per save, named by the save's number.
+load devsave 84 lockstep
+lockstep on
+pin
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+trace 0x01325d94:4 *0x00ccc88c+0x20:4 *0x00ccc88c+0x2c:4 *0x00cded3c+0xb0:4 *0x00cded3c+0x6d8:4 *0x00cded3c+0x6e4:4 *0x00cded3c+0x6d0:4
+shot $OUT/story-tour-d3t-84.bmp
+devsave 85 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-d3t-85.bmp
+devsave 86 lockstep
+wait 10
+waitfor 0x01325d94:4 40000000 c0ffffff 4000
+wait 60
+shot $OUT/story-tour-d3t-86.bmp
