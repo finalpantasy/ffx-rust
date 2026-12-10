@@ -1506,6 +1506,9 @@ dependencies = [
  "ffx-swf",
  "ffx-system",
  "ffx-text",
+ "ffx-ui-draw",
+ "ffx-ui-native",
+ "ffx-ui-rt",
  "ffx-vbf",
  "gilrs",
  "goblin",
@@ -1980,6 +1983,7 @@ dependencies = [
  "ffx-ui-native",
  "ffx-ui-rt",
  "ffx-vbf",
+ "miniz_oxide 0.9.1",
  "serde_json",
  "swf 0.3.0 (git+https://github.com/yutamago/ruffle?rev=88ad6cf47337648eaac744fb38d87b066c50b27c)",
 ]
