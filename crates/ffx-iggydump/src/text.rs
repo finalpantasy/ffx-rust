@@ -138,4 +138,5 @@ fn advance(glyph: usize) -> Option<(u16, u16)> {
 }
 
 /// Previous glyph of the run: (site, y, size, x, advance).
-static PREV: Mutex<Option<(usize, f32, f32, f32, u16)>> = Mutex::new(None);
+type Prev = (usize, f32, f32, f32, u16);
+static PREV: Mutex<Option<Prev>> = Mutex::new(None);
