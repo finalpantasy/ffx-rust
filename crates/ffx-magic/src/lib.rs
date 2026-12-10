@@ -778,27 +778,48 @@ impl Image {
     /// inside them and each `rel32` field at `zero` (offsets) zeroed.
     #[must_use]
     pub fn masked_hash(&self, addr: u32, len: u32, zero: &[u32]) -> Option<u64> {
+        self.masked_hash_iter(addr, len, zero.iter().copied())
+    }
+
+    /// [`Image::masked_hash`] with the zeroed offsets as an iterator and
+    /// the masked copy in a per-thread buffer: `bind` tries every
+    /// signature at an address, and two allocations a try showed in the
+    /// battle's profile.
+    fn masked_hash_iter(
+        &self,
+        addr: u32,
+        len: u32,
+        zero: impl Iterator<Item = u32>,
+    ) -> Option<u64> {
+        thread_local! {
+            static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let r0 = addr.checked_sub(self.base)?;
-        let mut b = self.bytes.get(r0 as usize..(r0 + len) as usize)?.to_vec();
-        let i = self.relocs.partition_point(|&r| r < r0);
-        for &r in &self.relocs[i..] {
-            if r + 4 > r0 + len {
-                break;
+        let src = self.bytes.get(r0 as usize..(r0 + len) as usize)?;
+        BUF.with(|cell| {
+            let mut b = cell.borrow_mut();
+            b.clear();
+            b.extend_from_slice(src);
+            let i = self.relocs.partition_point(|&r| r < r0);
+            for &r in &self.relocs[i..] {
+                if r + 4 > r0 + len {
+                    break;
+                }
+                let o = (r - r0) as usize;
+                b[o..o + 4].fill(0);
             }
-            let o = (r - r0) as usize;
-            b[o..o + 4].fill(0);
-        }
-        for &o in zero {
-            if let Some(w) = b.get_mut(o as usize..o as usize + 4) {
-                w.fill(0);
+            for o in zero {
+                if let Some(w) = b.get_mut(o as usize..o as usize + 4) {
+                    w.fill(0);
+                }
             }
-        }
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for x in b {
-            h ^= u64::from(x);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        Some(h)
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &x in b.iter() {
+                h ^= u64::from(x);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            Some(h)
+        })
     }
 
     /// The relocated words of `len` bytes at `addr` (the globals and
@@ -838,8 +859,7 @@ impl Image {
     }
 
     fn matches_depth(&self, addr: u32, sig: &Sig, depth: u32) -> bool {
-        let zero: Vec<u32> = sig.calls.iter().map(|c| c.0).collect();
-        if self.masked_hash(addr, sig.len, &zero) != Some(sig.hash) {
+        if self.masked_hash_iter(addr, sig.len, sig.calls.iter().map(|c| c.0)) != Some(sig.hash) {
             return false;
         }
         let imports_ok = sig
