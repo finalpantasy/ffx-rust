@@ -634,3 +634,31 @@ FFX_RUST_AUDIO=1 tools/replays/run-all.sh --audio
    thread runs at normal priority.
 6. The call log keeps 8 words per call; `System::setFileSystem` (8 words
    with `this`) is the longest, so every argument is in the logs.
+
+### M5 gate on the 64-bit exe (2026-12-09, m5-audio)
+
+`FFX_HARNESS_EXE=rust tools/replays/run-all.sh --audio` on `ffx-rust.exe`
+(fork main `24ecf4cb8`, the host's own mixer; no FMOD DLL), each replay
+against both original-code references, between `audiomark start` and `end`
+(`tools/wav-compare.py`, no tolerance):
+
+| Replay | Frames compared | Max / mean error | Result |
+|---|---|---|---|
+| event-besaid | 1,216,000 (25.3 s) | 0 / 0 | identical to both |
+| battle-attack | 1,583,543 (33.0 s) | 0 / 0 | identical to both |
+| menu-browse | 658,871 (13.7 s) | 0 / 0 | identical to both |
+| battle-ifrit | 878,327 (18.3 s) | 0 / 0 | identical to both (references re-recorded 2026-12-09 from save `ffx_005`; the 12-02 pair was gone) |
+| movie-fmv | 510,400 (10.6 s) | 0 / 0 | identical to both |
+| battle-shout | 671,863 (14.0 s) | 0 / 0 | identical to both |
+
+No first mismatch on any replay, so there is no resampler or reverb residue
+to sign off on: every voice in these windows is 48 kHz (or the 32 kHz shout,
+matched) and goes through the linear resampler described above. The last
+73 to 457 frames before an end mark are never written by FMOD's own file
+(buffer lost at `quit`); the tool leaves them out.
+
+Not covered by any replay (the residue that remains, unproven rather than
+mismatched): FEV events and banks the six replays never start, 3D/reverb
+sends beyond the footstep events, and mixes with more than a handful of
+concurrent voices. Extending the gate needs new replays and FMOD
+references.
