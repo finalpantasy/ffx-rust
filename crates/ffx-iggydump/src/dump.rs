@@ -225,7 +225,7 @@ unsafe extern "system" fn on_as3(_user: W, player: W, call: W) -> W {
     };
     let answer = match name.as_str() {
         "getFontBitmapSuffix" => Some(with(|s| s.suffix).to_owned()),
-        "getLocByStr" => Some(first.clone()),
+        "getLocByStr" => Some(std::env::var("IGGYREF_LOC").unwrap_or_else(|_| first.clone())),
         _ => None,
     };
     log(format!(

@@ -195,6 +195,10 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     let api = API.get_or_init(|| api);
     let table: &'static [usize] = Vec::leak(table());
+    if let Ok(l) = std::fs::read_to_string(dir.join("loc.txt")) {
+        // SAFETY: single-threaded set-up before Iggy runs.
+        unsafe { std::env::set_var("IGGYREF_LOC", l) };
+    }
     let data = crate::movie(name)?;
     let (w, h) = if name == "openingscreen.swf" { (1920, 1080) } else { (1280, 720) };
     let mut out = String::new();

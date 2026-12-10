@@ -288,6 +288,9 @@ fn record(out: &Path, name: &str) -> Result<()> {
     let dir = out.join(name);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("script.txt"), &r.script)?;
+    if let Some(l) = LOC.get() {
+        std::fs::write(dir.join("loc.txt"), l)?;
+    }
     std::fs::write(dir.join("paths.txt"), r.paths.join("\n"))?;
     std::fs::write(dir.join("native.jsonl"), &r.jsonl)?;
     println!("{name}: {} steps, {} paths, {} native errors", r.i, r.paths.len(), r.rt.errors.len());

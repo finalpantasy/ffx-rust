@@ -1065,6 +1065,11 @@ impl Rt {
             self.goto(r, u16::try_from(frame + 1).unwrap_or(u16::MAX));
             if let Some(c) = self.clip_mut(r) {
                 c.playing = !stop;
+                // Iggy, not Ruffle: the host goto is queued and runs inside the
+                // next tick in place of the advance (iggy_w32 0x10036d90 queues
+                // an action record; variant runs in pc-ui-abc.md), so the next
+                // tick holds the playhead.
+                c.skip = true;
             }
             self.run_pending();
         }
