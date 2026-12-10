@@ -962,3 +962,25 @@ Tally (10 frames): box, box_kr, box_ch `text-y 72/72`, `text-x 63/63`.
 Menu movies reach no text-field glyph call in their scripts.
 Not read: the run's starting x, the code-to-glyph lookup, line breaking,
 the font cache (bitmap glyph) branch of `0x1007db90`.
+
+### Fill-style setup (render-state words), first pass, unverified
+
+`iggy_setup_fill_style` is `0x10093070` (swf_draw_filltype.c line 0x171;
+profiler zone of that name): `0x1007e100` zeroes a 0x30-byte state head from
+the player's stack entry (`+0x1a14 + 0x1c * +0x1d04`), then by the fill
+record's type byte (records are 0x40 bytes): `0` solid (`0x1007e1c0`, bytes
+times `0.003921569` at `+0x30..`; `+0x0c` blend 1 unless alpha is 255 and,
+when morphing, the end alpha too); `0x10`, `0x12`, `0x13` gradients (ramp
+texture from `0x10045ad0` into record `+4`, wrap from `*(record+0x38)`:
+0 pad, 1 reflect, 2 repeat map to state `+0x0a` 0, 2, 1; blend 1; kind 1, 3,
+4; focal `f = record[0x38][4] * -0.999`, `+0x70 = f`, `+0x78 = 1 / (1 - f*f)`,
+`+0x74 = f * +0x78`); `0x40..0x43` bitmaps (`0x100929d0`, wrap from the type,
+texture via `0x10045c20`). The gradient texgen (`0x100926e0`) inverts the
+matrix (start, or end blended `(end - start) * ratio + start`), then writes
+`+0x50..+0x6c` scaled by 2^-14 (radial, focal) or, for linear, only the first
+row by 2^-15 with `+0.5` on `+0x5c`. A colour transform (argument 5, `+2`
+set) multiplies `+0x30..` and clamps (alpha to `[0, 1]`).
+`crates/ffx-iggy-draw/src/gradient.rs` holds this as pure Rust. Status: ported
+from the decompile only; the compare stage (hook `0x10093070`, run the port on
+the record bytes, compare `+0x08..+0x7c`) and the ramp texture are not done.
+The runtime-rectangle derivation and buffered-draw arguments are not started.

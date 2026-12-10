@@ -17,6 +17,8 @@
 
 pub mod flatten;
 pub mod mask;
+
+pub mod gradient;
 pub mod screen;
 pub mod shape;
 pub mod stroke;
