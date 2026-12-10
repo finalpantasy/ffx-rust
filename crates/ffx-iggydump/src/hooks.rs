@@ -679,7 +679,15 @@ unsafe extern "C" fn hook_build_fills(
             );
         }
         ffx_iggy_draw::shape::tessellate(s, &params).map_err(|e| e.to_string())
-    } else if cap.edges.len() <= 5 && cap.edges.iter().all(|e| matches!(e.kind, ffx_iggy_draw::shape::EdgeKind::Move | ffx_iggy_draw::shape::EdgeKind::Line)) && !cap.edges.is_empty() {
+    } else if cap.edges.len() <= 5
+        && cap.edges.iter().all(|e| {
+            matches!(
+                e.kind,
+                ffx_iggy_draw::shape::EdgeKind::Move | ffx_iggy_draw::shape::EdgeKind::Line
+            )
+        })
+        && !cap.edges.is_empty()
+    {
         // A rectangle Iggy built at run time (a scaled bitmap or box that
         // is in no SWF shape): the records are its own input.
         "runtime rect".clone_into(&mut note);
@@ -1011,4 +1019,30 @@ unsafe fn morph_from_swf(
     }
     let s = ffx_iggy_draw::shape::morph(&m.start, &m.end, ratio);
     ffx_iggy_draw::shape::tessellate(&s, params).map_err(|e| e.to_string())
+}
+
+// ---- mask stage: stencil words and ClearStencilBits (`ffx_iggy_draw::mask`) ----
+
+static MASK_EVENTS: Mutex<Vec<ffx_iggy_draw::mask::Event>> = Mutex::new(Vec::new());
+
+/// One GDraw call that carries stencil state (a draw, or `ClearStencilBits`).
+pub fn mask_event(e: ffx_iggy_draw::mask::Event) {
+    MASK_EVENTS.lock().unwrap().push(e);
+}
+
+/// Replays the frame's stencil stream through the mask-slot model; tallies
+/// `mask-alloc`, `mask-clear` and `mask-test`, and keeps the per-movie raw
+/// counts (`mask-draws`: draws that write or test a mask).
+pub fn mask_frame() {
+    let ev = std::mem::take(&mut *MASK_EVENTS.lock().unwrap());
+    let t = ffx_iggy_draw::mask::replay(&ev);
+    for (name, (m, n)) in [
+        ("mask-alloc", t.alloc),
+        ("mask-clear", t.clear),
+        ("mask-test", t.test),
+    ] {
+        for k in 0..n {
+            tally(name, k < m);
+        }
+    }
 }

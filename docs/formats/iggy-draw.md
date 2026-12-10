@@ -583,11 +583,7 @@ source, destination; D3D11 blend ids; made by `0x00a35670` with write mask
 | 3 | 1, ONE, ONE | add (chocobo's glow, openingscreen) |
 | 4, 5 | 0, ONE, ZERO | filter and the special mode (blend 5 handled apart) |
 
-**Masks (box).** First a stencil-only draw with flags 0 (no depth) and
-stencil write 2. Then the masked content draws with stencil test 2 and
-flags 3. A draw with stencil test 1 belongs to another mask level. FFX.exe's
-mask callbacks (GDraw slots 28 and 29) are null, so masks are only this
-stencil state.
+MASKS_PLACEHOLDER
 
 **Draw kinds by movie** (`st` tuples, counts over the run): box has solid
 fills (blend 1, some scissored, some stencilled), one linear-gradient fill
@@ -893,8 +889,6 @@ captured as a call log (`frameNNN.jsonl`) but has no port to compare with:
 - Draw arguments of buffered draws (`DrawIndexedTriangles` with a vertex
   buffer: `prim`, voff/ioff, state words): the buffer contents are compared
   (`buffer`), the per-draw selection of ranges and render state is not.
-- Mask / stencil draws (`ClearStencilBits`, 120 per saveload run) and the
-  mask callbacks (slots 28 and 29, left null in the stub).
 - Text and glyphs: glyph bitmaps arrive through `MakeTexture` (font cache
   textures, 13 to 94 per movie) and are drawn as bitmap-filled quads; the
   glyph-to-texture rasterizer and the text layout are not hooked.

@@ -286,6 +286,7 @@ unsafe extern "system" fn g_set_aa(w: i32, rgba: W) -> W {
 }
 
 unsafe extern "system" fn g_clear_stencil(bits: W) -> W {
+    crate::hooks::mask_event(ffx_iggy_draw::mask::Event::Clear(bits as u8));
     log(format!(
         "{{\"f\":\"ClearStencilBits\",\"bits\":\"{bits:x}\"}}"
     ));
@@ -439,6 +440,13 @@ unsafe extern "system" fn g_draw(r: W, p: W, buf: W, _s: W) -> W {
     }
     // SAFETY: Iggy's render state.
     let st = unsafe { state_json(r) };
+    // SAFETY: render state bytes +0x10 (stencil test) and +0x11 (write).
+    unsafe {
+        crate::hooks::mask_event(ffx_iggy_draw::mask::Event::Draw {
+            test: *((r as usize + 0x10) as *const u8),
+            write: *((r as usize + 0x11) as *const u8),
+        });
+    }
     let (vb, vtx, idx): (String, Vec<u8>, Vec<u8>) = if buf == 0 {
         // SAFETY: inline data: nv vertices, ni u16 indices.
         unsafe {
@@ -1026,29 +1034,90 @@ const SAVE: &[(&str, &[A])] = &[
     ("clearSaveLoad", &[]),
     (
         "addSaveLoadItem",
-        &[A::N(0.0), A::S("1"), A::S("Besaid"), A::S("2001/01/01"), A::S("Tidus"), A::S("12:34"), A::S("0"), A::S("0"), A::S("_1"), A::S("m1"), A::S("Save"), A::S("")],
+        &[
+            A::N(0.0),
+            A::S("1"),
+            A::S("Besaid"),
+            A::S("2001/01/01"),
+            A::S("Tidus"),
+            A::S("12:34"),
+            A::S("0"),
+            A::S("0"),
+            A::S("_1"),
+            A::S("m1"),
+            A::S("Save"),
+            A::S(""),
+        ],
     ),
     (
         "addSaveLoadItem",
-        &[A::N(1.0), A::S("2"), A::S("Luca"), A::S("2001/01/02"), A::S("Tidus"), A::S("23:45"), A::S("0"), A::S("0"), A::S("_2"), A::S("m2"), A::S("Save"), A::S("")],
+        &[
+            A::N(1.0),
+            A::S("2"),
+            A::S("Luca"),
+            A::S("2001/01/02"),
+            A::S("Tidus"),
+            A::S("23:45"),
+            A::S("0"),
+            A::S("0"),
+            A::S("_2"),
+            A::S("m2"),
+            A::S("Save"),
+            A::S(""),
+        ],
     ),
     ("setSaveLoadHelpText", &[A::S("Select"), A::S("2")]),
     ("showSaveLoad", &[]),
     ("setSaveLoadFocus", &[A::S("0")]),
     ("showPopUpStd", &[A::S("Saving")]),
-    ("showPopUpWithBtn", &[A::S("Overwrite?"), A::S("Yes"), A::S("No"), A::B(true)]),
+    (
+        "showPopUpWithBtn",
+        &[A::S("Overwrite?"), A::S("Yes"), A::S("No"), A::B(true)],
+    ),
     ("changeSelectedBtn", &[]),
 ];
 
 const ESC: &[(&str, &[A])] = &[
     ("SetLanguage", &[A::S("INT")]),
-    ("setHomePage", &[A::S("Resume"), A::S("Settings"), A::S("Quit"), A::S("Keys"), A::S("Pad")]),
-    ("setSysSettingPage", &[A::S("System"), A::S("Audio"), A::S("Video")]),
+    (
+        "setHomePage",
+        &[
+            A::S("Resume"),
+            A::S("Settings"),
+            A::S("Quit"),
+            A::S("Keys"),
+            A::S("Pad"),
+        ],
+    ),
+    (
+        "setSysSettingPage",
+        &[A::S("System"), A::S("Audio"), A::S("Video")],
+    ),
     ("setAudioPage", &[A::S("Audio")]),
     ("setVideoPage", &[A::S("Video")]),
     ("setMouseVisible", &[A::B(true)]),
-    ("addAudioPageItem", &[A::N(0.0), A::S("Music"), A::S("50"), A::S("100"), A::N(100.0), A::S("cb")]),
-    ("addVideoPageItem", &[A::N(0.0), A::S("toggle"), A::S("VSync"), A::S("On"), A::N(0.0), A::N(0.0)]),
+    (
+        "addAudioPageItem",
+        &[
+            A::N(0.0),
+            A::S("Music"),
+            A::S("50"),
+            A::S("100"),
+            A::N(100.0),
+            A::S("cb"),
+        ],
+    ),
+    (
+        "addVideoPageItem",
+        &[
+            A::N(0.0),
+            A::S("toggle"),
+            A::S("VSync"),
+            A::S("On"),
+            A::N(0.0),
+            A::N(0.0),
+        ],
+    ),
     ("showEscMenu", &[]),
     ("setHelpText", &[A::S("Help text")]),
     ("nextItem", &[]),
@@ -1187,6 +1256,7 @@ pub fn main(args: &[String]) -> Result<()> {
                     "{{\"f\":\"TickRS\",\"frame\":{f},\"ready\":{ready}}}"
                 ));
                 (api.draw)(p);
+                crate::hooks::mask_frame();
                 let l = flush(&format!("frame{f:03}.jsonl"), &format!("{name} frame {f}"));
                 println!("{l}");
                 let _ = writeln!(summary, "{l}");

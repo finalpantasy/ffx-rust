@@ -194,8 +194,13 @@ fn main() {
                         is.len(),
                         s.indices.len()
                     );
-                    let win: usize = std::env::var("WIN").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
-                    let k0 = first.unwrap_or(0).saturating_sub(if win > 8 { 16 } else { 2 });
+                    let win: usize = std::env::var("WIN")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(8);
+                    let k0 = first
+                        .unwrap_or(0)
+                        .saturating_sub(if win > 8 { 16 } else { 2 });
                     for k in k0..(k0 + win).min(vs.len().max(s.vertices.len())) {
                         let a = vs
                             .get(k)

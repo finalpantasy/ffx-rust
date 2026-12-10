@@ -11,11 +11,16 @@
 0x10001c80 function IggyPlayer_initDefaults_10001c80 # player defaults: +0x192c flatten tolerance 0.25 (0x3e800000) when +0x1dc == 0, +0x193c AA level 10, +0x1940/+0x1944 16.0, +0x1948/+0x194c 0x200; name ours
 0x1000a600 function swf_loadJpeg_1000a600 # tags 6/21/35 (version 1/2/3 from 0x1000c704/0x1000c7c4/0x1000c823): character type byte +0x14 = (version != 2) + 3 at 0x1000a673; name ours
 0x1000a8b0 function swf_loadBitsLossless_1000a8b0 # tags 20/36 (version 1/2 from 0x1000c883/0x1000c8e3): character +0x14 = 3, 4 when version 2 and format 3 or 5 (0x1000a9d0..0x1000a9e0); docs/formats/iggy-draw.md; name ours
+0x10016690 function swf_maskAlloc_10016690 # takes one of 8 stencil slots (player+0x1cf4, i16 each: >=0 used, -1 free, -2 freed not yet cleared); first -1 wins, else the last -2 after swf_maskClear_1007e300; sets level bytes +4 and +6; error 0x6a "Too many masks are nested"; name ours
+0x10016750 function swf_maskFree_10016750 # slot = 0xfffe, level byte +7 |= bit, +5 &= ~bit, +4 &= ~bit, then iggy_end_masking (null in FFX.exe); name ours
+0x100167a0 function swf_maskFinish_100167a0 # mask drawn: level byte +6 &= ~bit, +5 |= bit (the test mask); name ours
 0x10017570 function swf_draw_object_10017570 # swf_draw.c (string xref 0x100ac2ac); profiler zones "iggy_draw_from_rendertarget", "iggy_draw_Bitmap %d"; calls FUN_1007d410 -> shape tessellation; caller 0x10019b60; name ours
 0x10027aa0 function swf_drawable_buildFills_10027aa0 # swf_draw_triangulate.c (0x100b05d4); per fill style (0x40-byte records): tol = player+0x192c / (max(sx,sy) * p5) -> swf_polygonalize_10048e60; if AA level (+0x193c) >= 8 and the fill is not an axis-aligned rect: gr_strokepath_build_10058bb0 builds the edge outline, mapped back through the inverse 2x2 of the matrix; then swf_triangulate_10048170; record +0x20..+0x2c bounds (empty: +/-1e10); name ours
 0x100282b0 function swf_triangulate_helper_100282b0 # swf_draw_triangulate.c (0x100b05d4); role not read; name ours
 0x100289d0 function swf_triangulate_helper_100289d0 # swf_draw_triangulate.c (0x100b05d4); role not read; name ours
 0x10028c20 function swf_drawable_makeVertexBuffer_10028c20 # swf_draw_triangulate.c lines 0x359/0x35d around gdraw->MakeVertexBuffer_Begin (GDraw table [0x100d3bc4]+0x30); calls swf_drawable_buildFills_10027aa0; on Begin failure marks records 9 and frees; callers 0x1007d410, 0x1007d640; name ours
+0x1003d390 function iggy_start_masking_1003d390 # GDraw slot 28 (+0x70) DrawMaskBegin, called only when non-null (null in FFX.exe); string "(iggy/gdraw)iggy_start_masking"
+0x1003d490 function iggy_end_masking_1003d490 # GDraw slot 29 (+0x74) DrawMaskEnd, same guard; string "(iggy/gdraw)iggy_end_masking"
 0x10040610 function IggyPlayerSetAntialiasing # export ordinal 113 (_IggyPlayerSetAntialiasing@8): player+0x193c = level, re-tessellates via 0x10028900 when it changes
 0x10046190 function tri_segmentsCross_10046190 # triangulate_ears.c; regs esi s0, eax s1, ecx q1, edx q2: strict crossing after a bounding-box reject, x87 double (s1.x - s0.x stored f32); docs/formats/iggy-draw.md; name ours
 0x10046330 function tri_reflexInEar_10046330 # edge tests at |area| * 1e-4 in x87 double; a reflex node on the ear's own point counts only when both loops it splits off wind negatively (f32 sums); name ours
@@ -47,3 +52,6 @@
 0x10057eb0 function gr_strokepath_10057eb0 # gr_strokepath.c: strokes a morph's line styles in screen space (from 0x1007d019; 12 cdecl args: ?, player, 2x2, translation, scale table, shape, ratio f32, end shape, AA, 0, callback, context); captured by crates/ffx-iggydump/src/screen.rs; tol^2 from player+0x192c, path walk 0x1004e440; not ported; name ours
 0x10058bb0 function gr_strokepath_build_10058bb0 # gr_strokepath.c (0x100b42b8, also 0x1004e570, 0x1004e680, 0x10054970, 0x10057eb0): stroke/outline expansion, used for the AA edge band of fills; tol^2 from player+0x192c at 0x10050000.c dump lines 5172/5593; name ours
 0x1007c340 function swf_strokeEmit_1007c340 # callback of gr_strokepath_10057eb0 from 0x1007d019: each output node -> 0x1003dba0 (screen-space draw, flag 4); name ours
+0x1007e100 function swf_stateFromLevel_1007e100 # render state +0x10 = level byte +5 (test), +0x11 = byte +6 (write), scissor from +8..+0x18 (player+0x1a14+level*0x1c); name ours
+0x1007e300 function swf_maskClear_1007e300 # GDraw ClearStencilBits(level byte +7), then slots < -1 become -1; only caller is swf_maskAlloc; name ours
+0x1007e370 function swf_pushClipLevel_1007e370 # new level: copies +0, +4, +7 from the level below, +5 and +6 start at 0; name ours
