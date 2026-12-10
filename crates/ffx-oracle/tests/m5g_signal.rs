@@ -71,6 +71,15 @@ fn no_diff(a: &mut Oracle, b: &mut Oracle, what: &str) {
             !(stack.contains(&Mem::read::<u32>(a, w)) && stack.contains(&Mem::read::<u32>(b, w)))
         })
         .collect();
+    if !d.is_empty() {
+        for &(at, _, _) in d.iter().take(8) {
+            let base = at & !0x1f;
+            let wa: Vec<u32> = (0..8).map(|k| Mem::read::<u32>(a, base + k * 4)).collect();
+            let wb: Vec<u32> = (0..8).map(|k| Mem::read::<u32>(b, base + k * 4)).collect();
+            eprintln!("DUMP {at:#x} node {base:#x}\n  orig {wa:x?}\n  port {wb:x?}");
+        }
+        eprintln!("DIFF {d:x?}");
+    }
     assert_eq!(d, [], "{what}: memory");
     a.clear_dirty();
     b.clear_dirty();
