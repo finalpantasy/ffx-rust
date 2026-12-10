@@ -307,6 +307,10 @@ struct ViewObj {
     /// A depth-stencil texture's stencil aspect.
     stencil: bool,
     base_mip: u32,
+    /// The mip levels and array layers the view covers (what `GenerateMips` fills).
+    mip_count: u32,
+    base_layer: u32,
+    layers: u32,
 }
 
 struct ShaderObj {
@@ -1067,6 +1071,16 @@ enum Cmd {
         dst: Arc<w::TextureView>,
         multisampled: bool,
     },
+    /// `GenerateMips`: levels `base..base + count` of every layer, each
+    /// drawn from the one above it (a linear tap on the 2 x 2 box).
+    GenMips {
+        texture: w::Texture,
+        format: w::TextureFormat,
+        base: u32,
+        count: u32,
+        base_layer: u32,
+        layers: u32,
+    },
 }
 
 /// One test at a time may hold a GPU device ([`serial::take`]).
@@ -1357,6 +1371,8 @@ pub struct Wgpu {
     /// serial → (copy, view, serial, stale).
     depth_copies: IdMap<u64, (w::Texture, Arc<w::TextureView>, u64, bool)>,
     depth_to_float: HashMap<bool, (w::RenderPipeline, w::BindGroupLayout)>,
+    /// The `GenerateMips` pass per target format.
+    mips_pipes: HashMap<w::TextureFormat, (w::RenderPipeline, w::BindGroupLayout, w::Sampler)>,
     back_buffer: u32,
     back: Option<w::Texture>,
     /// The game's swap chain description.
@@ -1420,6 +1436,7 @@ impl Wgpu {
             bind_key: BindKey::default(),
             depth_copies: IdMap::default(),
             depth_to_float: HashMap::new(),
+            mips_pipes: HashMap::new(),
             back_buffer: 0,
             back: None,
             swap_desc: [0; 15],
@@ -2109,6 +2126,9 @@ impl Wgpu {
                 depth: ds && aspect != w::TextureAspect::StencilOnly && has_depth,
                 stencil: aspect == w::TextureAspect::StencilOnly,
                 base_mip,
+                mip_count,
+                base_layer,
+                layers,
             }),
         );
         S_OK
@@ -2268,6 +2288,57 @@ impl Wgpu {
         {
             t.epoch = epoch;
         }
+    }
+
+    // ---- GenerateMips ----------------------------------------------------
+
+    /// `GenerateMips(view)`: fills the levels below the view's first from
+    /// it, every layer, as the runtime does (a 2 x 2 box; here one linear
+    /// tap at the centre of the four texels).
+    fn generate_mips(&mut self, view: u32) {
+        let Some(Obj::View(v)) = self.objects.get(&view) else {
+            return;
+        };
+        let (texture, format, base, count) =
+            (v.texture.clone(), v.format, v.base_mip, v.mip_count);
+        let (base_layer, layers, tex_id, tex_serial) =
+            (v.base_layer, v.layers, v.tex_id, v.tex_serial);
+        if count < 2 {
+            return;
+        }
+        if !texture
+            .usage()
+            .contains(w::TextureUsages::RENDER_ATTACHMENT)
+            || texture.dimension() != w::TextureDimension::D2
+            || texture.sample_count() != 1
+            || texture.format().is_compressed()
+        {
+            self.fail("GenerateMips of a texture that is not a single-sampled 2D render target");
+            return;
+        }
+        self.touch_view_texture(tex_id, tex_serial);
+        self.cmds.push(Cmd::GenMips {
+            texture,
+            format,
+            base,
+            count,
+            base_layer,
+            layers,
+        });
+    }
+
+    fn gen_mips_pipeline(
+        &mut self,
+        format: w::TextureFormat,
+    ) -> Option<(w::RenderPipeline, w::BindGroupLayout, w::Sampler)> {
+        if let Some(p) = self.mips_pipes.get(&format) {
+            return Some(p.clone());
+        }
+        let device = self.device()?.clone();
+        let (_, pipeline, bgl, sampler) = make_blit_to(&device, format, true);
+        self.mips_pipes
+            .insert(format, (pipeline.clone(), bgl.clone(), sampler.clone()));
+        Some((pipeline, bgl, sampler))
     }
 
     // ---- copies ----------------------------------------------------------
@@ -3808,6 +3879,7 @@ impl Wgpu {
                     Cmd::CopyTexture { .. } => "copy texture",
                     Cmd::Resolve { .. } => "resolve",
                     Cmd::DepthToFloat { .. } => "depth to float",
+                    Cmd::GenMips { .. } => "generate mips",
                 })
             );
             match cmd {
@@ -3975,6 +4047,69 @@ impl Wgpu {
                     rp.set_pipeline(&pipeline);
                     rp.set_bind_group(0, &bg, &[]);
                     rp.draw(0..3, 0..1);
+                }
+                Cmd::GenMips {
+                    texture,
+                    format,
+                    base,
+                    count,
+                    base_layer,
+                    layers,
+                } => {
+                    let Some((pipeline, bgl, sampler)) = self.gen_mips_pipeline(format) else {
+                        continue;
+                    };
+                    for layer in base_layer..base_layer + layers {
+                        for level in base..base + count - 1 {
+                            let one = |mip| {
+                                texture.create_view(&w::TextureViewDescriptor {
+                                    label: None,
+                                    format: Some(format),
+                                    dimension: Some(w::TextureViewDimension::D2),
+                                    usage: None,
+                                    aspect: w::TextureAspect::All,
+                                    base_mip_level: mip,
+                                    mip_level_count: Some(1),
+                                    base_array_layer: layer,
+                                    array_layer_count: Some(1),
+                                })
+                            };
+                            let (src, dst) = (one(level), one(level + 1));
+                            let bg = device.create_bind_group(&w::BindGroupDescriptor {
+                                label: None,
+                                layout: &bgl,
+                                entries: &[
+                                    w::BindGroupEntry {
+                                        binding: 0,
+                                        resource: w::BindingResource::TextureView(&src),
+                                    },
+                                    w::BindGroupEntry {
+                                        binding: 1,
+                                        resource: w::BindingResource::Sampler(&sampler),
+                                    },
+                                ],
+                            });
+                            let mut rp = enc.begin_render_pass(&w::RenderPassDescriptor {
+                                label: Some("generate mips"),
+                                color_attachments: &[Some(w::RenderPassColorAttachment {
+                                    view: &dst,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: w::Operations {
+                                        load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                                        store: w::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                            rp.set_pipeline(&pipeline);
+                            rp.set_bind_group(0, &bg, &[]);
+                            rp.draw(0..3, 0..1);
+                        }
+                    }
                 }
             }
         }
@@ -4489,6 +4624,20 @@ fn make_blit(
     w::BindGroupLayout,
     w::Sampler,
 ) {
+    make_blit_to(device, format, false)
+}
+
+/// The same with the alpha kept (`GenerateMips`).
+fn make_blit_to(
+    device: &w::Device,
+    format: w::TextureFormat,
+    alpha: bool,
+) -> (
+    w::TextureFormat,
+    w::RenderPipeline,
+    w::BindGroupLayout,
+    w::Sampler,
+) {
     let module = device.create_shader_module(w::ShaderModuleDescriptor {
         label: Some("present"),
         source: w::ShaderSource::Wgsl(
@@ -4499,7 +4648,8 @@ fn make_blit(
              let x = f32((i << 1u) & 2u); let y = f32(i & 2u);\n\
              var o: V; o.p = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0); o.uv = vec2<f32>(x, y); return o; }\n\
              @fragment fn fs(v: V) -> @location(0) vec4<f32> {\n\
-             return vec4<f32>(textureSampleLevel(t, s, v.uv, 0.0).rgb, 1.0); }\n"
+             return textureSampleLevel(t, s, v.uv, 0.0); }\n"
+                .replace("return textureSampleLevel(t, s, v.uv, 0.0);", if alpha { "return textureSampleLevel(t, s, v.uv, 0.0);" } else { "return vec4<f32>(textureSampleLevel(t, s, v.uv, 0.0).rgb, 1.0);" })
                 .into(),
         ),
     });
@@ -4907,7 +5057,7 @@ impl Backend for Wgpu {
                 _ => {}
             },
             Op::Begin(_) | Op::End(_) => {}
-            Op::GenerateMips(_) => self.fail("GenerateMips (not drawn)"),
+            Op::GenerateMips(v) => self.generate_mips(*v),
             Op::ClearState => self.bound = Bound::default(),
             Op::Flush => {
                 self.flush();
@@ -5380,6 +5530,72 @@ mod tests {
         assert!(out.iter().all(|&b| b == 7), "{out:?}");
         assert!(g.read(10, 0, 16, &mut out));
         assert!(out.iter().all(|&b| b == 9), "{out:?}");
+    }
+
+    /// `GenerateMips` (docs/host.md, "Not done" before): an 8 x 8 RGBA8
+    /// target with four levels and the GENERATE_MIPS flag; the levels below
+    /// the first are the 2 x 2 box of the one above (rounding within 2).
+    #[test]
+    fn generate_mips_fills_the_levels_below_the_first() {
+        let Some(mut g) = device() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let desc = [8, 8, 4, 1, 28, 1, 0, 0, 0x28, 0, 0x800];
+        let px: Vec<u8> = (0..64u32)
+            .flat_map(|i| {
+                let (x, y) = (i % 8, i / 8);
+                [(x * 30) as u8, (y * 30) as u8, ((x + y) * 15) as u8, (255 - x * 8) as u8]
+            })
+            .collect();
+        let init = [(32, 0, px.clone())];
+        assert_eq!(
+            g.create(
+                10,
+                &Create::Texture {
+                    dims: 2,
+                    desc: &desc,
+                    init: &init
+                }
+            ),
+            S_OK
+        );
+        let srv = Create::View {
+            class: class::SRV,
+            resource: 10,
+            desc: None,
+        };
+        assert_eq!(g.create(11, &srv), S_OK);
+        g.op(&Op::GenerateMips(11));
+        // the box of the level above, from the bytes read back
+        let mut above = px;
+        let mut side = 8usize;
+        for sub in 1..4u32 {
+            let half = side / 2;
+            let mut want = vec![0u8; half * half * 4];
+            for y in 0..half {
+                for x in 0..half {
+                    for c in 0..4 {
+                        let at = |dx: usize, dy: usize| {
+                            above[((2 * y + dy) * side + 2 * x + dx) * 4 + c] as u32
+                        };
+                        want[(y * half + x) * 4 + c] =
+                            ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
+                    }
+                }
+            }
+            let mut got = vec![0u8; want.len()];
+            assert!(g.read(10, sub, (half * 4) as u32, &mut got));
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    a.abs_diff(*b) <= 2,
+                    "level {sub} byte {i}: {a} against {b}\n{got:?}\n{want:?}"
+                );
+            }
+            above = got;
+            side = half;
+        }
+        assert!(g.problems().is_empty(), "{:?}", g.problems());
     }
 
     /// The flush that last used texture `id` (0: none yet).

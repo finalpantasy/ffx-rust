@@ -1590,8 +1590,13 @@ What wgpu can't state is emulated:
   bind them together;
 - an element running past its stride keeps the components that fit.
 
-Not done: `GenerateMips` (the game's scenes so far don't call it),
-sampler `MipLODBias` (none of the game's samplers seen set it; reported),
+`GenerateMips` (M5 lane 8, 2026-12-09; the game's scenes so far never call it, so it is
+unit-gated only): levels below the view's first are drawn from the one above, per
+layer, one linear tap on the 2 x 2 box (`Cmd::GenMips`, `generate_mips_fills_the_levels_below_the_first`);
+a compressed, 3D or multisampled texture, or one without the render-target
+bind flag, is reported (`Wgpu::problems`).
+
+Not done: sampler `MipLODBias` (none of the game's samplers seen set it; reported),
 geometry shaders (the game has none). Problems are counted and
 noted once each (`gfx wgpu: ...` in the notes, `Wgpu::problems`), GPU
 validation errors too.
