@@ -7,6 +7,7 @@
 //! ```text
 //! FFX_GAME_DIR=<game dir> ffx-iggydump [<out dir>] [<frames>] [<text>]
 //! FFX_GAME_DIR=<game dir> ffx-iggydump shapes <movie> [<shape id>] [<tolerance px>]
+//! FFX_GAME_DIR=<game dir> ffx-iggydump iggyref <movie.swf> <dir>   (iggyref.rs)
 //! ```
 //!
 //! The dump needs an i686-pc-windows-msvc build (the DLL is 32-bit); the

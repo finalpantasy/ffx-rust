@@ -10,6 +10,11 @@ publish = false
 [dependencies]
 ffx-ui-rt = { path = "../ffx-ui-rt" }
 
+[dev-dependencies]
+anyhow.workspace = true
+ffx-vbf.workspace = true
+serde_json.workspace = true
+
 [build-dependencies]
 ffx-ui-abc = { path = "../ffx-ui-abc" }
 

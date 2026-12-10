@@ -1153,6 +1153,9 @@ unsafe fn call_as3(api: &Api, p: W, name: &str, text: Option<&str>) {
 
 #[allow(clippy::too_many_lines)]
 pub fn main(args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) == Some("iggyref") {
+        return iggyref::run(&args[1..]);
+    }
     let out = PathBuf::from(args.first().map_or("iggydump-out", String::as_str));
     let frames: u32 = args.get(1).map_or(Ok(60), |a| a.parse())?;
     let text = args.get(2).map_or("Turbo x2", String::as_str).to_owned();
@@ -1299,3 +1302,6 @@ pub fn main(args: &[String]) -> Result<()> {
     std::fs::write(out.join("summary.txt"), summary)?;
     Ok(())
 }
+
+#[path = "iggyref.rs"]
+mod iggyref;
