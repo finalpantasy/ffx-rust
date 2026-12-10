@@ -52,7 +52,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -98,6 +98,9 @@ static JOB_EVENTS: AtomicU32 = AtomicU32::new(0);
 static SEEDED_JOBS: AtomicU32 = AtomicU32::new(0);
 static FLIPS: AtomicU32 = AtomicU32::new(0);
 static FLIPS_RUN: AtomicU32 = AtomicU32::new(0);
+/// The game clock (bits of the `f64`) when each queued flip was queued, by flip number as
+/// [`FLIP_LABELS`]: the time of the update a draw belongs to ([`draw_time`]).
+static FLIP_TIMES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 /// Flips whose `Renderer_PresentFlip` returned ([`after_present_flip`]).
 static FLIPS_DONE: AtomicU32 = AtomicU32::new(0);
 /// Flips queued when the last cloth job started ([`cloth_job`]): what
@@ -471,6 +474,8 @@ fn flip(e: &mut Exec, args: &Args) -> Ret {
         let n = FLIPS.load(Ordering::Acquire);
         FLIP_LABELS[n as usize % FLIP_LABELS.len()]
             .store(e.shared().clock.frame(), Ordering::Release);
+        FLIP_TIMES[n as usize % FLIP_TIMES.len()]
+            .store(e.shared().clock.now().to_bits(), Ordering::Release);
         FLIPS.store(n + 1, Ordering::Release);
     }
     r
@@ -495,6 +500,26 @@ fn note_scene(path: &str) {
 #[must_use]
 pub fn scene() -> String {
     SCENE.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+/// The game time of the update the render thread's next draw belongs to: the clock when
+/// its flip was queued (the hook's per-flip time, docs/harness.md "Iggy"), so a draw
+/// does not see the main thread's later updates. The draw's flip is the next one to
+/// run; main queues it right after the draw, so a short wait finds it. `None` outside the
+/// harness or when the flip is not queued in time.
+#[must_use]
+pub fn draw_time() -> Option<f64> {
+    if !enabled() {
+        return None;
+    }
+    let n = FLIPS_RUN.load(Ordering::Acquire);
+    for _ in 0..100 {
+        if n < FLIPS.load(Ordering::Acquire) {
+            return Some(f64::from_bits(FLIP_TIMES[n as usize % FLIP_TIMES.len()].load(Ordering::Acquire)));
+        }
+        nap(Duration::from_millis(1));
+    }
+    None
 }
 
 /// The update the render thread's present shows (the harness's flip

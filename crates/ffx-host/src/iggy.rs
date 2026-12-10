@@ -400,7 +400,12 @@ fn call_function(e: &mut Exec, args: &Args) -> Ret {
 /// most [`TICKS_PER_DRAW`] a draw ([`TickClock::ready`]).
 fn ready_to_tick(e: &mut Exec, args: &Args) -> Ret {
     let p = a(args, 0);
-    let now = e.shared().clock.now();
+    // the update the draw belongs to, not the main thread's newest (FFX_IGGY_RAW_CLOCK=1: the old read)
+    let raw = std::env::var_os("FFX_IGGY_RAW_CLOCK").is_some();
+    let now = (!raw)
+        .then(crate::harness::draw_time)
+        .flatten()
+        .unwrap_or_else(|| e.shared().clock.now());
     let Ok(mut ps) = iggy(e).players.lock() else {
         return Ret::eax(0);
     };

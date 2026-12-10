@@ -179,8 +179,8 @@ mod native {
     unsafe impl Send for NativeUi {}
 
     impl NativeUi {
-        pub fn new(name: &str, swf: &[u8], display: (u32, u32)) -> anyhow::Result<Self> {
-            let native = Native::with_bytes(name, swf, display, &mut Discard)?;
+        pub fn new(name: &str, swf: &[u8], display: (u32, u32)) -> Result<Self, String> {
+            let native = Native::with_bytes(name, swf, display, &mut Discard).map_err(|e| format!("{e:#}"))?;
             Ok(Self { native, name: name.to_owned(), aa_sent: false, draws: 0, failed: false })
         }
     }
