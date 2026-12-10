@@ -1,15 +1,19 @@
-//! The state Iggy builds for a filter pass and the rect it hands to GDraw's
+//! The state Iggy builds for a filter pass and the rect it hands to `GDraw`'s
 //! `FilterQuad` (slot 7), from the disassembly of:
 //!
 //! - `swf_gdraw_filterQuad_1003cd90`: the rect rule ([`quad_rect`]);
 //! - `0x1007eb20` (filter kind 3, one color: drop shadow / glow):
 //!   [`ShadowParams`] -> [`FilterState`];
 //! - `0x1007ee30` (filter kind 2, two colors: bevel / gradient): [`TwoColorParams`];
-//! - `0x10019726` (filter kind 1, color matrix): [`ColorMatrixParams`].
+//! - `0x10019726` (kind 1: 20 floats copied from the node; NOT a color matrix: no movie here has one, the saveload block reads 1,0,0,0,0,0.85,0,0,0,0,0.1; unnamed): [`ColorMatrixParams`].
 //!
-//! The state words are at the offsets of the GDraw render state that
-//! `ffx-iggydump` logs (`docs/formats/iggy-draw.md`, "FilterQuad").
+//! The state words are at the offsets of the `GDraw` render state that
+//! `ffx-iggydump` logs (`docs/formats/iggy-draw.md`, "`FilterQuad`").
 //! All arithmetic is `f32` in the original's order.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss
+)]
 
 /// `0x100b18cc`: 1/255 as an `f32` (checked against captured states by
 /// `ffx-iggydump`'s filter stage).
@@ -161,7 +165,7 @@ impl TwoColorParams {
 }
 
 /// `0x10019726`: a color-matrix pass copies the node's 20 floats to the
-/// state at `+0x48` and sets mode 4, kind 1.
+/// state at `+0x88` (unverified) and sets mode 4, kind 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorMatrixParams {
     pub matrix: [f32; 20],
@@ -199,5 +203,39 @@ mod tests {
     fn premult() {
         let c = premultiply([255, 0, 0, 255]);
         assert_eq!(c, [1.0, 0.0, 0.0, 1.0]);
+    }
+}
+
+/// `0x1007e8c0`: the rect a blurred pass covers. `bx`, `by` are the blur
+/// sizes (SWF pixels), `scale` the player's `+0x19e4`, `+0x19e8`, `passes`
+/// the pass count. Each side grows by `ceil(extent) * passes` where
+/// `extent = (((b - 1) * scale + 1) - 1) * 0.5` (f32 order of the SSE code;
+/// the ceil is `0x10096ed0` on the f32 widened to f64; the product and the
+/// add are x87 and are rounded to f32 at the store).
+#[must_use]
+pub fn grow_rect(inp: [f32; 4], scale: [f32; 2], bx: f32, by: f32, passes: i32) -> [f32; 4] {
+    let ex = ((bx - 1.0) * scale[0] + 1.0) - 1.0;
+    let ex = ex * 0.5;
+    let ty = (by - 1.0) * scale[1] + 1.0;
+    let ey = (ty - 1.0) * 0.5;
+    let p = f64::from(passes as f32);
+    let cx = f64::from(ex).ceil() * p;
+    let cy = f64::from(ey).ceil() * p;
+    [
+        (f64::from(inp[0]) - cx) as f32,
+        (f64::from(inp[1]) - cy) as f32,
+        (f64::from(inp[2]) + cx) as f32,
+        (f64::from(inp[3]) + cy) as f32,
+    ]
+}
+
+#[cfg(test)]
+mod grow_tests {
+    use super::*;
+
+    #[test]
+    fn grow_unit_scale() {
+        // blur 5 at scale 1: extent 2, ceil 2, one pass.
+        assert_eq!(grow_rect([0.0, 0.0, 10.0, 10.0], [1.0, 1.0], 5.0, 5.0, 1), [-2.0, -2.0, 12.0, 12.0]);
     }
 }

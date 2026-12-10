@@ -920,7 +920,7 @@ The GDraw table stub records every call Iggy makes, so each path below is
 captured as a call log (`frameNNN.jsonl`) but has no port to compare with:
 
 - `FilterQuad` (blur, glow, drop shadow, color matrix filters): 464 per
-  box run, 559 chocobo, 1836 escmenu, 7440 saveload_jp. The quad rects and
+  box run, 559 chocobo, 1836 escmenu, 7440 saveload_jp (120-frame runs; at 300 frames, counted with the filter stage: box 1160, escmenu 3442, saveload_jp 18600, the same per-frame rate: 7440 / 120 = 18600 / 300 = 62 a frame). The quad rects and
   render state are logged; the filter pass geometry is not ported.
   How Iggy drives it (from the disassembly; the port is not done):
   - The display-list interpreter in the big draw function (`0x10019353`,
@@ -949,6 +949,20 @@ captured as a call log (`frameNNN.jsonl`) but has no port to compare with:
   - Per filtered object (box, 4 quads a frame, each state 290 times in 300
     frames): `TextureDrawBufferBegin`, draws, `TextureDrawBufferEnd`,
     FilterQuad(s), `FreeTexture`.
+  Rect stages (`filterhook.rs`: call-site redirects of `0x1003cd90`, its
+  tail-jump forwarder `0x1003cea0` and the growth function `0x1007e8c0`;
+  port `ffx_iggy_draw::filter::quad_rect`, `grow_rect`): `filter-rect` compares
+  the floor/ceil integers handed to slot 7 with the port's (box 1160/1160,
+  escmenu 3689/3689, saveload_jp 18600/18600: every FilterQuad call);
+  `filter-grow` compares the four output floats of `0x1007e8c0` bit for bit
+  (box 890/890, escmenu 34733/34733, saveload_jp 15600/15600). The growth
+  rule: each side grows by `ceil((((b - 1) * scale + 1) - 1) * 0.5) * passes`
+  (`b` the blur size in SWF pixels, `scale` = player `+0x19e4`/`+0x19e8`).
+  Kind 1 (`mode 4`, `+0xe` = 1, 600 calls in saveload_jp) is not a color matrix:
+  no movie here has a ColorMatrix filter, `+0xf` is 0 and the 14 words at `+0x88`
+  read `1,0,0,0,0,0.85,0,0,0,0,0.1,0,0,0`; its source is not captured, so it is
+  tallied only. Call counts above (62 a frame in saveload_jp) are the same rate
+  as the 120-frame doc numbers (7440 = 62 x 120, 18600 = 62 x 300).
   Filter stage (`filter_stage` in `ffx-iggydump`, port `ffx_iggy_draw::filter`),
   300 frames, tally per state class (mode `+0xc`, kind `+0xe`) and `filter-color`
   (kind 2/3 passes: both premultiplied colors recovered from the logged floats
@@ -961,7 +975,7 @@ captured as a call log (`frameNNN.jsonl`) but has no port to compare with:
   DropShadow 12, Glow 29; saveload_jp DropShadow 10, Glow 7; pausemenu none;
   chocobo Blur 5 (no state seen at 300 frames of its idle script). Not ported: the
   rect growth and the blur-size/pass inputs (only the colors, offset formula and
-  flag packing are), and the 7440 in the line above counts a different run (this
+  flag packing are); the 7440 above is the 120-frame run (this
   run sees 4200 + 4800 + 4800 + 600 + 4200 calls over the classes).
 - Draw arguments of buffered draws (`DrawIndexedTriangles` with a vertex
   buffer: `prim`, voff/ioff, state words): the buffer contents are compared

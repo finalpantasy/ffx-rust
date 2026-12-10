@@ -406,6 +406,10 @@ unsafe extern "system" fn g_filter_quad(r: W, x0: i32, y0: i32, x1: i32, y1: i32
     // SAFETY: Iggy's render state, 0xc0 bytes of stack and the filter block.
     let ext = unsafe { words(r, 48) };
     filter_stage(&ext);
+    if let Some(f) = crate::filterhook::RECT.lock().unwrap().take() {
+        let want = ffx_iggy_draw::filter::quad_rect(f);
+        crate::hooks::tally("filter-rect", want == [x0, y0, x1, y1]);
+    }
     // SAFETY: Iggy's render state.
     let st = unsafe { state_json(r) };
     log(format!(
@@ -1179,6 +1183,7 @@ pub fn main(args: &[String]) -> Result<()> {
             crate::hooks::install(m);
             crate::fillstyle::install(m);
             crate::screen::install(m);
+            crate::filterhook::install(m);
         }
         Api::load(m)?
     };
@@ -1317,6 +1322,10 @@ fn filter_stage(w: &[W]) {
     let (mode, kind, flags) = (b(0xc), b(0xe), b(0xf));
     let f = |o: usize| f32::from_bits(w[o / 4]);
     crate::hooks::tally(&format!("filter-mode{mode}-kind{kind}"), true);
+    if mode == 4 && kind == 1 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("kind1 +0x88: {:x?} flags {flags:x}", &w[34..48]));
+    }
     if mode != 4 || !(2..=3).contains(&kind) {
         return;
     }
