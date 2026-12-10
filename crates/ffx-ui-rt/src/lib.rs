@@ -17,6 +17,8 @@ use std::rc::Rc;
 
 mod events;
 mod input;
+#[cfg(test)]
+mod iggy_tests;
 mod lang;
 pub use input::Key;
 

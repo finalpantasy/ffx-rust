@@ -1052,3 +1052,28 @@ react to these inputs (`openingscreen` has no input code; `pausemenu`'s
 so the zero shows the paths agree, not that a menu reacts: `saveload_*` and
 `escmenu` will exercise them. Unit test `input::tests` checks the stage
 listeners receive `keyCode`/`shiftKey`.
+
+## Iggy runtime semantics (read from `iggy_w32.dll`, 2026-12-10)
+
+Addresses are in `iggy_w32.dll` (image base 0x10000000). Tests that pin
+them: `crates/ffx-ui-rt/src/iggy_tests.rs`. The AS3 class library is built
+by `FUN_1001c030` (registers every class, getter, setter and method with
+its name); the handlers below are the ones it points at.
+
+| Question | Iggy | Runtime | Status |
+|---|---|---|---|
+| `x`/`y` twips | `DisplayObject.x` getter 0x1006b8c0 returns `(double)*(float*)(obj+0x90)`; setter 0x1006b940 stores `(float)v` (NaN to 0), sets dirty bit, no twip rounding. `y`: 0x1006b8f0 / 0x1006b9d0 (+0x94). Rectangle, Vector3D `x`/`y` are plain f32 too (0x1006ab30) | `lib.rs` `set_prop` "x" / "y": truncates to twips, matrix `tx` is `i32` twips | differs; proposed (a pixel-valued translation next to the twip matrix); test `x_y_are_f32_pixels_not_twips` is `#[ignore]` |
+| Frame-script order, parent vs child | `FUN_1000efa0` (called by `iggy_play_framescripts` 0x1000f3e0): runs the node's own script (`FUN_1000eda0`, the script of frame `+0x108 - 1`), then recurses over children in child-list order (`+0xc`, next `+8`; 4-slot nodes by slot), stops at the first script that sets the abort flag `+0x21f5` | `run_pending` runs a clip's script, then its render list by depth | agree (parent first, then children) |
+| `for in` / `for each` order | not found: AVM2 `hasnext2` / `nextname` handlers were not located in the budget (no strings to anchor them) | insertion order | open |
+| `getDefinitionByName` | 0x10086b20: argument not a string throws id 0x78; a name with no `.` or `::` that is not defined returns null (0x10086c30 then return of `&DAT_100c8091`); a `pkg.Name` or `pkg::Name` that is not found throws id 0x76 | was ReferenceError #1065 for every miss | fixed for the plain name (null); qualified miss still throws (Flash's #1065 instead of Iggy's id 0x76); test `get_definition_by_name_missing` |
+| `enterFrame` order | not a display-list walk. Event names have a phase id (+0x1a); 1 activate (0x10003c80 "Activate event"), 3 enterFrame, 4 render. `addEventListener` 0x10037fd0 appends a phase-3 dispatcher at the TAIL of the list `player[phase + 0x26]`, other phases at the head. `FUN_100392c0(player, 3)` walks that list, then the dispatcher's listeners (`+0x14`, next `+8`). Phase 3 is inferred from the name table order (activate, deactivate, enterFrame, render) and the two confirmed phases | `broadcast` walks `ev.broadcast` in registration order | agree; test `enter_frame_goes_in_registration_order` |
+| Tick order | `FUN_10014980`: timeline update (`FUN_1000ee90`, `FUN_100146e0`), then phase 3 `enterFrame`, then queued gotos (`FUN_1000ec60`), `FUN_10013a60`, then frame scripts (`FUN_1000f3e0`), then phase 4 render if flagged. Frame scripts run after `enterFrame` | `tick`: advance, `enterFrame`, `frameConstructed`, `run_pending` | agree on order; Iggy has no `frameConstructed`/`exitFrame` (no string in the DLL), the runtime broadcasts them |
+| Visibility before SWF 11 | `visible` getter 0x10065670 reads bit 6 of `obj+0x61`; setter 0x100656a0 flips it unless `obj+1 & 8`. No version test. `_IggyConfigureVersionedBehavior` 0x10003020 sets flags for SWF > 5, 7, 9, 11, 13 (`DAT_100c8510`, `DAT_100d32fc`, `DAT_100c6010`, `DAT_100c6014`, `DAT_100c6018`); their users are the HTML text parser (0x10076be0) and a 0x10092f50 draw flag, not `visible` | one `visible` flag | no versioned visibility rule found; agree |
+| `PlaceObject` replace on an empty depth | not found (tag switch at 0x10009900 region, case 0x1a, not read) | not checked | open |
+| Caught-error object | `Error` is a class with one slot at `+0x17` holding the constructor's first argument (0x100886f0, args `?Id`). `message`, `name` and `toString` all use the same getter 0x10088790 (so `e.name == e.message == e.toString()`); `errorID` getter 0x10082c90 returns tagged 2 (integer 1); `getStackTrace` 0x10082310 returns null. Engine errors are built by `FUN_1004b970` for ids 0x71..0x79 from pre-interned strings (`player[id + 300]`); the text of those strings was not read | Flash-style `Error #n` strings, `AsError` | differs; proposed (the translator owners decide how much of Error to model); message texts unread |
+| `textWidth` | getter 0x10080950 returns `*(float*)(textRecord + 0x8c) + 1.0`; `textHeight` 0x10080910 is `f(textRecord + 0x90) + 2.0`. The record is filled by the layout `FUN_100516d0` (12,954 bytes, not decoded). So Iggy adds 1.0 px to the laid-out width, which explains 1.0 of the 1.76 px gap (270.1 vs 268.34); the other 0.76 px is in the glyph advances of the layout | `text_width` (Flash rule, twip truncation per glyph) | differs; proposed: add 1 px to the box tip's width and read the advance code in 0x100516d0 (TextField is escmenu's file) |
+
+Not done: `for in` order, `PlaceObject` on an empty depth, the error
+message strings, the layout advances. Each needs the AVM2 interpreter or
+the tag loader read; start from `FUN_10009900`'s tag switch and the opcode
+jump table.

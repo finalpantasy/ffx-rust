@@ -775,8 +775,11 @@ impl Rt {
                     .position(|c| c.name == n || c.local == n);
                 match c.and_then(|c| self.class_objs[c]) {
                     Some(k) => Ok(Value::Object(ObjRef(k))),
-                    // ReferenceError #1065, as Flash and Ruffle (`get_defined_value_handling_vector`);
-                    // Iggy unknown (pc-ui-abc.md, "Milestone 3")
+                    // Iggy (iggy_w32.dll 0x10086b20): a plain name that is
+                    // not defined gives null; a `pkg.Name` or `pkg::Name`
+                    // that is not found throws (here Flash's ReferenceError
+                    // #1065).
+                    None if !n.contains(['.', ':']) => Ok(Value::Null),
                     None => Err(super::reference_error(
                         1065,
                         &format!("Variable {n} is not defined."),
