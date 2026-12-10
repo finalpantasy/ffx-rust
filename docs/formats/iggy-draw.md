@@ -932,3 +932,33 @@ captured as a call log (`frameNNN.jsonl`) but has no port to compare with:
   the same call log; no movie here is checked for them separately.
 - Anything the scripts do not reach: `escmenu` pages other than the
   first-shown ones, and the save/load pop-up animation beyond 300 frames.
+
+## Text glyph placement (2026-12-10)
+
+Iggy draws glyphs through `swf_glyph_draw_1007db90` (cdecl: player, font,
+size, glyph index, x, y, transform, a8). It picks a cached bitmap glyph
+(font cache) when one is there, else the outline path
+`swf_glyph_drawOutline_1007d640`, which builds the glyph drawable
+through the same `makeVertexBuffer` as shapes (so the glyph geometry is
+the `from-swf` stage: DefineFont3 outlines in em, `p5` 32). Three call
+sites: `0x100741db` (run loop `0x100740d0`: nodes of `u16 size`, `s16 pen`,
+`s16 y` in twips, then `(glyph, advance)` pairs, `pen += advance`, x and y
+times 0.05), `0x10078bbb` and `0x10079c3a` (dynamic text fields; the
+latter draws box*'s tips). box* use only `0x10079c3a`.
+
+Layout, as seen at that call (`ffx-iggydump` stage `text`, hook
+`crates/ffx-iggydump/src/text.rs`, port `ffx_iggy_draw::text`):
+`size` is the HTML font size (32), `y = ascent * size / 20480` for every
+glyph of the run (DefineFont3 layout ascent 24420: 38.15625), and
+`x[k+1] = x[k] + advance[k] * size / 20480` with the font's advance
+table (14380 -> 22.46875); glyph indices are font glyph indices, the
+space is a glyph with its own advance. The first x of the run (1.0 in
+box*) is taken from the capture: its source (field bounds -2 px, the
+2 px gutter, +1?) is not read. Kerning (`kerning=1` in the HTML) has an
+empty table in box*, so it is untested; so are alignment, wrapping and
+letter spacing.
+
+Tally (10 frames): box, box_kr, box_ch `text-y 72/72`, `text-x 63/63`.
+Menu movies reach no text-field glyph call in their scripts.
+Not read: the run's starting x, the code-to-glyph lookup, line breaking,
+the font cache (bitmap glyph) branch of `0x1007db90`.

@@ -20,6 +20,7 @@ pub mod mask;
 pub mod screen;
 pub mod shape;
 pub mod stroke;
+pub mod text;
 pub mod triangulate;
 
 /// A 2x3 matrix as `swf_drawable_buildFills_10027aa0` passes it: the 2x2

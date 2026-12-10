@@ -537,6 +537,7 @@ static FROM_SWF: Mutex<Vec<Result<Vec<ffx_iggy_draw::shape::FillMesh>, String>>>
 /// Parses the movie about to play: its shapes and glyphs are what the
 /// end-to-end check builds the buffers from.
 pub fn set_movie(data: &[u8]) {
+    crate::text::set_movie(data);
     reset_inline();
     let mut c = crate::swfshape::candidates(data);
     c.extend(crate::swfshape::bitmaps(data));
