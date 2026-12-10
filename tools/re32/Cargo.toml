@@ -1,0 +1,17 @@
+[package]
+name = "re32"
+description = "Small 32-bit x86 PE reverse-engineering tools: dis32, callers32, xref32, xstr32, vtab32"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Not a member of the repo's workspace: a tool built once into its own target dir.
+[workspace]
+
+[dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+object = { version = "0.36", default-features = false, features = ["read_core", "pe", "std"] }
+
+[profile.release]
+opt-level = 3
