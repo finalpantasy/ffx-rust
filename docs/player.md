@@ -119,9 +119,15 @@ Pick one of these (or the launcher, above):
   Pressing Play then starts ffx-rust instead of the usual launcher.
   Remove the line to go back to the normal game.
 
-Double-clicking `ffx-launch.exe` itself starts the original `FFX.exe`,
-not ffx-rust. Use `ffx-rust.exe`, `play-ffx-rust.cmd`, or `--rust` as
-above.
+Double-clicking `ffx-launch.exe`, or dropping the game folder on it,
+starts ffx-rust as well. It looks for the game the same way, Steam's
+game folders included, and says in a message what is missing if it
+can't start. (Only `ffx-launch.exe --original` starts the original
+`FFX.exe`, for the test tools.)
+
+If nothing at all happens when you start it, look for `ffx-rust.log`
+next to `ffx-rust.exe` (or in `%TEMP%`) and send it (see "Reporting a
+problem").
 
 ### Direct3D 12 or Vulkan (for testers)
 

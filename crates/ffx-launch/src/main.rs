@@ -10,9 +10,18 @@
 //! through `WSLENV`). Prints the game's process ID and exits without
 //! waiting for it (`tools/run-game.sh --fixed-addresses` reads it).
 //!
+//! A start from Explorer (a double-click, or the game folder dropped on it:
+//! a console Windows made for this program alone, which closes with it) is
+//! a player's start: unless `--original` is given it plays ffx-rust as
+//! `--rust` does, since the original start would print its
+//! failure into a window that is gone at once (a tester's "it does
+//! nothing", 2026-12-17). The test tools always pass `FFX.exe` and share
+//! their console, so they keep the default.
+//!
 //! With `--rust`: starts `ffx-rust.exe` from the launcher's folder on the
 //! player's game folder (`GAME`, a folder or any file in it; else the
-//! current folder, else the launcher's folder: [`plan::game_folder`]),
+//! current folder, else the launcher's folder, else Steam's install of the
+//! game, as `ffx-rust.exe` finds it: [`plan::game_folder`]),
 //! with the documents folder `FFX.exe` uses (`SHGetFolderPathW
 //! (CSIDL_PERSONAL)`: settings and saves shared with the original), no
 //! time limit, `SteamAppId=359870` when Steam didn't start it, its
@@ -21,15 +30,34 @@
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod plan;
+/// Steam's install of the game, found as `ffx-rust.exe` finds it: the
+/// same file, compiled here too (as in `ffx-launcher`).
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "../../ffx-host/src/player.rs"]
+mod player;
 #[cfg(windows)]
 mod shell;
 
 #[cfg(windows)]
 fn main() {
     use plan::{Command, Mode};
+    // a double-click, or the game folder dropped on it (Explorer), unless
+    // --original asks for the original
+    let explorer = own_console() && !std::env::args_os().any(|a| a == "--original");
+    if explorer {
+        // the console would only flash beside the game
+        // SAFETY: no arguments; this process's console only.
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
+    }
     let parsed = plan::parse(std::env::args_os().skip(1));
     let args = match parsed {
-        Ok(Command::Launch(a)) => a,
+        Ok(Command::Launch(mut a)) => {
+            if explorer {
+                a.mode = Mode::Rust;
+            }
+            a
+        }
         Ok(Command::Help) => {
             println!("{}", plan::USAGE);
             return;
@@ -59,7 +87,11 @@ fn rust(args: &plan::Args) -> Result<(), plan::Problem> {
     let launcher_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-    let game = plan::game_folder(plan::game_arg(args), &cwd, launcher_dir.as_deref())?;
+    let game = plan::game_folder(plan::game_arg(args), &cwd, launcher_dir.as_deref(), || {
+        player::steam_roots()
+            .iter()
+            .find_map(|root| player::steam_install(root))
+    })?;
     let launch = plan::rust_launch(
         &game,
         launcher_dir.as_deref().unwrap_or(&cwd),
@@ -98,6 +130,18 @@ fn open_log(path: &std::path::Path) -> Option<(std::fs::File, std::fs::File)> {
         .ok()?;
     let g = f.try_clone().ok()?;
     Some((f, g))
+}
+
+/// Whether Windows made this program's console for it alone: a start from
+/// Explorer (a double-click, a shortcut), not from a terminal, a script or
+/// a tool that shares its console or passes none.
+#[cfg(windows)]
+fn own_console() -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut ids = [0u32; 2];
+    // SAFETY: room for the two ids the call is told about.
+    let n = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) };
+    n == 1
 }
 
 /// A problem on stderr and, unless `--no-dialog`, in a message box.

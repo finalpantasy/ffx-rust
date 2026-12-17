@@ -66,6 +66,92 @@ mod shell;
 /// platform.
 pub use super::steam_api as steam;
 
+/// The report's path, for [`native_failure`]'s message.
+static FAILURE_LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// A player's run that fails in native code (an access violation or an
+/// instruction the processor lacks, outside what a hard stop catches) ended
+/// with no window and no word: "it does nothing" (a tester, 2026-12-17).
+/// From here on the first such failure leaves a line in the report (`log`,
+/// [`log_to_file_when_silent`]'s path) and a message box, then goes on to
+/// Windows as before (its error reporting, the exit code).
+pub fn report_native_failures(log: Option<std::path::PathBuf>) {
+    use windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter;
+    let _ = FAILURE_LOG.set(log);
+    // SAFETY: a filter with the documented signature, for the whole process.
+    unsafe { SetUnhandledExceptionFilter(Some(native_failure)) };
+}
+
+/// The filter of [`report_native_failures`]: `EXCEPTION_CONTINUE_SEARCH`
+/// (0), so Windows ends the process as it would have.
+unsafe extern "system" fn native_failure(
+    info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    const CONTINUE_SEARCH: i32 = 0;
+    if ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return CONTINUE_SEARCH;
+    }
+    // SAFETY: Windows passes valid exception pointers (null checked).
+    let Some(record) =
+        (unsafe { info.as_ref() }).and_then(|i| unsafe { i.ExceptionRecord.as_ref() })
+    else {
+        return CONTINUE_SEARCH;
+    };
+    #[allow(clippy::cast_sign_loss)] // NTSTATUS bits, shown as Windows shows them
+    let code = record.ExceptionCode as u32;
+    let what = match code {
+        0xC000_0005 => "a memory access violation",
+        0xC000_001D => "an instruction this processor does not have",
+        0xC000_00FD => "a stack overflow",
+        0xC000_0135 | 0xC000_0139 => "a missing system file",
+        _ => "an error",
+    };
+    let place = module_of(record.ExceptionAddress as usize);
+    eprintln!("ffx-rust: stopped by {what} (Windows exception {code:#010x}) in {place}");
+    let report = match FAILURE_LOG.get() {
+        Some(Some(p)) => format!("The report is {}.", p.display()),
+        _ => "The report is ffx-rust.log, next to ffx-rust.exe.".to_owned(),
+    };
+    shell::message_box(
+        "ffx-rust",
+        &format!(
+            "ffx-rust stopped: {what} (Windows exception {code:#010X}) in {place}. The game \
+             could not go on.\n\n{report} Please send it with a note of what you were doing."
+        ),
+        false,
+    );
+    CONTINUE_SEARCH
+}
+
+/// `module.dll+0x1234` for a code address (the file name only, no folder),
+/// or the bare address outside every module.
+fn module_of(addr: usize) -> String {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: FROM_ADDRESS reads `addr` as an address, not a string; no
+    // reference is taken (UNCHANGED_REFCOUNT).
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr as *const u16,
+            &raw mut module,
+        )
+    } != 0;
+    if !found {
+        return format!("{addr:#x}");
+    }
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` holds the 260 characters the call is told about.
+    let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), 260) } as usize;
+    let path = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("?");
+    format!("{name}+{:#x}", addr.wrapping_sub(module as usize))
+}
+
 const WM_SIZE: u32 = 0x0005;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_CLOSE: u32 = 0x0010;

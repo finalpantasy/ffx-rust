@@ -164,8 +164,13 @@ elif [[ $dry == 0 ]]; then
     fi
     if [[ "$host" == "$target" ]]; then
         # a native build (the workflow's runners); the flags as one
-        # unit-separated list, so no path is split at a space
-        flags="$(printf '%s\x1f' "${remap[@]}")"
+        # unit-separated list, so no path is split at a space. On Windows
+        # the C runtime is linked in (+crt-static, as the hook's): a PC
+        # without the Visual C++ redistributable could not start the
+        # programs at all (VCRUNTIME140_1.dll, MSVCP140.dll).
+        static_crt=()
+        [[ $windows == 1 ]] && static_crt=("-Ctarget-feature=+crt-static")
+        flags="$(printf '%s\x1f' "${remap[@]}" ${static_crt[@]+"${static_crt[@]}"})"
         export CARGO_ENCODED_RUSTFLAGS="${flags%$'\x1f'}"
         unset RUSTFLAGS
         feat=(--features "$features")

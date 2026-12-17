@@ -29,6 +29,18 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ffx-rust-launcher: {e}");
+            // a start from Explorer has nowhere to print: without the box
+            // the launcher just does nothing
+            #[cfg(windows)]
+            ffx_launcher::shell::message_box(
+                "FINAL FANTASY X/X-2 Launcher",
+                &format!(
+                    "The launcher could not open its window:\n\n{e}\n\nUpdating the graphics \
+                     driver may help. The game starts without the launcher too: double-click \
+                     ffx-rust.exe."
+                ),
+                false,
+            );
             ExitCode::FAILURE
         }
     }

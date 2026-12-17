@@ -76,12 +76,15 @@ pub const USAGE: &str = "\
 ffx-launch [--rust | --original] [--no-dialog] [GAME]
 
   (no option)  starts FFX.exe (GAME, default FFX.exe in the current
-               folder) with bottom-up ASLR off and prints its process ID
+               folder) with bottom-up ASLR off and prints its process ID;
+               started from Explorer (a double-click, the game folder
+               dropped on it: a console of its own) it plays ffx-rust,
+               as --rust does
   --rust       starts ffx-rust.exe (beside ffx-launch.exe) on the game:
                GAME is the game folder or any file in it (FFX.exe, the
                Steam launcher); without it the current folder, then the
-               folder of ffx-launch.exe
-  --original   the same as no option
+               folder of ffx-launch.exe, then Steam's install of the game
+  --original   FFX.exe, from Explorer too
   --no-dialog  problems on the console only, no message box
 
 As a Steam launch option: \"<folder>\\ffx-launch.exe\" --rust %command%";
@@ -123,14 +126,18 @@ fn has_game(dir: &Path) -> bool {
 }
 
 /// The game folder: `arg` (a folder, or a file in it), else the current
-/// folder when it holds `FFX.exe`, else the launcher's folder when it does.
+/// folder when it holds `FFX.exe`, else the launcher's folder when it does,
+/// else `steam()`: Steam's install of the game, found as `ffx-rust.exe`
+/// finds it on its own (`ffx_host::player::steam_install`), so the package
+/// starts from any folder it was unpacked to.
 ///
 /// # Errors
-/// `arg` names nothing, or neither folder holds the game.
+/// `arg` names nothing, or no folder holds the game.
 pub fn game_folder(
     arg: Option<&Path>,
     cwd: &Path,
     launcher_dir: Option<&Path>,
+    steam: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<PathBuf, Problem> {
     if let Some(a) = arg {
         let a = if a.is_absolute() {
@@ -156,7 +163,7 @@ pub fn game_folder(
     {
         return Ok(d.to_path_buf());
     }
-    Err(Problem::NoGameFolder)
+    steam().ok_or(Problem::NoGameFolder)
 }
 
 /// The first of [`NEEDED`] missing from `game`.
@@ -250,7 +257,8 @@ pub enum Problem {
     UnknownOption(String),
     /// The path given on the command line does not exist.
     NotFound(PathBuf),
-    /// No path given and no `FFX.exe` here or beside the launcher.
+    /// No path given and no `FFX.exe` here, beside the launcher or in
+    /// Steam's libraries.
     NoGameFolder,
     MissingGameFile {
         folder: PathBuf,
@@ -297,7 +305,8 @@ impl fmt::Display for Problem {
             Problem::NoGameFolder => write!(
                 f,
                 "The game folder was not found: there is no FFX.exe in this folder or next to \
-                 ffx-launch.exe.\n\n{POINT_AT_GAME}"
+                 ffx-launch.exe, and Steam's game folders don't have FINAL FANTASY X/X-2 HD \
+                 Remaster.\n\n{POINT_AT_GAME}"
             ),
             Problem::MissingGameFile { folder, file } => write!(
                 f,
@@ -438,15 +447,31 @@ mod tests {
         let beside = t.0.join("launcher");
         fs::create_dir_all(&cwd).expect("dir");
         fs::create_dir_all(&beside).expect("dir");
+        let steam = t.0.join("steam");
+        let in_steam = || Some(steam.clone());
         assert_eq!(
-            game_folder(None, &cwd, Some(&beside)),
+            game_folder(None, &cwd, Some(&beside), || None),
             Err(Problem::NoGameFolder)
         );
-        assert_eq!(game_folder(None, &cwd, None), Err(Problem::NoGameFolder));
+        assert_eq!(
+            game_folder(None, &cwd, None, || None),
+            Err(Problem::NoGameFolder)
+        );
+        // Steam's install last: a package unpacked anywhere starts
+        assert_eq!(
+            game_folder(None, &cwd, Some(&beside), in_steam),
+            Ok(steam.clone())
+        );
         touch(&beside.join("FFX.exe"));
-        assert_eq!(game_folder(None, &cwd, Some(&beside)), Ok(beside.clone()));
+        assert_eq!(
+            game_folder(None, &cwd, Some(&beside), in_steam),
+            Ok(beside.clone())
+        );
         touch(&cwd.join("FFX.exe"));
-        assert_eq!(game_folder(None, &cwd, Some(&beside)), Ok(cwd.clone()));
+        assert_eq!(
+            game_folder(None, &cwd, Some(&beside), in_steam),
+            Ok(cwd.clone())
+        );
     }
 
     #[test]
@@ -458,22 +483,23 @@ mod tests {
         let other = t.0.join("elsewhere");
         fs::create_dir_all(&other).expect("dir");
         // a folder, a file in it, relative to the current folder
-        assert_eq!(game_folder(Some(&g), &other, None), Ok(g.clone()));
+        assert_eq!(game_folder(Some(&g), &other, None, || None), Ok(g.clone()));
         assert_eq!(
-            game_folder(Some(&g.join("FFX&X-2_LAUNCHER.exe")), &other, None),
+            game_folder(Some(&g.join("FFX&X-2_LAUNCHER.exe")), &other, None, || None),
             Ok(g.clone())
         );
         assert_eq!(
             game_folder(
                 Some(Path::new("FINAL FANTASY FFX&FFX-2 HD Remaster")),
                 &t.0,
-                None
+                None,
+                || None
             ),
             Ok(t.0.join("FINAL FANTASY FFX&FFX-2 HD Remaster"))
         );
         let missing = t.0.join("nope");
         assert_eq!(
-            game_folder(Some(&missing), &other, None),
+            game_folder(Some(&missing), &other, None, || None),
             Err(Problem::NotFound(missing.clone()))
         );
     }

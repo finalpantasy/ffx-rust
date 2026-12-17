@@ -83,7 +83,9 @@ fn main() -> ExitCode {
         // a start with no console and no handles (a double-click, the
         // launcher) leaves its report in ffx-rust.log beside the program
         if player() {
-            let _ = ffx_host::platform::windows::log_to_file_when_silent();
+            let log = ffx_host::platform::windows::log_to_file_when_silent();
+            // a failure in native code would end the run with no word
+            ffx_host::platform::windows::report_native_failures(log);
         }
     }
     if player() && std::env::var_os("SteamAppId").is_none_or(|v| v.is_empty()) {
