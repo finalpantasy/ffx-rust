@@ -164,23 +164,27 @@ elif [[ $dry == 0 ]]; then
     fi
     if [[ "$host" == "$target" ]]; then
         # a native build (the workflow's runners); the flags as one
-        # unit-separated list, so no path is split at a space. On Windows
-        # the C runtime is linked in (+crt-static, as the hook's): a PC
-        # without the Visual C++ redistributable could not start the
-        # programs at all (VCRUNTIME140_1.dll, MSVCP140.dll).
-        static_crt=()
-        [[ $windows == 1 ]] && static_crt=("-Ctarget-feature=+crt-static")
-        flags="$(printf '%s\x1f' "${remap[@]}" ${static_crt[@]+"${static_crt[@]}"})"
+        # unit-separated list, so no path is split at a space
+        flags="$(printf '%s\x1f' "${remap[@]}")"
         export CARGO_ENCODED_RUSTFLAGS="${flags%$'\x1f'}"
         unset RUSTFLAGS
+        # On Windows the two starters link the C runtime in (+crt-static,
+        # as the hook's), so they start without the Visual C++
+        # redistributable and can say it is missing before they start
+        # ffx-rust.exe, which needs it (the OpenXR loader in it is built
+        # against the runtime DLLs and cannot link it in).
+        starter_flags="$CARGO_ENCODED_RUSTFLAGS"
+        [[ $windows == 1 ]] && starter_flags+=$'\x1f'"-Ctarget-feature=+crt-static"
         feat=(--features "$features")
         [[ -z "$features" ]] && feat=()
         if [[ $windows == 1 ]]; then
             echo "building ffx-launch.exe"
-            cargo build -q --release --locked --target "$target" -p ffx-launch
+            CARGO_ENCODED_RUSTFLAGS="$starter_flags" \
+                cargo build -q --release --locked --target "$target" -p ffx-launch
         fi
         echo "building ffx-rust-launcher$exe"
-        cargo build -q --release --locked --target "$target" -p ffx-launcher
+        CARGO_ENCODED_RUSTFLAGS="$starter_flags" \
+            cargo build -q --release --locked --target "$target" -p ffx-launcher
         echo "building ffx-rust$exe (features: ${features:-none})"
         cargo build -q --release --locked --target "$target" -p ffx-host --bin ffx-rust \
             --no-default-features ${feat[@]+"${feat[@]}"}

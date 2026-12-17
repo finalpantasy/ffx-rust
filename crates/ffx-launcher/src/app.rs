@@ -439,7 +439,16 @@ impl Launcher {
         };
         match action {
             // ffx-rust beside the launcher, no arguments: a player's run
-            Action::Ffx => self.run(system::ffx_rust(), &[], false),
+            Action::Ffx => {
+                // ffx-rust.exe without the Visual C++ runtime would not
+                // start, and from here nothing would say why
+                #[cfg(windows)]
+                if let Some(text) = crate::shell::missing_vc_runtime() {
+                    self.message = Some(text);
+                    return;
+                }
+                self.run(system::ffx_rust(), &[], false);
+            }
             Action::EternalCalm => self.run(in_game(&self.game, "FFX.exe"), &["_ECalm"], true),
             Action::Ffx2 => self.run(in_game(&self.game, "FFX-2.exe"), &[], true),
             Action::LastMission => self.run(

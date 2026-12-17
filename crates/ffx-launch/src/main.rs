@@ -98,6 +98,9 @@ fn rust(args: &plan::Args) -> Result<(), plan::Problem> {
         shell::documents().as_deref(),
         |k| std::env::var_os(k),
     )?;
+    if let Some(text) = shell::missing_vc_runtime() {
+        return Err(plan::Problem::NoVcRuntime(text));
+    }
     let log = open_log(&launch.log);
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args)

@@ -19,6 +19,10 @@ below before you start, and keep a copy of your saves.
 - FINAL FANTASY X/X-2 HD Remaster, installed through Steam.
 - Windows 10 or 11, 64-bit. Test packages for Linux (x64 and ARM64) and
   macOS (Apple silicon) exist too: see "On Linux and macOS" below.
+- The Microsoft Visual C++ Redistributable (x64). Most PCs with games
+  have it already; if not, the launcher and `ffx-launch.exe` say so
+  before they start the game. Get `vc_redist.x64.exe` from Microsoft:
+  <https://aka.ms/vs/17/release/vc_redist.x64.exe>.
 - The .NET 10 runtime (x64), for the mods' code (FPS unlock is one). It is
   not in the package: install the ".NET Runtime 10" from Microsoft's .NET
   download page (dotnet.microsoft.com). Without it the game runs at its own

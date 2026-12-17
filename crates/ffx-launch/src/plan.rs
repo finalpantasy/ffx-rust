@@ -267,6 +267,9 @@ pub enum Problem {
     /// No `ffx-rust.exe` in this folder.
     NoRustExe(PathBuf),
     NoDocuments,
+    /// The Visual C++ runtime `ffx-rust.exe` needs is missing: the
+    /// player's message (`shell::missing_vc_runtime`).
+    NoVcRuntime(String),
     /// No `steam_api64.dll` in this folder: Steam is off, the game runs.
     NoSteamDll(PathBuf),
     /// Starting the program failed.
@@ -326,6 +329,7 @@ impl fmt::Display for Problem {
                 "Windows did not say where your Documents folder is, so the game would have \
                  nowhere to keep its settings and saves."
             ),
+            Problem::NoVcRuntime(text) => f.write_str(text),
             Problem::NoSteamDll(dir) => write!(
                 f,
                 "{STEAM_DLL} is missing from {}, so Steam is off: no achievements in this run. \
