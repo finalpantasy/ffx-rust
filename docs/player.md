@@ -299,8 +299,8 @@ Not yet, or not checked, in this version:
   look slightly different.
 - **Full Screen** mode does not change your screen's resolution. The game
   stays in a window.
-- **Closing the window** ends the game straight away, without the usual
-  question, and doesn't open the Steam launcher.
+- The Windows close button quits and returns to the Rust launcher when it
+  is installed beside the game. Alt+F4 confirmation is still missing.
 - A game started outside the test tools can stop with an "error" message
   while loading. One start on a hidden desktop stayed up for 90 seconds;
   repeated clean starts have not been checked, so this is not known to be
