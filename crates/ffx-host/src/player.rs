@@ -335,6 +335,21 @@ pub fn write_first_language(documents: &Path, language: &str) -> bool {
         .is_ok()
 }
 
+/// Compares fixture paths with the case rules used by file lookup tests.
+#[cfg(test)]
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    let names = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    if cfg!(windows) {
+        names(a) == names(b)
+    } else {
+        a == b
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
