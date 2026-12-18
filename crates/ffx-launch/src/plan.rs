@@ -21,6 +21,9 @@ pub const RUST_EXE: &str = "ffx-rust.exe";
 
 /// Steam's 64-bit library, beside `ffx-rust.exe` (or `FFX_STEAM_API`).
 pub const STEAM_DLL: &str = "steam_api64.dll";
+/// The notice a package ships with [`STEAM_DLL`] (tools/package-release.sh):
+/// present without the library, a file went missing.
+pub const STEAM_NOTICE: &str = "licences/steam_api64-NOTICE.txt";
 
 /// `ffx-rust.exe`'s report, beside it.
 pub const LOG: &str = "ffx-rust.log";
@@ -224,13 +227,15 @@ pub fn rust_launch(
     if !set("SteamAppId") {
         vars.push(("SteamAppId".into(), STEAM_APP_ID.into()));
     }
-    let steam_dll = env("FFX_STEAM_API")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| launcher_dir.join(STEAM_DLL), PathBuf::from);
+    let named = env("FFX_STEAM_API").filter(|v| !v.is_empty());
+    // a package made --without-steam has neither the library nor its
+    // notice: Steam is off by design there, so no note either
+    let expected = named.is_some() || launcher_dir.join(STEAM_NOTICE).is_file();
+    let steam_dll = named.map_or_else(|| launcher_dir.join(STEAM_DLL), PathBuf::from);
     let mut warnings = Vec::new();
     if set("FFX_NO_STEAM") {
         // asked for: no note
-    } else if !steam_dll.is_file() {
+    } else if expected && !steam_dll.is_file() {
         warnings.push(Problem::NoSteamDll(launcher_dir.to_path_buf()));
     }
     let arg = |s: &str| OsString::from(s);
@@ -601,6 +606,11 @@ mod tests {
         let g = t.0.join("game");
         game(&g);
         touch(&t.0.join(RUST_EXE));
+        // a package made without Steam: no library, no notice, no note
+        let r = rust_launch(&g, &t.0, Some(&t.0), no_env).expect("launch");
+        assert_eq!(r.warnings, Vec::new());
+        // one that came with Steam and lost the library
+        touch(&t.0.join(STEAM_NOTICE));
         let r = rust_launch(&g, &t.0, Some(&t.0), no_env).expect("starts anyway");
         assert_eq!(r.warnings, vec![Problem::NoSteamDll(t.0.clone())]);
         assert!(r.warnings[0].is_warning());
@@ -611,6 +621,11 @@ mod tests {
         let env = |k: &str| (k == "FFX_STEAM_API").then(|| dll.clone().into_os_string());
         let r = rust_launch(&g, &t.0, Some(&t.0), env).expect("launch");
         assert_eq!(r.warnings, Vec::new());
+        // ... and is missing: a note, notice or not
+        fs::remove_file(&dll).expect("rm");
+        fs::remove_file(t.0.join(STEAM_NOTICE)).expect("rm");
+        let r = rust_launch(&g, &t.0, Some(&t.0), env).expect("launch");
+        assert_eq!(r.warnings, vec![Problem::NoSteamDll(t.0.clone())]);
         // FFX_NO_STEAM: Steam off on purpose, no note
         let env = |k: &str| (k == "FFX_NO_STEAM").then(|| OsString::from("1"));
         let r = rust_launch(&g, &t.0, Some(&t.0), env).expect("launch");

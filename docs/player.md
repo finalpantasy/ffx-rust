@@ -252,8 +252,10 @@ Steam), ffx-rust tells Steam which game it is, so achievements still
 count.
 
 Without Steam, or without `steam_api64.dll`, the game runs anyway, with
-no achievements (if the file is missing, a message says so). ffx-rust
-never resets your achievements or statistics.
+no achievements. If the file went missing from a package that had it
+(`licences/steam_api64-NOTICE.txt` is still there), a message says so.
+Test builds made without Steam have neither file and start without the
+message. ffx-rust never resets your achievements or statistics.
 
 ## What is on when you start
 
