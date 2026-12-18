@@ -29,21 +29,37 @@ is still 0 there (the developer-save replays' monster HP,
 `*0x011334d4+0x13d10..`, before the battle) land in the 32-bit process's
 low memory, which `FFX.exe`'s process maps (Windows' own blocks at
 0x10000) and `ffx-rust.exe`'s arena does not. The rest must agree.
+Traces must be nonempty and have the same number of ranges, including
+`--also`. A short final row without a newline is treated as an interrupted write.
 """
 import sys
 from collections import defaultdict
 
 
 def events(path):
-    rows = [line.split()[1:] for line in open(path, encoding="utf-8") if line.strip()]
+    with open(path, encoding="utf-8") as trace:
+        rows = [
+            (n, line.split()[1:], line.endswith("\n"))
+            for n, line in enumerate(trace, 1)
+            if line.strip()
+        ]
     if not rows:
-        return []
-    # a run that ended early (a timed-out `waitfor`) can leave a cut last line
-    rows = [row for row in rows if len(row) == len(rows[0])]
+        sys.exit(f"{path}: empty trace (expected at least one row with trace ranges)")
+    width = len(rows[0][1])
+    if not width:
+        sys.exit(f"{path}:{rows[0][0]}: trace row has zero ranges (expected at least one)")
+    for i, (line, row, terminated) in enumerate(rows):
+        if len(row) == width:
+            continue
+        # a run that ended early (a timed-out `waitfor`) can leave a cut last line
+        if i == len(rows) - 1 and len(row) < width and not terminated:
+            rows.pop()
+            break
+        sys.exit(f"{path}:{line}: invalid trace row: got {len(row)} ranges, expected {width}")
     out = []
-    for r in range(len(rows[0])):
+    for r in range(width):
         seq = []
-        for row in rows:
+        for _, row, _ in rows:
             if not seq or seq[-1] != row[r]:
                 seq.append(row[r])
         out.append(seq)
@@ -67,10 +83,10 @@ def calls(path):
 
 def main():
     argv = sys.argv[1:]
-    also = None
+    also_path = None
     if "--also" in argv:
         k = argv.index("--also")
-        also = events(argv[k + 1])
+        also_path = argv[k + 1]
         argv = argv[:k] + argv[k + 2:]
     ignore = set()
     if "--ignore" in argv:
@@ -92,6 +108,13 @@ def main():
         sys.exit(__doc__)
     bad = 0
     ea, eb = events(sys.argv[1]), events(sys.argv[2])
+    also = events(also_path) if also_path is not None else None
+    traces = [(sys.argv[2], eb)]
+    if also is not None:
+        traces.append((also_path, also))
+    for path, trace in traces:
+        if len(trace) != len(ea):
+            sys.exit(f"{path}: trace has {len(trace)} ranges; expected {len(ea)} from {sys.argv[1]}")
     for i, (x, y) in enumerate(zip(ea, eb)):
         if i in ignore:
             continue
@@ -99,11 +122,11 @@ def main():
             i in null_first
             and x[:1] != y[:1]
             and "-" in (x[:1] + y[:1])
-            and (x[1:] == y[1:] or (also is not None and i < len(also) and also[i][1:] == y[1:]))
+            and (x[1:] == y[1:] or (also is not None and also[i][1:] == y[1:]))
         ):
             print(f"range {i}: the same events after the first (read through a null pointer)")
             continue
-        if x != y and also is not None and i < len(also) and also[i] == y:
+        if x != y and also is not None and also[i] == y:
             print(f"range {i}: matches the second original run")
             continue
         if x != y and i in sampled and (within(x, y) or within(y, x)):
