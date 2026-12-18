@@ -1,0 +1,49 @@
+# Start a new game from an empty save profile. Set FFX_SAVES_FROM to an
+# existing empty directory so the harness does not copy regular saves.
+# Run this file with the examples/replay harness and a disposable output
+# directory. Replaying on an existing process requires fast mode, a virtual
+# clock, and harness seed 1, as in the other replays.
+#
+# The four shots cover the Sphere Grid choice, the ruins, Zanarkand before
+# player control, and the result of a right press. A neutral pause must keep
+# the starting position. The final position must match the tested input.
+
+# Enter the title from the attract sequence, then wait until its menu is ready.
+waitfor 0x0112ca90:4 5d015c01 ffffffff 3000
+waitfor 0x01325d94:4 00010000 00ffffff 3000
+press start 3 20
+waitfor 0x0112ca90:4 17005d01 ffffffff 1500
+waitfor 0x0133084c:4 00000000 ffffffff 600
+lockstep on
+wait 1
+pin
+wait 30
+
+# New Game, Standard Sphere Grid, confirm, and Arranged soundtrack.
+key c8 3 20
+key 1c 3 20
+wait 60
+shot $OUT\new-game-zanarkand-1.bmp
+press circle 3 40
+press circle 3 40
+press circle 3 40
+press circle 3 40
+
+# The opening event at the ruins, then the first Zanarkand street.
+waitfor 0x0112ca90:2 8400 ffff 900
+waitfor 0x01325d94:4 84000000 ffffffff 900
+shot $OUT\new-game-zanarkand-2.bmp
+waitfor 0x0112ca90:2 7001 ffff 5400
+waitfor 0x0112d67c:2 0300 ffff 600
+waitfor 0x01325d94:4 46000000 ffffffff 600
+shot $OUT\new-game-zanarkand-3.bmp
+
+# Wait for the start of player control and compare position before and
+# after input. The position is stored as three little-endian f32 values.
+waitfor 0x01325d94:4 34050000 ffffffff 1800
+waitfor 0x00ccb9a8:12 33333643a0cf6fc13333b3bf ffffffffffffffffffffffff 1
+wait 30
+waitfor 0x00ccb9a8:12 33333643a0cf6fc13333b3bf ffffffffffffffffffffffff 1
+press right 20 8
+waitfor 0x00ccb9a8:12 3f752d43a0cf6fc189f806c2 ffffffffffffffffffffffff 1
+shot $OUT\new-game-zanarkand-4.bmp
