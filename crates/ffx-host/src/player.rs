@@ -22,8 +22,9 @@ pub const STEAM_APP_ID: &str = "359870";
 /// Set when the run is a player's ([`mark_run`]).
 static PLAYER_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Notes that this run is a player's (`ffx-rust` with no arguments, not
-/// under the harness): what only a player's run does, as starting the
+/// Notes that this run is a player's (`ffx-rust` with no arguments or
+/// started by `ffx-launch`, neither under the harness nor a replay; see
+/// `fixes::is_player_run`): what only a player's run does, as starting the
 /// launcher again when the game quits, asks [`is_run`].
 pub fn mark_run() {
     PLAYER_RUN.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -116,9 +116,6 @@ fn guarded() -> ExitCode {
 #[allow(clippy::too_many_lines)] // the argument loop and the report
 fn run() -> ExitCode {
     let player = player();
-    if player {
-        ffx_host::player::mark_run();
-    }
     let mut args = std::env::args().skip(1);
     let mut game: Option<PathBuf> = std::env::var_os("FFX_GAME_DIR").map(PathBuf::from);
     let mut sym: Option<PathBuf> = None;
@@ -290,6 +287,11 @@ fn run() -> ExitCode {
     let launcher_defaults = std::env::var_os("FFX_LAUNCH_DEFAULT_MODS").is_some_and(|v| v == "1");
     let player_run =
         ffx_host::fixes::is_player_run(player || launcher_defaults, harness, replay.is_some());
+    // ffx-launch's start (FFX_LAUNCH_DEFAULT_MODS=1) is a player's run too,
+    // so quitting opens the launcher again there as well
+    if player_run {
+        ffx_host::player::mark_run();
+    }
     let selection = ffx_host::mods::Selection::from_env(player_run);
     // mods.toml and the mods' settings beside GameSetting.ini
     let settings = opts.documents.as_deref().map(|d| {
