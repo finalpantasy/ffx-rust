@@ -41,6 +41,19 @@ key starts with the prefix (a texture's key covers its top mips only; a
 full capture, without `hash`, holds the bytes); with `sh:<prefix>` it
 writes the matching shaders' bytecode to `<key>.<stage>s.dxbc` instead.
 
+To inspect internal render sizes in one capture:
+
+```bash
+cargo run -p ffx-gfx --example target_sizes -- capture.ffxgfx --expect 3840x2160
+```
+
+The report shows the recorded backbuffer size and groups draws by
+their bound color targets, depth target, and viewport. The optional
+`--expect` check requires a nonempty draw with matching attachments and
+viewport. Hash-mode captures retain the descriptors. Use a GPU readback
+to verify the physical backbuffer and check the backend log for skipped
+draws.
+
 ## Design
 
 `crates/ffx-drawdiff/src/`:
