@@ -279,6 +279,10 @@ impl Wgpu {
         samples: u32,
         indexed: bool,
     ) {
+        // a depth-reading variant (`Linked::depth_slots`) is made at first use
+        if linked.depth_slots != [0; 2] {
+            return;
+        }
         let Some(warm) = self.warm.as_mut() else {
             return;
         };
@@ -347,9 +351,10 @@ impl Wgpu {
             recipe,
             pipeline,
         } = built;
-        let usable = match self.linked.get(&pair) {
+        let key = (pair.0, pair.1, [0; 2]);
+        let usable = match self.linked.get(&key) {
             None => {
-                self.linked.insert(pair, Some(linked.clone()));
+                self.linked.insert(key, Some(linked.clone()));
                 true
             }
             // the game linked this pair first: the worker's pipelines
@@ -505,7 +510,7 @@ fn spawn_worker(
                     .entry(pair)
                     .or_insert_with(|| {
                         serial += 1;
-                        link_shaders(&device, &recipe.vs, recipe.ps.as_ref(), serial)
+                        link_shaders(&device, &recipe.vs, recipe.ps.as_ref(), serial, [0; 2])
                             .ok()
                             .map(Arc::new)
                     })
