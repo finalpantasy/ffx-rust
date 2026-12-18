@@ -2323,8 +2323,7 @@ impl Wgpu {
         let Some(Obj::View(v)) = self.objects.get(&view) else {
             return;
         };
-        let (texture, format, base, count) =
-            (v.texture.clone(), v.format, v.base_mip, v.mip_count);
+        let (texture, format, base, count) = (v.texture.clone(), v.format, v.base_mip, v.mip_count);
         let (base_layer, layers, tex_id, tex_serial) =
             (v.base_layer, v.layers, v.tex_id, v.tex_serial);
         if count < 2 {
@@ -5606,7 +5605,12 @@ mod tests {
         let px: Vec<u8> = (0..64u32)
             .flat_map(|i| {
                 let (x, y) = (i % 8, i / 8);
-                [(x * 30) as u8, (y * 30) as u8, ((x + y) * 15) as u8, (255 - x * 8) as u8]
+                [
+                    (x * 30) as u8,
+                    (y * 30) as u8,
+                    ((x + y) * 15) as u8,
+                    (255 - x * 8) as u8,
+                ]
             })
             .collect();
         let init = [(32, 0, px.clone())];

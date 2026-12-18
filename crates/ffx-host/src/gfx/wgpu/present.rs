@@ -156,7 +156,10 @@ pub(super) fn alpha_mode(modes: &[w::CompositeAlphaMode]) -> w::CompositeAlphaMo
     if modes.contains(&w::CompositeAlphaMode::Opaque) {
         w::CompositeAlphaMode::Opaque
     } else {
-        modes.first().copied().unwrap_or(w::CompositeAlphaMode::Auto)
+        modes
+            .first()
+            .copied()
+            .unwrap_or(w::CompositeAlphaMode::Auto)
     }
 }
 

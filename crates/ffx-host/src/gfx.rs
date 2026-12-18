@@ -3124,8 +3124,9 @@ impl Gfx {
                 if a[2] != 0 {
                     let mut state = vec![0u8; a[1].min(4096) as usize];
                     if state.len() == 256 {
-                        // the keyboard: the keys a harness test holds
-                        crate::harness::keyboard_state(&mut state);
+                        // the keyboard: the socket harness and in-process replay
+                        crate::input::synthetic_keyboard_state(e, &mut state);
+
                         // the restored chords (docs/restored-content.md), as on
                         // the real path in input.rs: a harness game reaches them
                         if crate::restored::any() {
