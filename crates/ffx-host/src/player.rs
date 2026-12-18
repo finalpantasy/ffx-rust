@@ -337,6 +337,7 @@ pub fn write_first_language(documents: &Path, language: &str) -> bool {
 
 /// Compares fixture paths with the case rules used by file lookup tests.
 #[cfg(test)]
+#[allow(dead_code)] // ffx-launcher shares this file and has no such test
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     let names = |p: &Path| -> Vec<String> {
         p.components()
